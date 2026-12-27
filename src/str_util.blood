@@ -1,0 +1,423 @@
+// String, path, sorting, and parsing utilities for odoo-inspect-blood.
+
+pub fn make_string(s: &str) -> String {
+    let mut out = String.new();
+    out.push_str(s);
+    out
+}
+
+pub fn clone_string(s: &String) -> String {
+    let mut out = String.new();
+    out.push_str(s.as_str());
+    out
+}
+
+pub fn clone_opt_string(opt: &Option<String>) -> Option<String> {
+    match opt {
+        &Option.Some(ref s) => Option.Some(clone_string(s)),
+        &Option.None => Option.None,
+    }
+}
+
+pub fn clone_vec_string(v: &Vec<String>) -> Vec<String> {
+    let mut out: Vec<String> = Vec.new();
+    for i in 0usize..v.len() {
+        out.push(clone_string(&v[i]));
+    }
+    out
+}
+
+pub fn eq_str(a: &String, b: &str) -> bool {
+    str_eq(a.as_str(), b)
+}
+
+pub fn eq_string(a: &String, b: &String) -> bool {
+    str_eq(a.as_str(), b.as_str())
+}
+
+pub fn eq_ascii_ignore_case(a: &str, b: &str) -> bool {
+    let ab = a.as_bytes();
+    let bb = b.as_bytes();
+    if ab.len() != bb.len() {
+        return false;
+    }
+    for i in 0usize..ab.len() {
+        let mut ca = ab[i];
+        let mut cb = bb[i];
+        if ca >= 65 && ca <= 90 { ca += 32; }
+        if cb >= 65 && cb <= 90 { cb += 32; }
+        if ca != cb {
+            return false;
+        }
+    }
+    true
+}
+
+pub fn cmp_str(a: &str, b: &str) -> i32 {
+    let ab = a.as_bytes();
+    let bb = b.as_bytes();
+    let min_len = if ab.len() < bb.len() { ab.len() } else { bb.len() };
+    for i in 0usize..min_len {
+        if ab[i] < bb[i] { return -1; }
+        if ab[i] > bb[i] { return 1; }
+    }
+    if ab.len() < bb.len() { return -1; }
+    if ab.len() > bb.len() { return 1; }
+    0
+}
+
+pub fn slice_str(s: &str, start: usize, end: usize) -> String {
+    let bytes = s.as_bytes();
+    let len = bytes.len();
+    let actual_end = if end > len { len } else { end };
+    let mut out = String.new();
+    let mut i = start;
+    while i < actual_end {
+        out.push(bytes[i] as char);
+        i += 1;
+    }
+    out
+}
+
+pub fn trim_str(s: &str) -> String {
+    let bytes = s.as_bytes();
+    let len = bytes.len();
+    let mut start: usize = 0;
+    let mut end: usize = len;
+    while start < len && is_ws(bytes[start]) {
+        start += 1;
+    }
+    while end > start && is_ws(bytes[end - 1]) {
+        end -= 1;
+    }
+    slice_str(s, start, end)
+}
+
+pub fn is_ws(b: u8) -> bool {
+    b == 32 || b == 9 || b == 10 || b == 13
+}
+
+pub fn starts_with_str(s: &str, prefix: &str) -> bool {
+    let sb = s.as_bytes();
+    let pb = prefix.as_bytes();
+    if pb.len() > sb.len() {
+        return false;
+    }
+    for i in 0usize..pb.len() {
+        if sb[i] != pb[i] {
+            return false;
+        }
+    }
+    true
+}
+
+pub fn ends_with_str(s: &str, suffix: &str) -> bool {
+    let sb = s.as_bytes();
+    let sufb = suffix.as_bytes();
+    if sufb.len() > sb.len() {
+        return false;
+    }
+    let off = sb.len() - sufb.len();
+    for i in 0usize..sufb.len() {
+        if sb[off + i] != sufb[i] {
+            return false;
+        }
+    }
+    true
+}
+
+pub fn contains_str(haystack: &str, needle: &str) -> bool {
+    let hb = haystack.as_bytes();
+    let nb = needle.as_bytes();
+    if nb.len() == 0 {
+        return true;
+    }
+    if nb.len() > hb.len() {
+        return false;
+    }
+    let limit = hb.len() - nb.len();
+    let mut i: usize = 0;
+    while i <= limit {
+        let mut ok = true;
+        let mut j: usize = 0;
+        while j < nb.len() {
+            if hb[i + j] != nb[j] {
+                ok = false;
+                j = nb.len();
+            } else {
+                j += 1;
+            }
+        }
+        if ok {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+pub fn find_byte(s: &str, target: u8) -> Option<usize> {
+    let bytes = s.as_bytes();
+    for i in 0usize..bytes.len() {
+        if bytes[i] == target {
+            return Option.Some(i);
+        }
+    }
+    Option.None
+}
+
+pub fn split_byte(s: &str, delim: u8) -> Vec<String> {
+    let mut out: Vec<String> = Vec.new();
+    let bytes = s.as_bytes();
+    let mut start: usize = 0;
+    for i in 0usize..bytes.len() {
+        if bytes[i] == delim {
+            out.push(slice_str(s, start, i));
+            start = i + 1;
+        }
+    }
+    out.push(slice_str(s, start, bytes.len()));
+    out
+}
+
+pub fn split_lines(s: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec.new();
+    let bytes = s.as_bytes();
+    let len = bytes.len();
+    let mut start: usize = 0;
+    for i in 0usize..len {
+        if bytes[i] == 10 {
+            let mut end = i;
+            if end > start && bytes[end - 1] == 13 {
+                end -= 1;
+            }
+            out.push(slice_str(s, start, end));
+            start = i + 1;
+        }
+    }
+    if start < len {
+        let mut end = len;
+        if end > start && bytes[end - 1] == 13 {
+            end -= 1;
+        }
+        out.push(slice_str(s, start, end));
+    }
+    out
+}
+
+pub fn join_strings(items: &Vec<String>, sep: &str) -> String {
+    let mut out = String.new();
+    for i in 0usize..items.len() {
+        if i > 0 {
+            out.push_str(sep);
+        }
+        out.push_str(items[i].as_str());
+    }
+    out
+}
+
+pub fn strip_prefix_str(s: &str, prefix: &str) -> Option<String> {
+    if starts_with_str(s, prefix) {
+        Option.Some(slice_str(s, prefix.as_bytes().len(), s.as_bytes().len()))
+    } else {
+        Option.None
+    }
+}
+
+pub fn strip_suffix_str(s: &str, suffix: &str) -> Option<String> {
+    if ends_with_str(s, suffix) {
+        let slen = s.as_bytes().len();
+        let suflen = suffix.as_bytes().len();
+        Option.Some(slice_str(s, 0, slen - suflen))
+    } else {
+        Option.None
+    }
+}
+
+pub fn parse_u32(s: &str) -> Option<u32> {
+    let trimmed = trim_str(s);
+    let bytes = trimmed.as_bytes();
+    if bytes.len() == 0 {
+        return Option.None;
+    }
+    let mut acc: u64 = 0;
+    for i in 0usize..bytes.len() {
+        let b = bytes[i];
+        if b < 48 || b > 57 {
+            return Option.None;
+        }
+        acc = acc * 10 + ((b - 48) as u64);
+        if acc > 4294967295 {
+            return Option.None;
+        }
+    }
+    Option.Some(acc as u32)
+}
+
+pub fn usize_to_string(n: usize) -> String {
+    if n == 0 {
+        return make_string("0");
+    }
+    let mut digits: Vec<u8> = Vec.new();
+    let mut v = n;
+    while v > 0 {
+        digits.push((48 + (v % 10)) as u8);
+        v /= 10;
+    }
+    let mut out = String.new();
+    let mut i = digits.len();
+    while i > 0 {
+        i -= 1;
+        out.push(digits[i] as char);
+    }
+    out
+}
+
+pub fn u32_to_string(n: u32) -> String {
+    usize_to_string(n as usize)
+}
+
+// --- Path utilities (POSIX) ---
+
+pub fn path_is_absolute(p: &str) -> bool {
+    starts_with_str(p, "/")
+}
+
+pub fn path_join(base: &str, rel: &str) -> String {
+    if path_is_absolute(rel) {
+        return make_string(rel);
+    }
+    let mut out = String.new();
+    out.push_str(base);
+    if base.as_bytes().len() > 0 && !ends_with_str(base, "/") {
+        out.push('/');
+    }
+    out.push_str(rel);
+    out
+}
+
+pub fn path_parent(p: &str) -> Option<String> {
+    let bytes = p.as_bytes();
+    let mut end = bytes.len();
+    if end == 0 {
+        return Option.None;
+    }
+    // Strip trailing slashes (except root "/")
+    while end > 1 && bytes[end - 1] == 47 {
+        end -= 1;
+    }
+    if end == 1 && bytes[0] == 47 {
+        return Option.None;
+    }
+    let mut slash: i64 = -1;
+    for i in 0usize..end {
+        if bytes[i] == 47 {
+            slash = i as i64;
+        }
+    }
+    if slash < 0 {
+        Option.None
+    } else if slash == 0 {
+        Option.Some(make_string("/"))
+    } else {
+        Option.Some(slice_str(p, 0, slash as usize))
+    }
+}
+
+pub fn path_file_name(p: &str) -> Option<String> {
+    let bytes = p.as_bytes();
+    let mut end = bytes.len();
+    while end > 1 && bytes[end - 1] == 47 {
+        end -= 1;
+    }
+    if end == 0 || (end == 1 && bytes[0] == 47) {
+        return Option.None;
+    }
+    let mut slash: i64 = -1;
+    for i in 0usize..end {
+        if bytes[i] == 47 {
+            slash = i as i64;
+        }
+    }
+    let start = if slash < 0 { 0usize } else { (slash + 1) as usize };
+    if start >= end {
+        Option.None
+    } else {
+        Option.Some(slice_str(p, start, end))
+    }
+}
+
+/// Checks path component prefix (`path.starts_with(&root)` semantics in Rust Path).
+pub fn path_starts_with(path: &str, root: &str) -> bool {
+    if str_eq(path, root) {
+        return true;
+    }
+    if str_eq(root, "/") {
+        return starts_with_str(path, "/");
+    }
+    let mut prefix = make_string(root);
+    if !ends_with_str(root, "/") {
+        prefix.push('/');
+    }
+    starts_with_str(path, prefix.as_str())
+}
+
+// --- Vec<String> set/sort helpers ---
+
+pub fn vec_contains_str(v: &Vec<String>, needle: &str) -> bool {
+    for i in 0usize..v.len() {
+        if str_eq(v[i].as_str(), needle) {
+            return true;
+        }
+    }
+    false
+}
+
+pub fn vec_push_unique(v: &mut Vec<String>, item: String) {
+    let needle = item.as_str();
+    for i in 0usize..v.len() {
+        if str_eq(v[i].as_str(), needle) {
+            return;
+        }
+    }
+    v.push(item);
+}
+
+/// In-place insertion/merge sort for Vec<String> (deterministic ASCII lexicographical order).
+pub fn sort_strings(v: &mut Vec<String>) {
+    let n = v.len();
+    if n <= 1 {
+        return;
+    }
+    // Simple deterministic quicksort/insertion hybrid: use Shell sort (O(n log^2 n), zero extra allocs)
+    let mut gap = n / 2;
+    while gap > 0 {
+        let mut i = gap;
+        while i < n {
+            let temp = clone_string(&v[i]);
+            let mut j = i;
+            while j >= gap && cmp_str(v[j - gap].as_str(), temp.as_str()) > 0 {
+                let shifted = clone_string(&v[j - gap]);
+                v[j] = shifted;
+                j -= gap;
+            }
+            v[j] = temp;
+            i += 1;
+        }
+        gap /= 2;
+    }
+}
+
+pub fn dedup_sorted_strings(v: &mut Vec<String>) {
+    if v.len() <= 1 {
+        return;
+    }
+    let mut out: Vec<String> = Vec.new();
+    out.push(clone_string(&v[0]));
+    for i in 1usize..v.len() {
+        if !str_eq(v[i].as_str(), out[out.len() - 1].as_str()) {
+            out.push(clone_string(&v[i]));
+        }
+    }
+    *v = out;
+}

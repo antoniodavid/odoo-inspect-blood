@@ -1,0 +1,6 @@
+/build/
+/*.o
+/*.ll
+/*.out
+.blood-cache/
+__pycache__/

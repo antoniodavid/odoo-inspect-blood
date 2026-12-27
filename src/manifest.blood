@@ -1,0 +1,714 @@
+// Pure Blood Python lexer + recursive-descent AST parser for Odoo `__manifest__.py`.
+//
+// Zero regexes: tokenizes Python comments, strings (single/double/triple-quoted,
+// raw/unicode/byte/f-string prefixes, escapes, adjacent concatenation),
+// delimiters, booleans, and skips arbitrary non-manifest expressions cleanly.
+
+mod effects;
+mod posix;
+mod str_util;
+
+pub enum AutoInstall {
+    Bool(bool),
+    Modules(Vec<String>),
+}
+
+pub struct AssetSpec {
+    pub directive: String,
+    pub target: Option<String>,
+    pub path: String,
+}
+
+pub struct AssetBundle {
+    pub bundle: String,
+    pub specs: Vec<AssetSpec>,
+}
+
+pub struct Manifest {
+    pub name: Option<String>,
+    pub version: Option<String>,
+    pub license: Option<String>,
+    pub depends: Vec<String>,
+    pub auto_install: AutoInstall,
+    pub installable: bool,
+    pub data: Vec<String>,
+    pub demo: Vec<String>,
+    pub security_files: Vec<String>,
+    pub assets: Vec<AssetBundle>,
+}
+
+enum TokenKind {
+    LBrace,
+    RBrace,
+    LBracket,
+    RBracket,
+    LParen,
+    RParen,
+    Colon,
+    Comma,
+    StrLit(String),
+    BoolLit(bool),
+    Other,
+    Eof,
+}
+
+struct DictEntry {
+    key: String,
+    val: PyValue,
+}
+
+enum PyValue {
+    Str(String),
+    List(Vec<PyValue>),
+    Bool(bool),
+    Dict(Vec<DictEntry>),
+    Other,
+}
+
+fn is_ident_start(b: u8) -> bool {
+    (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || b == 95
+}
+
+fn is_ident_cont(b: u8) -> bool {
+    is_ident_start(b) || (b >= 48 && b <= 57)
+}
+
+fn is_str_prefix_char(b: u8) -> bool {
+    b == 114 || b == 82 || // r R
+    b == 117 || b == 85 || // u U
+    b == 98  || b == 66 || // b B
+    b == 102 || b == 70    // f F
+}
+
+fn is_raw_prefix(bytes: &[u8], start: usize, end: usize) -> bool {
+    for i in start..end {
+        if bytes[i] == 114 || bytes[i] == 82 {
+            return true;
+        }
+    }
+    false
+}
+
+fn lex_python_string(bytes: &[u8], start_quote: usize, is_raw: bool) -> (String, usize) {
+    let len = bytes.len();
+    let q = bytes[start_quote];
+    let is_triple = start_quote + 2 < len
+        && bytes[start_quote + 1] == q
+        && bytes[start_quote + 2] == q;
+    let mut i = if is_triple { start_quote + 3 } else { start_quote + 1 };
+    let mut out = String.new();
+
+    while i < len {
+        let b = bytes[i];
+        if b == 92 {
+            // Backslash escape
+            if i + 1 < len {
+                let next = bytes[i + 1];
+                if is_raw {
+                    out.push('\\');
+                    out.push(next as char);
+                    i += 2;
+                } else if next == 110 {
+                    out.push('\n');
+                    i += 2;
+                } else if next == 116 {
+                    out.push('\t');
+                    i += 2;
+                } else if next == 114 {
+                    out.push('\r');
+                    i += 2;
+                } else if next == 92 {
+                    out.push('\\');
+                    i += 2;
+                } else if next == 39 {
+                    out.push('\'');
+                    i += 2;
+                } else if next == 34 {
+                    out.push('"');
+                    i += 2;
+                } else if next == 10 {
+                    // Line continuation
+                    i += 2;
+                } else {
+                    out.push('\\');
+                    out.push(next as char);
+                    i += 2;
+                }
+            } else {
+                out.push('\\');
+                i += 1;
+            }
+        } else if is_triple {
+            if b == q && i + 2 < len && bytes[i + 1] == q && bytes[i + 2] == q {
+                return (out, i + 3);
+            }
+            out.push(b as char);
+            i += 1;
+        } else {
+            if b == q {
+                return (out, i + 1);
+            }
+            out.push(b as char);
+            i += 1;
+        }
+    }
+    (out, i)
+}
+
+fn tokenize(source: &str) -> Vec<TokenKind> {
+    let bytes = source.as_bytes();
+    let len = bytes.len();
+    let mut raw_tokens: Vec<TokenKind> = Vec.new();
+    let mut i: usize = 0;
+
+    while i < len {
+        let b = bytes[i];
+        // Whitespace
+        if b == 32 || b == 9 || b == 10 || b == 13 {
+            i += 1;
+        } else if b == 35 {
+            // '#' comment to end of line
+            while i < len && bytes[i] != 10 {
+                i += 1;
+            }
+        } else if b == 123 {
+            raw_tokens.push(TokenKind.LBrace);
+            i += 1;
+        } else if b == 125 {
+            raw_tokens.push(TokenKind.RBrace);
+            i += 1;
+        } else if b == 91 {
+            raw_tokens.push(TokenKind.LBracket);
+            i += 1;
+        } else if b == 93 {
+            raw_tokens.push(TokenKind.RBracket);
+            i += 1;
+        } else if b == 40 {
+            raw_tokens.push(TokenKind.LParen);
+            i += 1;
+        } else if b == 41 {
+            raw_tokens.push(TokenKind.RParen);
+            i += 1;
+        } else if b == 58 {
+            raw_tokens.push(TokenKind.Colon);
+            i += 1;
+        } else if b == 44 {
+            raw_tokens.push(TokenKind.Comma);
+            i += 1;
+        } else if b == 34 || b == 39 {
+            let (s, next_i) = lex_python_string(bytes, i, false);
+            raw_tokens.push(TokenKind.StrLit(s));
+            i = next_i;
+        } else if is_ident_start(b) {
+            let start = i;
+            while i < len && is_ident_cont(bytes[i]) {
+                i += 1;
+            }
+            // Check for prefixed string literal like r"...", u'...', br"..."
+            let prefix_len = i - start;
+            if prefix_len <= 2 && i < len && (bytes[i] == 34 || bytes[i] == 39) {
+                let mut all_prefix = true;
+                for k in start..i {
+                    if !is_str_prefix_char(bytes[k]) {
+                        all_prefix = false;
+                    }
+                }
+                if all_prefix {
+                    let is_raw = is_raw_prefix(bytes, start, i);
+                    let (s, next_i) = lex_python_string(bytes, i, is_raw);
+                    raw_tokens.push(TokenKind.StrLit(s));
+                    i = next_i;
+                    continue;
+                }
+            }
+            let ident = str_util.slice_str(source, start, i);
+            if str_eq(ident.as_str(), "True") {
+                raw_tokens.push(TokenKind.BoolLit(true));
+            } else if str_eq(ident.as_str(), "False") {
+                raw_tokens.push(TokenKind.BoolLit(false));
+            } else {
+                raw_tokens.push(TokenKind.Other);
+            }
+        } else {
+            // Numbers or operators
+            if b >= 48 && b <= 57 {
+                while i < len && ((bytes[i] >= 48 && bytes[i] <= 57) || bytes[i] == 46 || bytes[i] == 95 || bytes[i] == 120 || bytes[i] == 88) {
+                    i += 1;
+                }
+            } else {
+                i += 1;
+            }
+            raw_tokens.push(TokenKind.Other);
+        }
+    }
+
+    // Merge implicit adjacent string literals (Python concatenated strings)
+    let mut merged: Vec<TokenKind> = Vec.new();
+    let mut idx: usize = 0;
+    while idx < raw_tokens.len() {
+        match &raw_tokens[idx] {
+            &TokenKind.StrLit(ref first) => {
+                let mut combined = str_util.clone_string(first);
+                idx += 1;
+                let mut more = true;
+                while more && idx < raw_tokens.len() {
+                    match &raw_tokens[idx] {
+                        &TokenKind.StrLit(ref next_s) => {
+                            combined.push_str(next_s.as_str());
+                            idx += 1;
+                        }
+                        _ => {
+                            more = false;
+                        }
+                    }
+                }
+                merged.push(TokenKind.StrLit(combined));
+            }
+            &TokenKind.LBrace => { merged.push(TokenKind.LBrace); idx += 1; }
+            &TokenKind.RBrace => { merged.push(TokenKind.RBrace); idx += 1; }
+            &TokenKind.LBracket => { merged.push(TokenKind.LBracket); idx += 1; }
+            &TokenKind.RBracket => { merged.push(TokenKind.RBracket); idx += 1; }
+            &TokenKind.LParen => { merged.push(TokenKind.LParen); idx += 1; }
+            &TokenKind.RParen => { merged.push(TokenKind.RParen); idx += 1; }
+            &TokenKind.Colon => { merged.push(TokenKind.Colon); idx += 1; }
+            &TokenKind.Comma => { merged.push(TokenKind.Comma); idx += 1; }
+            &TokenKind.BoolLit(v) => { merged.push(TokenKind.BoolLit(v)); idx += 1; }
+            &TokenKind.Other => { merged.push(TokenKind.Other); idx += 1; }
+            &TokenKind.Eof => { merged.push(TokenKind.Eof); idx += 1; }
+        }
+    }
+    merged.push(TokenKind.Eof);
+    merged
+}
+
+struct Parser {
+    tokens: Vec<TokenKind>,
+    pos: usize,
+}
+
+impl Parser {
+    fn is_eof(self: &Parser) -> bool {
+        if self.pos >= self.tokens.len() {
+            return true;
+        }
+        match &self.tokens[self.pos] {
+            &TokenKind.Eof => true,
+            _ => false,
+        }
+    }
+
+    fn is_comma(self: &Parser) -> bool {
+        if self.pos >= self.tokens.len() { return false; }
+        match &self.tokens[self.pos] {
+            &TokenKind.Comma => true,
+            _ => false,
+        }
+    }
+
+    fn is_colon(self: &Parser) -> bool {
+        if self.pos >= self.tokens.len() { return false; }
+        match &self.tokens[self.pos] {
+            &TokenKind.Colon => true,
+            _ => false,
+        }
+    }
+
+    fn is_rbrace(self: &Parser) -> bool {
+        if self.pos >= self.tokens.len() { return false; }
+        match &self.tokens[self.pos] {
+            &TokenKind.RBrace => true,
+            _ => false,
+        }
+    }
+
+    fn is_rbracket(self: &Parser) -> bool {
+        if self.pos >= self.tokens.len() { return false; }
+        match &self.tokens[self.pos] {
+            &TokenKind.RBracket => true,
+            _ => false,
+        }
+    }
+
+    fn is_rparen(self: &Parser) -> bool {
+        if self.pos >= self.tokens.len() { return false; }
+        match &self.tokens[self.pos] {
+            &TokenKind.RParen => true,
+            _ => false,
+        }
+    }
+
+    fn is_delimiter_end(self: &Parser) -> bool {
+        if self.pos >= self.tokens.len() { return true; }
+        match &self.tokens[self.pos] {
+            &TokenKind.Comma => true,
+            &TokenKind.RBrace => true,
+            &TokenKind.RBracket => true,
+            &TokenKind.RParen => true,
+            &TokenKind.Colon => true,
+            &TokenKind.Eof => true,
+            _ => false,
+        }
+    }
+
+    fn skip_balanced_expr(self: &mut Parser) {
+        let mut depth: i32 = 0;
+        while !self.is_eof() {
+            if depth == 0 && self.is_delimiter_end() {
+                return;
+            }
+            match &self.tokens[self.pos] {
+                &TokenKind.LBrace => { depth += 1; self.pos += 1; }
+                &TokenKind.LBracket => { depth += 1; self.pos += 1; }
+                &TokenKind.LParen => { depth += 1; self.pos += 1; }
+                &TokenKind.RBrace => {
+                    if depth == 0 { return; }
+                    depth -= 1;
+                    self.pos += 1;
+                }
+                &TokenKind.RBracket => {
+                    if depth == 0 { return; }
+                    depth -= 1;
+                    self.pos += 1;
+                }
+                &TokenKind.RParen => {
+                    if depth == 0 { return; }
+                    depth -= 1;
+                    self.pos += 1;
+                }
+                _ => { self.pos += 1; }
+            }
+        }
+    }
+
+    fn parse_value(self: &mut Parser) -> PyValue {
+        if self.is_eof() {
+            return PyValue.Other;
+        }
+        let val = match &self.tokens[self.pos] {
+            &TokenKind.StrLit(ref s) => {
+                let copy = str_util.clone_string(s);
+                self.pos += 1;
+                PyValue.Str(copy)
+            }
+            &TokenKind.BoolLit(b) => {
+                self.pos += 1;
+                PyValue.Bool(b)
+            }
+            &TokenKind.LBrace => self.parse_brace_literal(),
+            &TokenKind.LBracket => self.parse_list_literal(),
+            &TokenKind.LParen => self.parse_paren_literal(),
+            _ => {
+                self.skip_balanced_expr();
+                return PyValue.Other;
+            }
+        };
+        // If followed by binary op / call / subscript (e.g. `"a" + "b"` or `foo()`),
+        // consume the remainder and treat as Other just like AST literal eval.
+        if !self.is_delimiter_end() {
+            self.skip_balanced_expr();
+            return PyValue.Other;
+        }
+        val
+    }
+
+    fn parse_brace_literal(self: &mut Parser) -> PyValue {
+        // Consume '{'
+        self.pos += 1;
+        if self.is_rbrace() {
+            self.pos += 1;
+            return PyValue.Dict(Vec.new());
+        }
+        // Parse first element to distinguish dict `{k: v}` vs set `{a, b}`
+        let first = self.parse_value();
+        if self.is_colon() {
+            // Dictionary
+            self.pos += 1;
+            let first_val = self.parse_value();
+            let mut entries: Vec<DictEntry> = Vec.new();
+            match first {
+                PyValue.Str(k) => entries.push(DictEntry { key: k, val: first_val }),
+                _ => {}
+            }
+            while self.is_comma() {
+                self.pos += 1;
+                if self.is_rbrace() || self.is_eof() {
+                    break;
+                }
+                let k = self.parse_value();
+                if self.is_colon() {
+                    self.pos += 1;
+                    let v = self.parse_value();
+                    match k {
+                        PyValue.Str(ks) => dict_insert(&mut entries, ks, v),
+                        _ => {}
+                    }
+                } else {
+                    self.skip_balanced_expr();
+                }
+            }
+            if self.is_rbrace() {
+                self.pos += 1;
+            }
+            PyValue.Dict(entries)
+        } else {
+            // Set literal -> PyValue.List
+            let mut items: Vec<PyValue> = Vec.new();
+            items.push(first);
+            while self.is_comma() {
+                self.pos += 1;
+                if self.is_rbrace() || self.is_eof() {
+                    break;
+                }
+                items.push(self.parse_value());
+            }
+            if self.is_rbrace() {
+                self.pos += 1;
+            }
+            PyValue.List(items)
+        }
+    }
+
+    fn parse_list_literal(self: &mut Parser) -> PyValue {
+        self.pos += 1; // '['
+        let mut items: Vec<PyValue> = Vec.new();
+        while !self.is_rbracket() && !self.is_eof() {
+            items.push(self.parse_value());
+            if self.is_comma() {
+                self.pos += 1;
+            } else {
+                break;
+            }
+        }
+        if self.is_rbracket() {
+            self.pos += 1;
+        }
+        PyValue.List(items)
+    }
+
+    fn parse_paren_literal(self: &mut Parser) -> PyValue {
+        self.pos += 1; // '('
+        if self.is_rparen() {
+            self.pos += 1;
+            return PyValue.List(Vec.new());
+        }
+        let first = self.parse_value();
+        if self.is_comma() {
+            // Tuple
+            let mut items: Vec<PyValue> = Vec.new();
+            items.push(first);
+            while self.is_comma() {
+                self.pos += 1;
+                if self.is_rparen() || self.is_eof() {
+                    break;
+                }
+                items.push(self.parse_value());
+            }
+            if self.is_rparen() {
+                self.pos += 1;
+            }
+            PyValue.List(items)
+        } else {
+            // Parenthesized expression
+            if self.is_rparen() {
+                self.pos += 1;
+            }
+            first
+        }
+    }
+}
+
+fn dict_insert(entries: &mut Vec<DictEntry>, key: String, val: PyValue) {
+    for i in 0usize..entries.len() {
+        if str_eq(entries[i].key.as_str(), key.as_str()) {
+            entries[i].val = val;
+            return;
+        }
+    }
+    entries.push(DictEntry { key, val });
+}
+
+fn dict_find_str(entries: &Vec<DictEntry>, key: &str) -> Option<String> {
+    for i in 0usize..entries.len() {
+        if str_eq(entries[i].key.as_str(), key) {
+            match &entries[i].val {
+                &PyValue.Str(ref s) => return Option.Some(str_util.clone_string(s)),
+                _ => return Option.None,
+            }
+        }
+    }
+    Option.None
+}
+
+fn dict_find_bool(entries: &Vec<DictEntry>, key: &str, default_val: bool) -> bool {
+    for i in 0usize..entries.len() {
+        if str_eq(entries[i].key.as_str(), key) {
+            match &entries[i].val {
+                &PyValue.Bool(b) => return b,
+                _ => return default_val,
+            }
+        }
+    }
+    default_val
+}
+
+fn extract_strings(items: &Vec<PyValue>) -> Vec<String> {
+    let mut out: Vec<String> = Vec.new();
+    for i in 0usize..items.len() {
+        match &items[i] {
+            &PyValue.Str(ref s) => out.push(str_util.clone_string(s)),
+            _ => {}
+        }
+    }
+    out
+}
+
+fn dict_find_str_list(entries: &Vec<DictEntry>, key: &str) -> Vec<String> {
+    for i in 0usize..entries.len() {
+        if str_eq(entries[i].key.as_str(), key) {
+            match &entries[i].val {
+                &PyValue.List(ref items) => return extract_strings(items),
+                _ => return Vec.new(),
+            }
+        }
+    }
+    Vec.new()
+}
+
+fn dict_find_auto_install(entries: &Vec<DictEntry>) -> AutoInstall {
+    for i in 0usize..entries.len() {
+        if str_eq(entries[i].key.as_str(), "auto_install") {
+            match &entries[i].val {
+                &PyValue.Bool(b) => return AutoInstall.Bool(b),
+                &PyValue.List(ref items) => return AutoInstall.Modules(extract_strings(items)),
+                _ => return AutoInstall.Bool(false),
+            }
+        }
+    }
+    AutoInstall.Bool(false)
+}
+
+fn dict_find_assets(entries: &Vec<DictEntry>) -> Vec<AssetBundle> {
+    let mut bundles: Vec<AssetBundle> = Vec.new();
+    for i in 0usize..entries.len() {
+        if str_eq(entries[i].key.as_str(), "assets") {
+            match &entries[i].val {
+                &PyValue.Dict(ref asset_entries) => {
+                    for j in 0usize..asset_entries.len() {
+                        match &asset_entries[j].val {
+                            &PyValue.List(ref items) => {
+                                let mut specs: Vec<AssetSpec> = Vec.new();
+                                for k in 0usize..items.len() {
+                                    match &items[k] {
+                                        &PyValue.Str(ref p) => {
+                                            specs.push(AssetSpec {
+                                                directive: str_util.make_string("append"),
+                                                target: Option.None,
+                                                path: str_util.clone_string(p),
+                                            });
+                                        }
+                                        &PyValue.List(ref parts) => {
+                                            let strs = extract_strings(parts);
+                                            if strs.len() == 2 {
+                                                specs.push(AssetSpec {
+                                                    directive: str_util.clone_string(&strs[0]),
+                                                    target: Option.None,
+                                                    path: str_util.clone_string(&strs[1]),
+                                                });
+                                            } else if strs.len() >= 3 {
+                                                specs.push(AssetSpec {
+                                                    directive: str_util.clone_string(&strs[0]),
+                                                    target: Option.Some(str_util.clone_string(&strs[1])),
+                                                    path: str_util.clone_string(&strs[2]),
+                                                });
+                                            }
+                                        }
+                                        _ => {}
+                                    }
+                                }
+                                bundles.push(AssetBundle {
+                                    bundle: str_util.clone_string(&asset_entries[j].key),
+                                    specs,
+                                });
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    bundles
+}
+
+pub fn parse_manifest_str(source: &str) -> Result<Manifest, String> {
+    let tokens = tokenize(source);
+    let mut parser = Parser { tokens, pos: 0 };
+
+    // Locate the first top-level '{'
+    let mut found_brace = false;
+    while !parser.is_eof() && !found_brace {
+        match &parser.tokens[parser.pos] {
+            &TokenKind.LBrace => { found_brace = true; }
+            _ => { parser.pos += 1; }
+        }
+    }
+    if parser.is_eof() {
+        return Result.Err(str_util.make_string(
+            "manifest does not contain a top-level dictionary literal",
+        ));
+    }
+
+    let root = parser.parse_brace_literal();
+    let entries = match root {
+        PyValue.Dict(e) => e,
+        _ => {
+            return Result.Err(str_util.make_string(
+                "manifest top-level expression is not a dict",
+            ));
+        }
+    };
+
+    let name = dict_find_str(&entries, "name");
+    let version = dict_find_str(&entries, "version");
+    let license = dict_find_str(&entries, "license");
+    let depends = dict_find_str_list(&entries, "depends");
+    let installable = dict_find_bool(&entries, "installable", true);
+    let auto_install = dict_find_auto_install(&entries);
+    let data = dict_find_str_list(&entries, "data");
+    let demo = dict_find_str_list(&entries, "demo");
+    let mut security_files: Vec<String> = Vec.new();
+    for i in 0usize..data.len() {
+        let p = data[i].as_str();
+        if str_util.ends_with_str(p, "ir.model.access.csv")
+            || str_util.ends_with_str(p, "ir.access.csv")
+        {
+            security_files.push(str_util.clone_string(&data[i]));
+        }
+    }
+    let assets = dict_find_assets(&entries);
+
+    Result.Ok(Manifest {
+        name,
+        version,
+        license,
+        depends,
+        auto_install,
+        installable,
+        data,
+        demo,
+        security_files,
+        assets,
+    })
+}
+
+pub fn parse_manifest(path: &str) -> Result<Manifest, String> / {effects.ReadOnlyAudit} {
+    match posix.read_file_to_string(path) {
+        Option.Some(src) => parse_manifest_str(src.as_str()),
+        Option.None => {
+            let mut msg = str_util.make_string("failed to read manifest ");
+            msg.push_str(path);
+            Result.Err(msg)
+        }
+    }
+}

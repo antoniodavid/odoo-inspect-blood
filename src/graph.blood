@@ -1,0 +1,676 @@
+// `ModuleGraph` and `deps` subcommand implementation (Slice 2).
+//
+// Discovers active Odoo addons across resolved `addons_paths`, excludes
+// `installable: False` modules, computes deterministic topological load order
+// (with implicit `base` dependency and cycle-safe fallback), and builds
+// `DepsReport` (transitive depends, missing depends, fixed-point `auto_install`
+// bridges, direct & transitive reverse dependents, and `search_universe`).
+
+mod effects;
+mod json;
+mod manifest;
+mod posix;
+mod str_util;
+mod workspace;
+
+pub struct ModuleInfo {
+    pub name: String,
+    pub path: String,
+    pub is_local: bool,
+    pub manifest: manifest.Manifest,
+}
+
+pub struct ModuleGraph {
+    pub root: String,
+    pub modules: Vec<ModuleInfo>,
+    pub non_installable_modules: Vec<String>,
+    pub load_order: Vec<String>,
+    pub parse_errors: Vec<String>,
+}
+
+pub struct ModuleEntry {
+    pub name: String,
+    pub version: Option<String>,
+    pub path: String,
+    pub is_local: bool,
+}
+
+pub struct DepsReport {
+    pub mod_name: String,
+    pub version: Option<String>,
+    pub path: String,
+    pub total_active_modules: usize,
+    pub direct_depends: Vec<String>,
+    pub transitive_depends: Vec<String>,
+    pub missing_depends: Vec<String>,
+    pub auto_install_bridges: Vec<String>,
+    pub reverse_depends_direct: Vec<String>,
+    pub reverse_depends_transitive: Vec<String>,
+    pub search_universe_count: usize,
+    pub search_universe: Vec<ModuleEntry>,
+}
+
+struct DiscoveredAddon {
+    name: String,
+    path: String,
+}
+
+fn find_module_idx(modules: &Vec<ModuleInfo>, name: &str) -> Option<usize> {
+    // Modules are kept sorted by name; binary search gives O(log N) lookup.
+    let mut lo: usize = 0;
+    let mut hi: usize = modules.len();
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2;
+        let cmp = str_util.cmp_str(modules[mid].name.as_str(), name);
+        if cmp == 0 {
+            return Option.Some(mid);
+        } else if cmp < 0 {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    Option.None
+}
+
+fn sort_modules_by_name(modules: &mut Vec<ModuleInfo>) {
+    let n = modules.len();
+    if n <= 1 {
+        return;
+    }
+    // Insertion sort moving via index swap? Avoid cloning Manifest by building index permutation!
+    // Actually we sort `discovered` by name BEFORE inserting into `modules`, so `modules`
+    // is already strictly sorted by `name`! Let's ensure that in `build_graph`.
+}
+
+fn sort_discovered_by_name(items: &mut Vec<DiscoveredAddon>) {
+    let n = items.len();
+    if n <= 1 {
+        return;
+    }
+    let mut gap = n / 2;
+    while gap > 0 {
+        let mut i = gap;
+        while i < n {
+            let temp_name = str_util.clone_string(&items[i].name);
+            let temp_path = str_util.clone_string(&items[i].path);
+            let mut j = i;
+            while j >= gap && str_util.cmp_str(items[j - gap].name.as_str(), temp_name.as_str()) > 0 {
+                let sn = str_util.clone_string(&items[j - gap].name);
+                let sp = str_util.clone_string(&items[j - gap].path);
+                items[j].name = sn;
+                items[j].path = sp;
+                j -= gap;
+            }
+            items[j].name = temp_name;
+            items[j].path = temp_path;
+            i += 1;
+        }
+        gap /= 2;
+    }
+}
+
+pub fn build_graph(ws: &workspace.ResolvedWorkspace) -> ModuleGraph / {effects.ReadOnlyAudit} {
+    let mut discovered: Vec<DiscoveredAddon> = Vec.new();
+    let mut seen_names: Vec<String> = Vec.new();
+
+    for i in 0usize..ws.addons_paths.len() {
+        let ap = ws.addons_paths[i].as_str();
+        let mut entries = match posix.list_dir_names(ap) {
+            Option.Some(ns) => ns,
+            Option.None => continue,
+        };
+        str_util.sort_strings(&mut entries);
+        for j in 0usize..entries.len() {
+            let name = entries[j].as_str();
+            if str_util.starts_with_str(name, ".") || str_eq(name, "__pycache__") {
+                continue;
+            }
+            let p = str_util.path_join(ap, name);
+            let mf = str_util.path_join(p.as_str(), "__manifest__.py");
+            if posix.is_file(mf.as_str()) {
+                if !str_util.vec_contains_str(&seen_names, name) {
+                    seen_names.push(str_util.make_string(name));
+                    let resolved = posix.canonical_or_own(p.as_str());
+                    discovered.push(DiscoveredAddon {
+                        name: str_util.make_string(name),
+                        path: resolved,
+                    });
+                }
+            }
+        }
+    }
+
+    // Sort discovered by module name so `modules` is strictly sorted (enables binary search).
+    sort_discovered_by_name(&mut discovered);
+
+    let mut modules: Vec<ModuleInfo> = Vec.new();
+    let mut non_installable_modules: Vec<String> = Vec.new();
+    let mut parse_errors: Vec<String> = Vec.new();
+
+    for i in 0usize..discovered.len() {
+        let mf_path = str_util.path_join(discovered[i].path.as_str(), "__manifest__.py");
+        match manifest.parse_manifest(mf_path.as_str()) {
+            Result.Ok(m) => {
+                if !m.installable {
+                    non_installable_modules.push(str_util.clone_string(&discovered[i].name));
+                } else {
+                    let is_local = str_util.path_starts_with(
+                        discovered[i].path.as_str(),
+                        ws.root.as_str(),
+                    );
+                    modules.push(ModuleInfo {
+                        name: str_util.clone_string(&discovered[i].name),
+                        path: str_util.clone_string(&discovered[i].path),
+                        is_local,
+                        manifest: m,
+                    });
+                }
+            }
+            Result.Err(e) => {
+                let mut err = str_util.clone_string(&discovered[i].name);
+                err.push_str(": ");
+                err.push_str(e.as_str());
+                parse_errors.push(err);
+            }
+        }
+    }
+    str_util.sort_strings(&mut non_installable_modules);
+
+    let load_order = topological_sort(&modules);
+
+    ModuleGraph {
+        root: str_util.clone_string(&ws.root),
+        modules,
+        non_installable_modules,
+        load_order,
+        parse_errors,
+    }
+}
+
+/// Deterministic Kahn's topological sort over `modules` (which are sorted by name).
+/// Implicitly adds `base` as a dependency of every other module when present.
+/// Falls back deterministically in lexicographical order on cycles.
+pub fn topological_sort(modules: &Vec<ModuleInfo>) -> Vec<String> {
+    let n = modules.len();
+    let mut in_degree: Vec<usize> = Vec.new();
+    let mut dependents: Vec<Vec<usize>> = Vec.new();
+    for step in 0usize..n {
+        in_degree.push(0);
+        dependents.push(Vec.new());
+    }
+
+    let base_idx = find_module_idx(modules, "base");
+
+    for idx in 0usize..n {
+        let mut dep_indices: Vec<usize> = Vec.new();
+        let deps = &modules[idx].manifest.depends;
+        for j in 0usize..deps.len() {
+            match find_module_idx(modules, deps[j].as_str()) {
+                Option.Some(didx) => {
+                    if didx != idx && !vec_contains_usize(&dep_indices, didx) {
+                        dep_indices.push(didx);
+                    }
+                }
+                Option.None => {}
+            }
+        }
+        match base_idx {
+            Option.Some(bidx) => {
+                if idx != bidx && !vec_contains_usize(&dep_indices, bidx) {
+                    dep_indices.push(bidx);
+                }
+            }
+            Option.None => {}
+        }
+        for j in 0usize..dep_indices.len() {
+            let didx = dep_indices[j];
+            dependents[didx].push(idx);
+            in_degree[idx] += 1;
+        }
+    }
+
+    // Because `modules` is already sorted lexicographically by name,
+    // smallest index == lexicographically smallest module name!
+    let mut visited: Vec<bool> = Vec.new();
+    for step in 0usize..n {
+        visited.push(false);
+    }
+
+    let mut order: Vec<String> = Vec.new();
+    let mut progress = true;
+    while progress && order.len() < n {
+        // Pick smallest unvisited index with in_degree == 0
+        let mut pick: Option<usize> = Option.None;
+        for i in 0usize..n {
+            if !visited[i] && in_degree[i] == 0 {
+                pick = Option.Some(i);
+                break;
+            }
+        }
+        match pick {
+            Option.Some(cur) => {
+                visited[cur] = true;
+                order.push(str_util.clone_string(&modules[cur].name));
+                for k in 0usize..dependents[cur].len() {
+                    let ch = dependents[cur][k];
+                    if in_degree[ch] > 0 {
+                        in_degree[ch] -= 1;
+                    }
+                }
+            }
+            Option.None => {
+                progress = false;
+            }
+        }
+    }
+
+    // Cycle-safe deterministic fallback (modules already sorted by name)
+    if order.len() < n {
+        for i in 0usize..n {
+            if !visited[i] {
+                order.push(str_util.clone_string(&modules[i].name));
+            }
+        }
+    }
+
+    order
+}
+
+fn vec_contains_usize(v: &Vec<usize>, target: usize) -> bool {
+    for i in 0usize..v.len() {
+        if v[i] == target {
+            return true;
+        }
+    }
+    false
+}
+
+fn order_rank(graph: &ModuleGraph, name: &str) -> usize {
+    for i in 0usize..graph.load_order.len() {
+        if str_eq(graph.load_order[i].as_str(), name) {
+            return i;
+        }
+    }
+    graph.load_order.len()
+}
+
+pub fn sort_by_load_order(graph: &ModuleGraph, items: &mut Vec<String>) {
+    let n = items.len();
+    if n <= 1 {
+        return;
+    }
+    let mut gap = n / 2;
+    while gap > 0 {
+        let mut i = gap;
+        while i < n {
+            let temp = str_util.clone_string(&items[i]);
+            let temp_rank = order_rank(graph, temp.as_str());
+            let mut j = i;
+            while j >= gap {
+                let prev_rank = order_rank(graph, items[j - gap].as_str());
+                let gt = if prev_rank != temp_rank {
+                    prev_rank > temp_rank
+                } else {
+                    str_util.cmp_str(items[j - gap].as_str(), temp.as_str()) > 0
+                };
+                if gt {
+                    let shifted = str_util.clone_string(&items[j - gap]);
+                    items[j] = shifted;
+                    j -= gap;
+                } else {
+                    break;
+                }
+            }
+            items[j] = temp;
+            i += 1;
+        }
+        gap /= 2;
+    }
+    str_util.dedup_sorted_strings(items);
+}
+
+pub fn deps_report(graph: &ModuleGraph, mod_name: &str) -> Result<DepsReport, String> {
+    let root_idx = match find_module_idx(&graph.modules, mod_name) {
+        Option.Some(idx) => idx,
+        Option.None => {
+            let mut msg = str_util.make_string("module '");
+            msg.push_str(mod_name);
+            msg.push_str("' not found in resolved addons_path");
+            return Result.Err(msg);
+        }
+    };
+
+    let n = graph.modules.len();
+    let base_idx = find_module_idx(&graph.modules, "base");
+
+    let direct_depends = str_util.clone_vec_string(&graph.modules[root_idx].manifest.depends);
+
+    // DFS transitive dependency closure
+    let mut visited: Vec<bool> = Vec.new();
+    for step in 0usize..n {
+        visited.push(false);
+    }
+    let mut missing: Vec<String> = Vec.new();
+    let mut stack: Vec<usize> = Vec.new();
+    stack.push(root_idx);
+
+    while stack.len() > 0 {
+        let cur = match stack.pop() {
+            Option.Some(c) => c,
+            Option.None => { break; }
+        };
+        if visited[cur] {
+            continue;
+        }
+        visited[cur] = true;
+        let deps = &graph.modules[cur].manifest.depends;
+        for j in 0usize..deps.len() {
+            let dep_name = deps[j].as_str();
+            match find_module_idx(&graph.modules, dep_name) {
+                Option.Some(didx) => {
+                    if !visited[didx] {
+                        stack.push(didx);
+                    }
+                }
+                Option.None => {
+                    str_util.vec_push_unique(&mut missing, str_util.make_string(dep_name));
+                }
+            }
+        }
+        match base_idx {
+            Option.Some(bidx) => {
+                if cur != bidx && !visited[bidx] {
+                    stack.push(bidx);
+                }
+            }
+            Option.None => {}
+        }
+    }
+    str_util.sort_strings(&mut missing);
+
+    // Fixed-point auto_install bridge expansion over dependency closure
+    let mut closure: Vec<bool> = Vec.new();
+    for i in 0usize..n {
+        closure.push(visited[i]);
+    }
+    let mut bridges: Vec<String> = Vec.new();
+    let mut added = true;
+    while added {
+        added = false;
+        for i in 0usize..n {
+            if closure[i] || !graph.modules[i].manifest.installable {
+                continue;
+            }
+            let triggers = match &graph.modules[i].manifest.auto_install {
+                &manifest.AutoInstall.Bool(is_auto) => {
+                    if !is_auto {
+                        false
+                    } else {
+                        let cdeps = &graph.modules[i].manifest.depends;
+                        if cdeps.len() == 0 {
+                            false
+                        } else {
+                            let mut all_in = true;
+                            for j in 0usize..cdeps.len() {
+                                match find_module_idx(&graph.modules, cdeps[j].as_str()) {
+                                    Option.Some(didx) => {
+                                        if !closure[didx] { all_in = false; }
+                                    }
+                                    Option.None => { all_in = false; }
+                                }
+                            }
+                            all_in
+                        }
+                    }
+                }
+                &manifest.AutoInstall.Modules(ref mods) => {
+                    if mods.len() == 0 {
+                        false
+                    } else {
+                        let mut all_in = true;
+                        for j in 0usize..mods.len() {
+                            match find_module_idx(&graph.modules, mods[j].as_str()) {
+                                Option.Some(didx) => {
+                                    if !closure[didx] { all_in = false; }
+                                }
+                                Option.None => { all_in = false; }
+                            }
+                        }
+                        all_in
+                    }
+                }
+            };
+            if triggers {
+                closure[i] = true;
+                bridges.push(str_util.clone_string(&graph.modules[i].name));
+                added = true;
+            }
+        }
+    }
+
+    // Reverse dependencies adjacency list
+    let mut rev_adj: Vec<Vec<usize>> = Vec.new();
+    for step in 0usize..n {
+        rev_adj.push(Vec.new());
+    }
+    for i in 0usize..n {
+        let deps = &graph.modules[i].manifest.depends;
+        for j in 0usize..deps.len() {
+            match find_module_idx(&graph.modules, deps[j].as_str()) {
+                Option.Some(didx) => {
+                    if !vec_contains_usize(&rev_adj[didx], i) {
+                        rev_adj[didx].push(i);
+                    }
+                }
+                Option.None => {}
+            }
+        }
+    }
+
+    let mut reverse_direct: Vec<String> = Vec.new();
+    for j in 0usize..rev_adj[root_idx].len() {
+        let ch = rev_adj[root_idx][j];
+        reverse_direct.push(str_util.clone_string(&graph.modules[ch].name));
+    }
+    str_util.sort_strings(&mut reverse_direct);
+    str_util.dedup_sorted_strings(&mut reverse_direct);
+
+    // BFS transitive reverse dependents
+    let mut rev_visited: Vec<bool> = Vec.new();
+    for step in 0usize..n {
+        rev_visited.push(false);
+    }
+    let mut queue: Vec<usize> = Vec.new();
+    let mut qhead: usize = 0;
+    queue.push(root_idx);
+    while qhead < queue.len() {
+        let cur = queue[qhead];
+        qhead += 1;
+        for j in 0usize..rev_adj[cur].len() {
+            let ch = rev_adj[cur][j];
+            if !rev_visited[ch] {
+                rev_visited[ch] = true;
+                queue.push(ch);
+            }
+        }
+    }
+    rev_visited[root_idx] = false;
+
+    let mut transitive_depends: Vec<String> = Vec.new();
+    let mut reverse_transitive: Vec<String> = Vec.new();
+    let mut universe_names: Vec<String> = Vec.new();
+
+    for i in 0usize..n {
+        if visited[i] && i != root_idx {
+            transitive_depends.push(str_util.clone_string(&graph.modules[i].name));
+        }
+        if rev_visited[i] {
+            reverse_transitive.push(str_util.clone_string(&graph.modules[i].name));
+        }
+        if closure[i] || rev_visited[i] {
+            universe_names.push(str_util.clone_string(&graph.modules[i].name));
+        }
+    }
+
+    sort_by_load_order(graph, &mut transitive_depends);
+    sort_by_load_order(graph, &mut bridges);
+    sort_by_load_order(graph, &mut reverse_transitive);
+    sort_by_load_order(graph, &mut universe_names);
+
+    let mut search_universe: Vec<ModuleEntry> = Vec.new();
+    for i in 0usize..universe_names.len() {
+        match find_module_idx(&graph.modules, universe_names[i].as_str()) {
+            Option.Some(midx) => {
+                search_universe.push(ModuleEntry {
+                    name: str_util.clone_string(&graph.modules[midx].name),
+                    version: str_util.clone_opt_string(&graph.modules[midx].manifest.version),
+                    path: str_util.clone_string(&graph.modules[midx].path),
+                    is_local: graph.modules[midx].is_local,
+                });
+            }
+            Option.None => {}
+        }
+    }
+
+    Result.Ok(DepsReport {
+        mod_name: str_util.make_string(mod_name),
+        version: str_util.clone_opt_string(&graph.modules[root_idx].manifest.version),
+        path: str_util.clone_string(&graph.modules[root_idx].path),
+        total_active_modules: n,
+        direct_depends,
+        transitive_depends,
+        missing_depends: missing,
+        auto_install_bridges: bridges,
+        reverse_depends_direct: reverse_direct,
+        reverse_depends_transitive: reverse_transitive,
+        search_universe_count: search_universe.len(),
+        search_universe,
+    })
+}
+
+pub fn render_deps_json(r: &DepsReport, with_universe: bool, pretty: bool) -> String {
+    let mut w = json.JsonWriter.new(pretty);
+    w.begin_object();
+    w.field_str("module", r.mod_name.as_str());
+    w.field_opt_str("version", &r.version);
+    w.field_str("path", r.path.as_str());
+    w.field_usize("total_active_modules", r.total_active_modules);
+    w.field_str_vec_nonempty("direct_depends", &r.direct_depends);
+    w.field_str_vec_nonempty("transitive_depends", &r.transitive_depends);
+    w.field_str_vec_nonempty("missing_depends", &r.missing_depends);
+    w.field_str_vec_nonempty("auto_install_bridges", &r.auto_install_bridges);
+    w.field_str_vec_nonempty("reverse_depends_direct", &r.reverse_depends_direct);
+    w.field_str_vec_nonempty("reverse_depends_transitive", &r.reverse_depends_transitive);
+    w.field_usize("search_universe_count", r.search_universe_count);
+    if with_universe && r.search_universe.len() > 0 {
+        w.key("search_universe");
+        w.begin_array();
+        for i in 0usize..r.search_universe.len() {
+            w.array_begin_object();
+            w.field_str("name", r.search_universe[i].name.as_str());
+            w.field_opt_str("version", &r.search_universe[i].version);
+            w.field_str("path", r.search_universe[i].path.as_str());
+            w.field_bool("is_local", r.search_universe[i].is_local);
+            w.end_object();
+        }
+        w.end_array();
+    }
+    w.end_object();
+    w.buf
+}
+
+pub fn render_deps_text(r: &DepsReport) -> String {
+    let mut lines: Vec<String> = Vec.new();
+
+    let mut l_mod = str_util.make_string("Module: ");
+    l_mod.push_str(r.mod_name.as_str());
+    l_mod.push_str(" (");
+    match &r.version {
+        &Option.Some(ref v) => l_mod.push_str(v.as_str()),
+        &Option.None => l_mod.push_str("unknown"),
+    }
+    l_mod.push(')');
+    lines.push(l_mod);
+
+    let mut l_path = str_util.make_string("Path: ");
+    l_path.push_str(r.path.as_str());
+    lines.push(l_path);
+
+    let mut l_uni = str_util.make_string("Search universe: ");
+    let uc = str_util.usize_to_string(r.search_universe_count);
+    l_uni.push_str(uc.as_str());
+    l_uni.push_str(" / ");
+    let tot = str_util.usize_to_string(r.total_active_modules);
+    l_uni.push_str(tot.as_str());
+    l_uni.push_str(" active modules");
+    lines.push(l_uni);
+
+    let mut l_dd = str_util.make_string("Direct depends (");
+    let dd_n = str_util.usize_to_string(r.direct_depends.len());
+    l_dd.push_str(dd_n.as_str());
+    l_dd.push_str("): ");
+    if r.direct_depends.len() == 0 {
+        l_dd.push_str("none");
+    } else {
+        let j = str_util.join_strings(&r.direct_depends, ", ");
+        l_dd.push_str(j.as_str());
+    }
+    lines.push(l_dd);
+
+    let mut l_td = str_util.make_string("Transitive depends (");
+    let td_n = str_util.usize_to_string(r.transitive_depends.len());
+    l_td.push_str(td_n.as_str());
+    l_td.push_str("): ");
+    if r.transitive_depends.len() == 0 {
+        l_td.push_str("none");
+    } else {
+        let j = str_util.join_strings(&r.transitive_depends, ", ");
+        l_td.push_str(j.as_str());
+    }
+    lines.push(l_td);
+
+    if r.auto_install_bridges.len() > 0 {
+        let mut l = str_util.make_string("Auto-install bridges (");
+        let n = str_util.usize_to_string(r.auto_install_bridges.len());
+        l.push_str(n.as_str());
+        l.push_str("): ");
+        let j = str_util.join_strings(&r.auto_install_bridges, ", ");
+        l.push_str(j.as_str());
+        lines.push(l);
+    }
+
+    if r.missing_depends.len() > 0 {
+        let mut l = str_util.make_string("Missing depends (");
+        let n = str_util.usize_to_string(r.missing_depends.len());
+        l.push_str(n.as_str());
+        l.push_str("): ");
+        let j = str_util.join_strings(&r.missing_depends, ", ");
+        l.push_str(j.as_str());
+        lines.push(l);
+    }
+
+    let mut l_rd = str_util.make_string("Reverse depends direct (");
+    let rd_n = str_util.usize_to_string(r.reverse_depends_direct.len());
+    l_rd.push_str(rd_n.as_str());
+    l_rd.push_str("): ");
+    if r.reverse_depends_direct.len() == 0 {
+        l_rd.push_str("none");
+    } else {
+        let j = str_util.join_strings(&r.reverse_depends_direct, ", ");
+        l_rd.push_str(j.as_str());
+    }
+    lines.push(l_rd);
+
+    if r.reverse_depends_transitive.len() > r.reverse_depends_direct.len() {
+        let mut l = str_util.make_string("Reverse depends transitive (");
+        let n = str_util.usize_to_string(r.reverse_depends_transitive.len());
+        l.push_str(n.as_str());
+        l.push_str("): ");
+        let j = str_util.join_strings(&r.reverse_depends_transitive, ", ");
+        l.push_str(j.as_str());
+        lines.push(l);
+    }
+
+    str_util.join_strings(&lines, "\n")
+}

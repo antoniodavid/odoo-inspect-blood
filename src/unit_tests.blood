@@ -1,0 +1,154 @@
+// Native Blood unit tests for odoo-inspect-blood (Slice 1-2).
+// Run with: `blood run src/unit_tests.blood`
+//
+// Note: We use a standalone `main()` runner instead of `#[test]` because
+// `blood test` currently copies each test into `/tmp/` and cannot resolve
+// sibling `mod` declarations.
+
+mod effects;
+mod env_cmd;
+mod graph;
+mod json;
+mod manifest;
+mod posix;
+mod str_util;
+mod workspace;
+
+fn assert_true(cond: bool, msg: &str) {
+    if !cond {
+        eprintln_str(msg);
+        panic(msg);
+    }
+}
+
+fn assert_eq_str(actual: &str, expected: &str) {
+    if !str_eq(actual, expected) {
+        eprint_str("expected: ");
+        eprintln_str(expected);
+        eprint_str("actual:   ");
+        eprintln_str(actual);
+        panic("string mismatch");
+    }
+}
+
+fn test_parse_multiline_manifest_with_comments_tuples_and_concat() {
+    let src = "# Header comment\n{\n    \"name\": \"My \"\n            \"Module\",\n    'version': '20.0.1.2.0',\n    \"license\": \"AGPL-3\",\n    \"depends\": (\n        \"base\",  # core\n        \"stock\",\n    ),\n    \"auto_install\": [\"sale\", \"stock\"],\n    \"data\": [\n        \"security/ir.access.csv\",\n        \"views/my_views.xml\",\n    ],\n    \"installable\": True,\n}\n";
+    let m = match manifest.parse_manifest_str(src) {
+        Result.Ok(v) => v,
+        Result.Err(e) => {
+            eprintln_str(e.as_str());
+            panic("manifest parse failed");
+        }
+    };
+    match &m.name {
+        &Option.Some(ref n) => assert_eq_str(n.as_str(), "My Module"),
+        &Option.None => panic("expected name"),
+    }
+    match &m.version {
+        &Option.Some(ref v) => assert_eq_str(v.as_str(), "20.0.1.2.0"),
+        &Option.None => panic("expected version"),
+    }
+    assert_true(m.depends.len() == 2, "expected 2 depends");
+    assert_eq_str(m.depends[0].as_str(), "base");
+    assert_eq_str(m.depends[1].as_str(), "stock");
+    match &m.auto_install {
+        &manifest.AutoInstall.Modules(ref mods) => {
+            assert_true(mods.len() == 2, "expected 2 auto_install modules");
+            assert_eq_str(mods[0].as_str(), "sale");
+            assert_eq_str(mods[1].as_str(), "stock");
+        }
+        _ => panic("expected AutoInstall.Modules"),
+    }
+    assert_true(m.security_files.len() == 1, "expected 1 security file");
+    assert_eq_str(m.security_files[0].as_str(), "security/ir.access.csv");
+    assert_true(m.installable, "expected installable=true");
+}
+
+fn test_parse_manifest_installable_false_and_triples() {
+    let src = "{\n    'name': '''Triple\nLine''',\n    'installable': False,\n    'auto_install': True,\n    'depends': ['base'],\n}\n";
+    let m = match manifest.parse_manifest_str(src) {
+        Result.Ok(v) => v,
+        Result.Err(_) => panic("manifest parse failed"),
+    };
+    assert_true(!m.installable, "expected installable=false");
+    match &m.auto_install {
+        &manifest.AutoInstall.Bool(b) => assert_true(b, "expected AutoInstall.Bool(true)"),
+        _ => panic("expected AutoInstall.Bool"),
+    }
+}
+
+fn test_parse_release_py_and_series() {
+    let txt = "# comment\nversion_info = (20, 0, 0, 'final', 0, '')\n";
+    match env_cmd.parse_release_py_str(txt) {
+        Option.Some(info) => {
+            assert_eq_str(info.series.as_str(), "20.0");
+            assert_eq_str(info.version_info.as_str(), "(20, 0, 0, 'final', 0, '')");
+        }
+        Option.None => panic("expected release info"),
+    }
+    match env_cmd.extract_series("18.0.1.2.3") {
+        Option.Some(s) => assert_eq_str(s.as_str(), "18.0"),
+        Option.None => panic("expected series"),
+    }
+    match env_cmd.looks_like_odoo_series("18.0") {
+        Option.Some(s) => assert_eq_str(s.as_str(), "18.0"),
+        Option.None => panic("expected branch series"),
+    }
+    match env_cmd.looks_like_odoo_series("main") {
+        Option.None => {}
+        Option.Some(_) => panic("main should not look like odoo series"),
+    }
+}
+
+fn test_parse_addons_yaml_ignores_comments_and_indented() {
+    let yaml = "# enterprise:\n#   - \"*\"\nmy-addons:\n  - \"*\"\noca-web:\n  - web_responsive\n";
+    let repos = workspace.parse_addons_yaml_repos_str(yaml);
+    assert_true(repos.len() == 2, "expected 2 repos");
+    assert_eq_str(repos[0].as_str(), "my-addons");
+    assert_eq_str(repos[1].as_str(), "oca-web");
+}
+
+fn test_json_escaping() {
+    let mut w = json.JsonWriter.new(false);
+    w.begin_object();
+    w.field_str("msg", "hello \"world\"\nline\\2");
+    w.field_bool("ok", true);
+    w.field_usize("count", 42);
+    w.end_object();
+    assert_eq_str(w.buf.as_str(), "{\"msg\":\"hello \\\"world\\\"\\nline\\\\2\",\"ok\":true,\"count\":42}");
+}
+
+fn test_readonly_audit_effect_handler() {
+    let count: i64 = with effects.CountingAudit {
+        stat_ops: 0,
+        file_reads: 0,
+        dir_reads: 0,
+        realpath_ops: 0,
+        git_reads: 0,
+    } handle {
+        perform effects.ReadOnlyAudit.on_read(effects.AUDIT_STAT());
+        perform effects.ReadOnlyAudit.on_read(effects.AUDIT_READ_FILE());
+        2
+    };
+    assert_true(count == 2, "expected handled result 2");
+}
+
+fn run_one(name: &str, f: fn() -> ()) {
+    print_str("  test ");
+    print_str(name);
+    print_str(" ... ");
+    f();
+    println_str("ok");
+}
+
+fn main() -> i32 {
+    println_str("running 6 Blood unit tests");
+    run_one("parse_multiline_manifest_with_comments_tuples_and_concat", test_parse_multiline_manifest_with_comments_tuples_and_concat);
+    run_one("parse_manifest_installable_false_and_triples", test_parse_manifest_installable_false_and_triples);
+    run_one("parse_release_py_and_series", test_parse_release_py_and_series);
+    run_one("parse_addons_yaml_ignores_comments_and_indented", test_parse_addons_yaml_ignores_comments_and_indented);
+    run_one("json_escaping", test_json_escaping);
+    run_one("readonly_audit_effect_handler", test_readonly_audit_effect_handler);
+    println_str("test result: ok. 6 passed; 0 failed");
+    0
+}

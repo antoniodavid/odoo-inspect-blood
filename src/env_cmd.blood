@@ -1,0 +1,641 @@
+// `env` subcommand implementation (Slice 1).
+//
+// Detects Odoo release series from odoo/release.py, git branch, edition
+// (community / enterprise + enterprise_present_inactive), resolved addons_path,
+// Doodba remappings, local addon manifests sample (up to 50), and named
+// discrepancies (`release_vs_manifest`, `release_vs_branch`).
+
+mod effects;
+mod json;
+mod manifest;
+mod posix;
+mod str_util;
+mod workspace;
+
+pub struct ReleaseInfo {
+    pub series: String,
+    pub version_info: String,
+}
+
+pub struct Discrepancy {
+    pub kind: String,
+    pub message: String,
+}
+
+pub struct LocalAddonInfo {
+    pub name: String,
+    pub version: Option<String>,
+    pub series: Option<String>,
+}
+
+pub struct EnvReport {
+    pub root: String,
+    pub odoo_src: Option<String>,
+    pub release_series: Option<String>,
+    pub release_version_info: Option<String>,
+    pub git_branch: Option<String>,
+    pub edition: String,
+    pub enterprise_present_inactive: bool,
+    pub source_kind: String,
+    pub config_file: Option<String>,
+    pub addons_yaml: Option<String>,
+    pub addons_paths: Vec<String>,
+    pub remappings: Vec<workspace.PathRemapping>,
+    pub local_addons_count: usize,
+    pub local_manifest_series: Vec<String>,
+    pub local_addons_sample: Vec<LocalAddonInfo>,
+    pub discrepancies: Vec<Discrepancy>,
+    pub warnings: Vec<String>,
+}
+
+struct SeriesCount {
+    series: String,
+    count: usize,
+}
+
+pub fn build_env_report(ws: &workspace.ResolvedWorkspace) -> EnvReport / {effects.ReadOnlyAudit} {
+    let mut release_series: Option<String> = Option.None;
+    let mut release_version_info: Option<String> = Option.None;
+    match &ws.odoo_src {
+        &Option.Some(ref src) => {
+            let rel_path = str_util.path_join(src.as_str(), "odoo/release.py");
+            match parse_release_py(rel_path.as_str()) {
+                Option.Some(info) => {
+                    release_series = Option.Some(info.series);
+                    release_version_info = Option.Some(info.version_info);
+                }
+                Option.None => {}
+            }
+        }
+        &Option.None => {}
+    }
+
+    let git_branch = posix.git_rev_parse_branch(ws.root.as_str());
+    let (edition, enterprise_present_inactive) = detect_edition(ws);
+    let local_addons = scan_local_addons(ws.root.as_str());
+
+    // Build sorted unique series + counts
+    let mut series_keys: Vec<String> = Vec.new();
+    for i in 0usize..local_addons.len() {
+        match &local_addons[i].series {
+            &Option.Some(ref s) => str_util.vec_push_unique(&mut series_keys, str_util.clone_string(s)),
+            &Option.None => {}
+        }
+    }
+    str_util.sort_strings(&mut series_keys);
+
+    let mut series_counts: Vec<SeriesCount> = Vec.new();
+    for i in 0usize..series_keys.len() {
+        let sk = series_keys[i].as_str();
+        let mut cnt: usize = 0;
+        for j in 0usize..local_addons.len() {
+            match &local_addons[j].series {
+                &Option.Some(ref s) => {
+                    if str_eq(s.as_str(), sk) {
+                        cnt += 1;
+                    }
+                }
+                &Option.None => {}
+            }
+        }
+        series_counts.push(SeriesCount {
+            series: str_util.clone_string(&series_keys[i]),
+            count: cnt,
+        });
+    }
+
+    let mut discrepancies: Vec<Discrepancy> = Vec.new();
+    match &release_series {
+        &Option.Some(ref rel) => {
+            for i in 0usize..series_counts.len() {
+                let ms = series_counts[i].series.as_str();
+                if !str_eq(ms, rel.as_str()) {
+                    let count = series_counts[i].count;
+                    let mut offenders: Vec<String> = Vec.new();
+                    for j in 0usize..local_addons.len() {
+                        let matches_ms = match &local_addons[j].series {
+                            &Option.Some(ref s) => str_eq(s.as_str(), ms),
+                            &Option.None => false,
+                        };
+                        if matches_ms {
+                            let label = match &local_addons[j].version {
+                                &Option.Some(ref v) => {
+                                    let mut lbl = str_util.clone_string(&local_addons[j].name);
+                                    lbl.push_str(" (");
+                                    lbl.push_str(v.as_str());
+                                    lbl.push(')');
+                                    lbl
+                                }
+                                &Option.None => str_util.clone_string(&local_addons[j].name),
+                            };
+                            offenders.push(label);
+                        }
+                    }
+                    let mut shown: Vec<String> = Vec.new();
+                    if offenders.len() > 10 {
+                        for k in 0usize..10 {
+                            shown.push(str_util.clone_string(&offenders[k]));
+                        }
+                        shown.push(str_util.make_string("..."));
+                    } else {
+                        shown = offenders;
+                    }
+                    let mut msg = str_util.make_string("release.py reports ");
+                    msg.push_str(rel.as_str());
+                    msg.push_str(" but ");
+                    let cnt_s = str_util.usize_to_string(count);
+                    msg.push_str(cnt_s.as_str());
+                    msg.push_str(" local addon manifest(s) declare ");
+                    msg.push_str(ms);
+                    msg.push_str(": ");
+                    let joined = str_util.join_strings(&shown, ", ");
+                    msg.push_str(joined.as_str());
+                    discrepancies.push(Discrepancy {
+                        kind: str_util.make_string("release_vs_manifest"),
+                        message: msg,
+                    });
+                }
+            }
+            match &git_branch {
+                &Option.Some(ref br) => {
+                    match looks_like_odoo_series(br.as_str()) {
+                        Option.Some(branch_series) => {
+                            if !str_eq(branch_series.as_str(), rel.as_str()) {
+                                let mut msg = str_util.make_string("release.py reports ");
+                                msg.push_str(rel.as_str());
+                                msg.push_str(" but current git branch is '");
+                                msg.push_str(br.as_str());
+                                msg.push('\'');
+                                discrepancies.push(Discrepancy {
+                                    kind: str_util.make_string("release_vs_branch"),
+                                    message: msg,
+                                });
+                            }
+                        }
+                        Option.None => {}
+                    }
+                }
+                &Option.None => {}
+            }
+        }
+        &Option.None => {}
+    }
+
+    let local_addons_count = local_addons.len();
+    let sample_len = if local_addons_count > 50 { 50usize } else { local_addons_count };
+    let mut local_addons_sample: Vec<LocalAddonInfo> = Vec.new();
+    for i in 0usize..sample_len {
+        local_addons_sample.push(LocalAddonInfo {
+            name: str_util.clone_string(&local_addons[i].name),
+            version: str_util.clone_opt_string(&local_addons[i].version),
+            series: str_util.clone_opt_string(&local_addons[i].series),
+        });
+    }
+
+    let mut remappings_copy: Vec<workspace.PathRemapping> = Vec.new();
+    for i in 0usize..ws.remappings.len() {
+        remappings_copy.push(workspace.PathRemapping {
+            from: str_util.clone_string(&ws.remappings[i].from),
+            to: str_util.clone_string(&ws.remappings[i].to),
+            reason: str_util.clone_string(&ws.remappings[i].reason),
+        });
+    }
+
+    EnvReport {
+        root: str_util.clone_string(&ws.root),
+        odoo_src: str_util.clone_opt_string(&ws.odoo_src),
+        release_series,
+        release_version_info,
+        git_branch,
+        edition,
+        enterprise_present_inactive,
+        source_kind: str_util.clone_string(&ws.source_kind),
+        config_file: str_util.clone_opt_string(&ws.config_file),
+        addons_yaml: str_util.clone_opt_string(&ws.addons_yaml),
+        addons_paths: str_util.clone_vec_string(&ws.addons_paths),
+        remappings: remappings_copy,
+        local_addons_count,
+        local_manifest_series: series_keys,
+        local_addons_sample,
+        discrepancies,
+        warnings: str_util.clone_vec_string(&ws.warnings),
+    }
+}
+
+pub fn render_env_json(r: &EnvReport, pretty: bool) -> String {
+    let mut w = json.JsonWriter.new(pretty);
+    w.begin_object();
+    w.field_str("root", r.root.as_str());
+    w.field_opt_str("odoo_src", &r.odoo_src);
+    w.field_opt_str("release_series", &r.release_series);
+    w.field_opt_str("release_version_info", &r.release_version_info);
+    w.field_opt_str("git_branch", &r.git_branch);
+    w.field_str("edition", r.edition.as_str());
+    w.field_bool("enterprise_present_inactive", r.enterprise_present_inactive);
+    w.field_str("source_kind", r.source_kind.as_str());
+    w.field_opt_str("config_file", &r.config_file);
+    w.field_opt_str("addons_yaml", &r.addons_yaml);
+    w.field_str_vec_nonempty("addons_paths", &r.addons_paths);
+    if r.remappings.len() > 0 {
+        w.key("remappings");
+        w.begin_array();
+        for i in 0usize..r.remappings.len() {
+            w.array_begin_object();
+            w.field_str("from", r.remappings[i].from.as_str());
+            w.field_str("to", r.remappings[i].to.as_str());
+            w.field_str("reason", r.remappings[i].reason.as_str());
+            w.end_object();
+        }
+        w.end_array();
+    }
+    w.field_usize("local_addons_count", r.local_addons_count);
+    w.field_str_vec_nonempty("local_manifest_series", &r.local_manifest_series);
+    if r.local_addons_sample.len() > 0 {
+        w.key("local_addons_sample");
+        w.begin_array();
+        for i in 0usize..r.local_addons_sample.len() {
+            w.array_begin_object();
+            w.field_str("name", r.local_addons_sample[i].name.as_str());
+            w.field_opt_str("version", &r.local_addons_sample[i].version);
+            w.field_opt_str("series", &r.local_addons_sample[i].series);
+            w.end_object();
+        }
+        w.end_array();
+    }
+    if r.discrepancies.len() > 0 {
+        w.key("discrepancies");
+        w.begin_array();
+        for i in 0usize..r.discrepancies.len() {
+            w.array_begin_object();
+            w.field_str("kind", r.discrepancies[i].kind.as_str());
+            w.field_str("message", r.discrepancies[i].message.as_str());
+            w.end_object();
+        }
+        w.end_array();
+    }
+    w.field_str_vec_nonempty("warnings", &r.warnings);
+    w.end_object();
+    w.buf
+}
+
+pub fn render_env_text(report: &EnvReport) -> String {
+    let mut lines: Vec<String> = Vec.new();
+
+    let mut l_root = str_util.make_string("Root: ");
+    l_root.push_str(report.root.as_str());
+    lines.push(l_root);
+
+    let mut l_rel = str_util.make_string("Odoo release: ");
+    match &report.release_series {
+        &Option.Some(ref s) => l_rel.push_str(s.as_str()),
+        &Option.None => l_rel.push_str("unknown"),
+    }
+    lines.push(l_rel);
+
+    match &report.odoo_src {
+        &Option.Some(ref src) => {
+            let mut l_src = str_util.make_string("Odoo source: ");
+            l_src.push_str(src.as_str());
+            lines.push(l_src);
+        }
+        &Option.None => {}
+    }
+
+    let mut l_br = str_util.make_string("Git branch: ");
+    match &report.git_branch {
+        &Option.Some(ref br) => l_br.push_str(br.as_str()),
+        &Option.None => l_br.push_str("none"),
+    }
+    lines.push(l_br);
+
+    let mut l_ed = str_util.make_string("Edition: ");
+    l_ed.push_str(report.edition.as_str());
+    if report.enterprise_present_inactive {
+        l_ed.push_str(" (enterprise dir present but inactive)");
+    }
+    lines.push(l_ed);
+
+    let mut l_sk = str_util.make_string("Resolution source: ");
+    l_sk.push_str(report.source_kind.as_str());
+    lines.push(l_sk);
+
+    match &report.config_file {
+        &Option.Some(ref cfg) => {
+            let mut l = str_util.make_string("Config file: ");
+            l.push_str(cfg.as_str());
+            lines.push(l);
+        }
+        &Option.None => {}
+    }
+
+    match &report.addons_yaml {
+        &Option.Some(ref yaml) => {
+            let mut l = str_util.make_string("Addons YAML: ");
+            l.push_str(yaml.as_str());
+            lines.push(l);
+        }
+        &Option.None => {}
+    }
+
+    let mut l_ap = str_util.make_string("Addons paths (");
+    let ap_n = str_util.usize_to_string(report.addons_paths.len());
+    l_ap.push_str(ap_n.as_str());
+    l_ap.push_str("):");
+    lines.push(l_ap);
+    for i in 0usize..report.addons_paths.len() {
+        let mut item = str_util.make_string("  - ");
+        item.push_str(report.addons_paths[i].as_str());
+        lines.push(item);
+    }
+
+    if report.remappings.len() > 0 {
+        lines.push(str_util.make_string("Remappings:"));
+        for i in 0usize..report.remappings.len() {
+            let mut item = str_util.make_string("  - ");
+            item.push_str(report.remappings[i].from.as_str());
+            item.push_str(" -> ");
+            item.push_str(report.remappings[i].to.as_str());
+            item.push_str(" (");
+            item.push_str(report.remappings[i].reason.as_str());
+            item.push(')');
+            lines.push(item);
+        }
+    }
+
+    let mut l_loc = str_util.make_string("Local addons: ");
+    let lc_n = str_util.usize_to_string(report.local_addons_count);
+    l_loc.push_str(lc_n.as_str());
+    l_loc.push_str(" (series: ");
+    if report.local_manifest_series.len() == 0 {
+        l_loc.push_str("none");
+    } else {
+        let joined = str_util.join_strings(&report.local_manifest_series, ", ");
+        l_loc.push_str(joined.as_str());
+    }
+    l_loc.push(')');
+    lines.push(l_loc);
+
+    if report.discrepancies.len() > 0 {
+        lines.push(str_util.make_string("Discrepancies:"));
+        for i in 0usize..report.discrepancies.len() {
+            let mut item = str_util.make_string("  - [");
+            item.push_str(report.discrepancies[i].kind.as_str());
+            item.push_str("] ");
+            item.push_str(report.discrepancies[i].message.as_str());
+            lines.push(item);
+        }
+    }
+
+    if report.warnings.len() > 0 {
+        lines.push(str_util.make_string("Warnings:"));
+        for i in 0usize..report.warnings.len() {
+            let mut item = str_util.make_string("  - ");
+            item.push_str(report.warnings[i].as_str());
+            lines.push(item);
+        }
+    }
+
+    str_util.join_strings(&lines, "\n")
+}
+
+pub fn parse_release_py_str(text: &str) -> Option<ReleaseInfo> {
+    let lines = str_util.split_lines(text);
+    for i in 0usize..lines.len() {
+        let trimmed = str_util.trim_str(lines[i].as_str());
+        match str_util.strip_prefix_str(trimmed.as_str(), "version_info") {
+            Option.Some(rest) => {
+                match str_util.find_byte(rest.as_str(), 61) {
+                    Option.Some(eq_pos) => {
+                        let val = str_util.trim_str(
+                            str_util.slice_str(rest.as_str(), eq_pos + 1, rest.as_bytes().len()).as_str(),
+                        );
+                        match str_util.strip_prefix_str(val.as_str(), "(") {
+                            Option.Some(after_open) => {
+                                match str_util.find_byte(after_open.as_str(), 41) {
+                                    Option.Some(close_pos) => {
+                                        let inside = str_util.slice_str(after_open.as_str(), 0, close_pos);
+                                        let parts = str_util.split_byte(inside.as_str(), 44);
+                                        if parts.len() >= 2 {
+                                            match str_util.parse_u32(parts[0].as_str()) {
+                                                Option.Some(major) => {
+                                                    match str_util.parse_u32(parts[1].as_str()) {
+                                                        Option.Some(minor) => {
+                                                            let mut series = str_util.u32_to_string(major);
+                                                            series.push('.');
+                                                            let minor_s = str_util.u32_to_string(minor);
+                                                            series.push_str(minor_s.as_str());
+
+                                                            let mut vinfo = str_util.make_string("(");
+                                                            vinfo.push_str(inside.as_str());
+                                                            vinfo.push(')');
+                                                            return Option.Some(ReleaseInfo {
+                                                                series,
+                                                                version_info: vinfo,
+                                                            });
+                                                        }
+                                                        Option.None => {}
+                                                    }
+                                                }
+                                                Option.None => {}
+                                            }
+                                        }
+                                    }
+                                    Option.None => {}
+                                }
+                            }
+                            Option.None => {}
+                        }
+                    }
+                    Option.None => {}
+                }
+            }
+            Option.None => {}
+        }
+    }
+    Option.None
+}
+
+pub fn parse_release_py(path: &str) -> Option<ReleaseInfo> / {effects.ReadOnlyAudit} {
+    match posix.read_file_to_string(path) {
+        Option.Some(text) => parse_release_py_str(text.as_str()),
+        Option.None => Option.None,
+    }
+}
+
+fn detect_edition(ws: &workspace.ResolvedWorkspace) -> (String, bool) / {effects.ReadOnlyAudit} {
+    let mut enterprise_active = false;
+    let mut checked_roots: Vec<String> = Vec.new();
+
+    for i in 0usize..ws.addons_paths.len() {
+        let ap = ws.addons_paths[i].as_str();
+        if str_util.contains_str(ap, "/enterprise") || str_util.ends_with_str(ap, "enterprise") {
+            enterprise_active = true;
+        }
+        match posix.list_dir_names(ap) {
+            Option.Some(entries) => {
+                for j in 0usize..entries.len() {
+                    let full = str_util.path_join(ap, entries[j].as_str());
+                    match posix.canonicalize(full.as_str()) {
+                        Option.Some(target) => {
+                            if str_util.contains_str(target.as_str(), "/enterprise/") {
+                                enterprise_active = true;
+                                break;
+                            }
+                        }
+                        Option.None => {}
+                    }
+                }
+            }
+            Option.None => {}
+        }
+        match str_util.path_parent(ap) {
+            Option.Some(par) => str_util.vec_push_unique(&mut checked_roots, par),
+            Option.None => {}
+        }
+    }
+
+    match &ws.odoo_src {
+        &Option.Some(ref src) => {
+            match str_util.path_parent(src.as_str()) {
+                Option.Some(par) => str_util.vec_push_unique(&mut checked_roots, par),
+                Option.None => {}
+            }
+        }
+        &Option.None => {}
+    }
+
+    match &ws.addons_yaml {
+        &Option.Some(ref yaml) => {
+            match str_util.path_parent(yaml.as_str()) {
+                Option.Some(par) => str_util.vec_push_unique(&mut checked_roots, par),
+                Option.None => {}
+            }
+        }
+        &Option.None => {}
+    }
+
+    let mut enterprise_inactive = false;
+    if !enterprise_active {
+        for i in 0usize..checked_roots.len() {
+            let ent = str_util.path_join(checked_roots[i].as_str(), "enterprise");
+            if posix.is_dir(ent.as_str()) {
+                match posix.list_dir_names(ent.as_str()) {
+                    Option.Some(entries) => {
+                        if entries.len() > 0 {
+                            enterprise_inactive = true;
+                            break;
+                        }
+                    }
+                    Option.None => {}
+                }
+            }
+        }
+    }
+
+    if enterprise_active {
+        (str_util.make_string("enterprise"), false)
+    } else {
+        (str_util.make_string("community"), enterprise_inactive)
+    }
+}
+
+fn scan_local_addons(root: &str) -> Vec<LocalAddonInfo> / {effects.ReadOnlyAudit} {
+    let mut addons: Vec<LocalAddonInfo> = Vec.new();
+    let root_mf = str_util.path_join(root, "__manifest__.py");
+    if posix.is_file(root_mf.as_str()) {
+        let name = match str_util.path_file_name(root) {
+            Option.Some(n) => n,
+            Option.None => str_util.make_string("addon"),
+        };
+        let version = match manifest.parse_manifest(root_mf.as_str()) {
+            Result.Ok(m) => m.version,
+            Result.Err(_) => Option.None,
+        };
+        let series = match &version {
+            &Option.Some(ref v) => extract_series(v.as_str()),
+            &Option.None => Option.None,
+        };
+        addons.push(LocalAddonInfo { name, version, series });
+        return addons;
+    }
+
+    let mut names = match posix.list_dir_names(root) {
+        Option.Some(ns) => ns,
+        Option.None => return addons,
+    };
+    str_util.sort_strings(&mut names);
+
+    for i in 0usize..names.len() {
+        let name = names[i].as_str();
+        if str_util.starts_with_str(name, ".") {
+            continue;
+        }
+        let p = str_util.path_join(root, name);
+        if !posix.is_dir(p.as_str()) {
+            continue;
+        }
+        let mf = str_util.path_join(p.as_str(), "__manifest__.py");
+        if !posix.is_file(mf.as_str()) {
+            continue;
+        }
+        let version = match manifest.parse_manifest(mf.as_str()) {
+            Result.Ok(m) => m.version,
+            Result.Err(_) => Option.None,
+        };
+        let series = match &version {
+            &Option.Some(ref v) => extract_series(v.as_str()),
+            &Option.None => Option.None,
+        };
+        addons.push(LocalAddonInfo {
+            name: str_util.make_string(name),
+            version,
+            series,
+        });
+    }
+    addons
+}
+
+pub fn extract_series(version: &str) -> Option<String> {
+    let parts = str_util.split_byte(version, 46);
+    if parts.len() < 2 {
+        return Option.None;
+    }
+    let major = match str_util.parse_u32(parts[0].as_str()) {
+        Option.Some(v) => v,
+        Option.None => return Option.None,
+    };
+    let minor = match str_util.parse_u32(parts[1].as_str()) {
+        Option.Some(v) => v,
+        Option.None => return Option.None,
+    };
+    let mut out = str_util.u32_to_string(major);
+    out.push('.');
+    let minor_s = str_util.u32_to_string(minor);
+    out.push_str(minor_s.as_str());
+    Option.Some(out)
+}
+
+pub fn looks_like_odoo_series(branch: &str) -> Option<String> {
+    let cleaned = str_util.trim_str(branch);
+    let parts = str_util.split_byte(cleaned.as_str(), 46);
+    if parts.len() != 2 {
+        return Option.None;
+    }
+    let major = match str_util.parse_u32(parts[0].as_str()) {
+        Option.Some(v) => v,
+        Option.None => return Option.None,
+    };
+    let minor = match str_util.parse_u32(parts[1].as_str()) {
+        Option.Some(v) => v,
+        Option.None => return Option.None,
+    };
+    if major >= 10 && major <= 30 {
+        let mut out = str_util.u32_to_string(major);
+        out.push('.');
+        let minor_s = str_util.u32_to_string(minor);
+        out.push_str(minor_s.as_str());
+        Option.Some(out)
+    } else {
+        Option.None
+    }
+}

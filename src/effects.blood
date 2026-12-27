@@ -1,0 +1,45 @@
+// Algebraic effect enforcing and auditing odoo-inspect's 100% static,
+// read-only invariant.
+//
+// Every host filesystem or read-only git inspection performs an operation on
+// `ReadOnlyAudit`, making side effects explicit in function signatures
+// (`fn ... / {ReadOnlyAudit}`) while keeping resumed payloads <= 8 bytes
+// (Blood GAP-15).
+
+pub fn AUDIT_STAT() -> i32 { 1 }
+pub fn AUDIT_READ_FILE() -> i32 { 2 }
+pub fn AUDIT_READ_DIR() -> i32 { 3 }
+pub fn AUDIT_REALPATH() -> i32 { 4 }
+pub fn AUDIT_GIT_READ() -> i32 { 5 }
+
+pub effect ReadOnlyAudit {
+    op on_read(kind: i32) -> ();
+}
+
+/// Deep handler that counts every static read operation performed during an
+/// inspection run. Because Blood's effect system tracks `ReadOnlyAudit` in
+/// signatures, mutating operations cannot sneak into the static pipeline.
+pub deep handler CountingAudit for ReadOnlyAudit {
+    let mut stat_ops: i64
+    let mut file_reads: i64
+    let mut dir_reads: i64
+    let mut realpath_ops: i64
+    let mut git_reads: i64
+
+    return(x) { x }
+
+    op on_read(kind) {
+        if kind == 1 {
+            stat_ops += 1;
+        } else if kind == 2 {
+            file_reads += 1;
+        } else if kind == 3 {
+            dir_reads += 1;
+        } else if kind == 4 {
+            realpath_ops += 1;
+        } else if kind == 5 {
+            git_reads += 1;
+        }
+        resume(())
+    }
+}

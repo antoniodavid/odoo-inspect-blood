@@ -1,0 +1,178 @@
+// Deterministic JSON serializer supporting both `json-compact` (single-line)
+// and `json` (2-space pretty-printed), matching serde_json output formatting.
+
+mod str_util;
+
+pub struct JsonWriter {
+    pub buf: String,
+    pub pretty: bool,
+    pub indent: usize,
+    pub needs_comma: Vec<bool>,
+}
+
+impl JsonWriter {
+    pub fn new(pretty: bool) -> JsonWriter {
+        JsonWriter {
+            buf: String.new(),
+            pretty,
+            indent: 0,
+            needs_comma: Vec.new(),
+        }
+    }
+
+    fn push_indent(self: &mut JsonWriter) {
+        for step in 0usize..self.indent {
+            self.buf.push_str("  ");
+        }
+    }
+
+    fn before_entry(self: &mut JsonWriter) {
+        let depth = self.needs_comma.len();
+        if depth > 0 {
+            let idx = depth - 1;
+            if self.needs_comma[idx] {
+                self.buf.push(',');
+            }
+            self.needs_comma[idx] = true;
+            if self.pretty {
+                self.buf.push('\n');
+                self.push_indent();
+            }
+        }
+    }
+
+    pub fn begin_object(self: &mut JsonWriter) {
+        self.buf.push('{');
+        self.indent += 1;
+        self.needs_comma.push(false);
+    }
+
+    pub fn end_object(self: &mut JsonWriter) {
+        let had_items = match self.needs_comma.pop() {
+            Option.Some(b) => b,
+            Option.None => false,
+        };
+        if self.indent > 0 {
+            self.indent -= 1;
+        }
+        if self.pretty && had_items {
+            self.buf.push('\n');
+            self.push_indent();
+        }
+        self.buf.push('}');
+    }
+
+    pub fn begin_array(self: &mut JsonWriter) {
+        self.buf.push('[');
+        self.indent += 1;
+        self.needs_comma.push(false);
+    }
+
+    pub fn end_array(self: &mut JsonWriter) {
+        let had_items = match self.needs_comma.pop() {
+            Option.Some(b) => b,
+            Option.None => false,
+        };
+        if self.indent > 0 {
+            self.indent -= 1;
+        }
+        if self.pretty && had_items {
+            self.buf.push('\n');
+            self.push_indent();
+        }
+        self.buf.push(']');
+    }
+
+    pub fn key(self: &mut JsonWriter, k: &str) {
+        self.before_entry();
+        write_escaped_string(&mut self.buf, k);
+        if self.pretty {
+            self.buf.push_str(": ");
+        } else {
+            self.buf.push(':');
+        }
+    }
+
+    pub fn field_str(self: &mut JsonWriter, k: &str, v: &str) {
+        self.key(k);
+        write_escaped_string(&mut self.buf, v);
+    }
+
+    pub fn field_opt_str(self: &mut JsonWriter, k: &str, opt: &Option<String>) {
+        match opt {
+            &Option.Some(ref s) => self.field_str(k, s.as_str()),
+            &Option.None => {}
+        }
+    }
+
+    pub fn field_bool(self: &mut JsonWriter, k: &str, v: bool) {
+        self.key(k);
+        if v {
+            self.buf.push_str("true");
+        } else {
+            self.buf.push_str("false");
+        }
+    }
+
+    pub fn field_usize(self: &mut JsonWriter, k: &str, v: usize) {
+        self.key(k);
+        let s = str_util.usize_to_string(v);
+        self.buf.push_str(s.as_str());
+    }
+
+    pub fn field_str_vec_nonempty(self: &mut JsonWriter, k: &str, items: &Vec<String>) {
+        if items.len() == 0 {
+            return;
+        }
+        self.key(k);
+        self.begin_array();
+        for i in 0usize..items.len() {
+            self.before_entry();
+            write_escaped_string(&mut self.buf, items[i].as_str());
+        }
+        self.end_array();
+    }
+
+    pub fn array_begin_object(self: &mut JsonWriter) {
+        self.before_entry();
+        self.begin_object();
+    }
+}
+
+fn hex_digit(n: u8) -> char {
+    if n < 10 {
+        (48 + n) as char
+    } else {
+        (87 + n) as char
+    }
+}
+
+pub fn write_escaped_string(buf: &mut String, s: &str) {
+    buf.push('"');
+    let bytes = s.as_bytes();
+    for i in 0usize..bytes.len() {
+        let b = bytes[i];
+        if b == 34 {
+            buf.push_str("\\\"");
+        } else if b == 92 {
+            buf.push_str("\\\\");
+        } else if b == 8 {
+            buf.push_str("\\b");
+        } else if b == 12 {
+            buf.push_str("\\f");
+        } else if b == 10 {
+            buf.push_str("\\n");
+        } else if b == 13 {
+            buf.push_str("\\r");
+        } else if b == 9 {
+            buf.push_str("\\t");
+        } else if b < 32 {
+            buf.push_str("\\u00");
+            buf.push(hex_digit(b / 16));
+            buf.push(hex_digit(b % 16));
+        } else {
+            buf.push(b as char);
+        }
+    }
+    buf.push('"');
+}
