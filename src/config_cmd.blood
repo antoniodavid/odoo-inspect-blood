@@ -34,6 +34,52 @@ priv fn is_secret_key(key: str) -> bool {
         || low.contains("api_key") || low.contains("apikey") || low.contains("private_key") || low.contains("credential")
 }
 
+priv fn receiver_start_line(toks: Vec<odoo_inspect.py_ast.PyToken>, dot_pos: u64) -> u64 {
+    let cur = dot_pos
+    let line = toks[dot_pos].line
+    // At `dot_pos`, we are on `.`; the immediately preceding token must be an atom (`Ident`, `)`, `]`),
+    // and before an `Ident` only `.` can continue the receiver chain.
+    let expect_atom = true
+    while cur > 0 {
+        let prev = cur - 1
+        let pk = toks[prev].kind
+        if expect_atom {
+            if pk is .Ident {
+                line = toks[prev].line
+                cur = prev
+                expect_atom = false
+            } else if pk is .RParen || pk is .RBracket {
+                let d: i64 = 1
+                let p = prev
+                while p > 0 && d > 0 {
+                    p -= 1
+                    let tk = toks[p].kind
+                    if tk is .RParen || tk is .RBracket { d += 1 }
+                    else if tk is .LParen || tk is .LBracket { d -= 1 }
+                }
+                if d == 0 {
+                    line = toks[p].line
+                    cur = p
+                    // Before `(` or `[`, another atom (callee/object) may directly precede it!
+                    expect_atom = true
+                } else {
+                    break
+                }
+            } else {
+                break
+            }
+        } else {
+            if pk is .Dot {
+                cur = prev
+                expect_atom = true
+            } else {
+                break
+            }
+        }
+    }
+    line
+}
+
 priv fn scan_py_config(
     src: str,
     mod_name: str,
@@ -78,7 +124,7 @@ priv fn scan_py_config(
         {
             let kind = toks[pos].text.clone()
             // Match Rust line: start of call node (receiver start line, usually same line as `.get_param`)
-            let call_line = toks[pos].line
+            let call_line = receiver_start_line(toks, pos - 1)
             let (pa, ka, _) = odoo_inspect.py_ast.parse_call_args(toks, pos + 1, len)
             let key: Option<str> = match odoo_inspect.py_ast.find_kw_str(ka, "key") {
                 .Some(k) => .Some(k),
