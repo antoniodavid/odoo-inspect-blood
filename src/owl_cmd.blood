@@ -1,0 +1,1082 @@
+// `owl` subcommand (Slice 15).
+//
+// Mirrors Rust `src/owl_cmd.rs`:
+// Inventories manifest `assets` bundles, OWL JS/TS components (`class X extends Y`
+// + `static template = "..."` + resolved `template_path`), registry entries
+// (`.category("...").add("...", ...)`), `patch(...)` calls, and client QWeb
+// `<t t-name="..." t-inherit="...">` templates.
+
+mod effects;
+mod graph;
+mod json;
+mod posix;
+mod str_util;
+mod xml_parser;
+
+pub struct AssetBundleEntry {
+    pub mod_name: String,
+    pub is_local: bool,
+    pub bundle: String,
+    pub directive: String,
+    pub target: Option<String>,
+    pub spec: String,
+    pub manifest_path: String,
+}
+
+pub struct OwlComponentInfo {
+    pub mod_name: String,
+    pub is_local: bool,
+    pub name: String,
+    pub extends: String,
+    pub template: Option<String>,
+    pub template_path: Option<String>,
+    pub path: String,
+    pub file: String,
+    pub line: usize,
+}
+
+pub struct RegistryEntryInfo {
+    pub mod_name: String,
+    pub is_local: bool,
+    pub category: String,
+    pub key: String,
+    pub path: String,
+    pub file: String,
+    pub line: usize,
+}
+
+pub struct JsPatchInfo {
+    pub mod_name: String,
+    pub is_local: bool,
+    pub target: String,
+    pub path: String,
+    pub file: String,
+    pub line: usize,
+}
+
+pub struct ClientTemplateInfo {
+    pub mod_name: String,
+    pub is_local: bool,
+    pub t_name: Option<String>,
+    pub t_inherit: Option<String>,
+    pub t_inherit_mode: Option<String>,
+    pub path: String,
+    pub file: String,
+    pub line: usize,
+}
+
+pub struct OwlReport {
+    pub scope_module: Option<String>,
+    pub bundle_filter: Option<String>,
+    pub symbol_filter: Option<String>,
+    pub only_local: bool,
+    pub modules_scanned: usize,
+    pub asset_entries: Vec<AssetBundleEntry>,
+    pub components: Vec<OwlComponentInfo>,
+    pub registries: Vec<RegistryEntryInfo>,
+    pub patches: Vec<JsPatchInfo>,
+    pub templates: Vec<ClientTemplateInfo>,
+}
+
+pub struct OwlQuery {
+    pub scope_module: Option<String>,
+    pub bundle: Option<String>,
+    pub symbol: Option<String>,
+    pub only_local: bool,
+}
+
+struct QuotedRes {
+    val: String,
+    consumed: usize,
+}
+
+struct ClassSpan {
+    decl_pos: usize,
+    body_start: usize,
+    cls_name: String,
+    base: String,
+}
+
+struct StrKV {
+    key: String,
+    val: String,
+}
+
+fn line_at(text: &str, byte_idx: usize) -> usize {
+    let bytes = text.as_bytes();
+    let limit = if byte_idx > bytes.len() { bytes.len() } else { byte_idx };
+    let mut lines: usize = 1;
+    for i in 0usize..limit {
+        if bytes[i] == 10 {
+            lines += 1;
+        }
+    }
+    lines
+}
+
+fn is_js_ident(b: u8) -> bool {
+    (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || (b >= 48 && b <= 57) || b == 95 || b == 36
+}
+
+fn find_sub_from(hay: &str, start: usize, needle: &str) -> Option<usize> {
+    let hb = hay.as_bytes();
+    let nb = needle.as_bytes();
+    if nb.len() == 0 || start + nb.len() > hb.len() {
+        return Option.None;
+    }
+    let limit = hb.len() - nb.len();
+    let mut i = start;
+    while i <= limit {
+        let mut ok = true;
+        let mut j: usize = 0;
+        while j < nb.len() {
+            if hb[i + j] != nb[j] {
+                ok = false;
+                j = nb.len();
+            } else {
+                j += 1;
+            }
+        }
+        if ok {
+            return Option.Some(i);
+        }
+        i += 1;
+    }
+    Option.None
+}
+
+fn read_quoted_at(s: &str, start: usize) -> Option<QuotedRes> {
+    let bytes = s.as_bytes();
+    let len = bytes.len();
+    let mut i = start;
+    while i < len && str_util.is_ws(bytes[i]) {
+        i += 1;
+    }
+    if i >= len {
+        return Option.None;
+    }
+    let q = bytes[i];
+    if q != 34 && q != 39 && q != 96 {
+        return Option.None;
+    }
+    i += 1;
+    let vstart = i;
+    while i < len && bytes[i] != q {
+        i += 1;
+    }
+    if i >= len {
+        return Option.None;
+    }
+    let val = str_util.slice_str(s, vstart, i);
+    Option.Some(QuotedRes { val, consumed: (i + 1) - start })
+}
+
+fn extract_static_template(body: &str) -> Option<String> {
+    let bytes = body.as_bytes();
+    let mut pos: usize = 0;
+    let mut searching = true;
+    while searching {
+        match find_sub_from(body, pos, "static") {
+            Option.Some(abs) => {
+                pos = abs + 6;
+                let prev_ok = abs == 0 || !is_js_ident(bytes[abs - 1]);
+                if !prev_ok {
+                    continue;
+                }
+                let mut cur = pos;
+                while cur < bytes.len() && str_util.is_ws(bytes[cur]) { cur += 1; }
+                let rest = str_util.slice_str(body, cur, bytes.len());
+                match str_util.strip_prefix_str(rest.as_str(), "template") {
+                    Option.Some(after_t) => {
+                        let at = str_util.trim_str(after_t.as_str());
+                        match str_util.strip_prefix_str(at.as_str(), "=") {
+                            Option.Some(after_eq) => {
+                                match read_quoted_at(after_eq.as_str(), 0) {
+                                    Option.Some(qr) => return Option.Some(qr.val),
+                                    Option.None => {}
+                                }
+                            }
+                            Option.None => {}
+                        }
+                    }
+                    Option.None => {}
+                }
+            }
+            Option.None => { searching = false; }
+        }
+    }
+    Option.None
+}
+
+fn parse_js_owl(
+    mod_name: &str,
+    is_local: bool,
+    canon_path: &str,
+    rel: &str,
+    src: &str,
+    components: &mut Vec<OwlComponentInfo>,
+    registries: &mut Vec<RegistryEntryInfo>,
+    patches: &mut Vec<JsPatchInfo>,
+) {
+    let bytes = src.as_bytes();
+    let slen = bytes.len();
+
+    // 1. Components (`class Foo extends Bar`)
+    let mut spans: Vec<ClassSpan> = Vec.new();
+    let mut search: usize = 0;
+    let mut cont = true;
+    while cont {
+        match find_sub_from(src, search, "class ") {
+            Option.Some(abs) => {
+                search = abs + 6;
+                let prev_ok = abs == 0 || !is_js_ident(bytes[abs - 1]);
+                if !prev_ok { continue; }
+                let mut cur = search;
+                let nstart = cur;
+                while cur < slen && is_js_ident(bytes[cur]) { cur += 1; }
+                if cur == nstart { continue; }
+                let cls_name = str_util.slice_str(src, nstart, cur);
+                while cur < slen && str_util.is_ws(bytes[cur]) { cur += 1; }
+                // Must start with "extends "
+                let mut is_ext = false;
+                if cur + 8 <= slen {
+                    let sub = str_util.slice_str(src, cur, cur + 8);
+                    if str_eq(sub.as_str(), "extends ") {
+                        is_ext = true;
+                        cur += 8;
+                    }
+                }
+                if !is_ext { continue; }
+                while cur < slen && str_util.is_ws(bytes[cur]) { cur += 1; }
+                let bstart = cur;
+                while cur < slen && (is_js_ident(bytes[cur]) || bytes[cur] == 46) { cur += 1; }
+                if cur == bstart { continue; }
+                let base = str_util.slice_str(src, bstart, cur);
+                match find_sub_from(src, cur, "{") {
+                    Option.Some(brace_pos) => {
+                        spans.push(ClassSpan {
+                            decl_pos: abs,
+                            body_start: brace_pos,
+                            cls_name,
+                            base,
+                        });
+                    }
+                    Option.None => {}
+                }
+            }
+            Option.None => { cont = false; }
+        }
+    }
+
+    for i in 0usize..spans.len() {
+        let end_bound = if i + 1 < spans.len() { spans[i + 1].decl_pos } else { slen };
+        let body_slice = str_util.slice_str(src, spans[i].body_start, end_bound);
+        let template = extract_static_template(body_slice.as_str());
+        components.push(OwlComponentInfo {
+            mod_name: str_util.make_string(mod_name),
+            is_local,
+            name: str_util.clone_string(&spans[i].cls_name),
+            extends: str_util.clone_string(&spans[i].base),
+            template,
+            template_path: Option.None,
+            path: str_util.make_string(canon_path),
+            file: str_util.make_string(rel),
+            line: line_at(src, spans[i].decl_pos),
+        });
+    }
+
+    // 2. Registry entries (`.category("cat").add("key", ...)`)
+    let mut rpos: usize = 0;
+    let mut rcont = true;
+    while rcont {
+        match find_sub_from(src, rpos, ".category(") {
+            Option.Some(abs) => {
+                rpos = abs + 10;
+                match read_quoted_at(src, rpos) {
+                    Option.Some(cat_res) => {
+                        let mut cur = rpos + cat_res.consumed;
+                        while cur < slen && str_util.is_ws(bytes[cur]) { cur += 1; }
+                        if cur < slen && bytes[cur] == 41 {
+                            cur += 1;
+                            while cur < slen && str_util.is_ws(bytes[cur]) { cur += 1; }
+                            if cur + 5 <= slen && str_eq(str_util.slice_str(src, cur, cur + 5).as_str(), ".add(") {
+                                cur += 5;
+                                match read_quoted_at(src, cur) {
+                                    Option.Some(key_res) => {
+                                        registries.push(RegistryEntryInfo {
+                                            mod_name: str_util.make_string(mod_name),
+                                            is_local,
+                                            category: cat_res.val,
+                                            key: key_res.val,
+                                            path: str_util.make_string(canon_path),
+                                            file: str_util.make_string(rel),
+                                            line: line_at(src, abs),
+                                        });
+                                    }
+                                    Option.None => {}
+                                }
+                            }
+                        }
+                    }
+                    Option.None => {}
+                }
+            }
+            Option.None => { rcont = false; }
+        }
+    }
+
+    // 3. `patch(<Target>, ...)` calls
+    let mut ppos: usize = 0;
+    let mut pcont = true;
+    while pcont {
+        match find_sub_from(src, ppos, "patch(") {
+            Option.Some(abs) => {
+                ppos = abs + 6;
+                let before_raw = str_util.slice_str(src, 0, abs);
+                let before = str_util.trim_str(before_raw.as_str());
+                let bb = before.as_bytes();
+                let bad_before = str_util.ends_with_str(before.as_str(), "function")
+                    || str_util.ends_with_str(before.as_str(), ".")
+                    || (bb.len() > 0 && is_js_ident(bb[bb.len() - 1]));
+                if bad_before { continue; }
+                let mut end_t = ppos;
+                while end_t < slen && bytes[end_t] != 44 && bytes[end_t] != 41 {
+                    end_t += 1;
+                }
+                if end_t >= slen { continue; }
+                let targ = str_util.normalize_whitespace(str_util.slice_str(src, ppos, end_t).as_str());
+                if targ.len() == 0 || str_util.contains_str(targ.as_str(), "=") || targ.as_bytes().len() > 100 {
+                    continue;
+                }
+                patches.push(JsPatchInfo {
+                    mod_name: str_util.make_string(mod_name),
+                    is_local,
+                    target: targ,
+                    path: str_util.make_string(canon_path),
+                    file: str_util.make_string(rel),
+                    line: line_at(src, abs),
+                });
+            }
+            Option.None => { pcont = false; }
+        }
+    }
+}
+
+fn parse_client_xml(
+    mod_name: &str,
+    is_local: bool,
+    canon_path: &str,
+    rel: &str,
+    src: &str,
+    templates: &mut Vec<ClientTemplateInfo>,
+) {
+    let doc = match xml_parser.parse_xml(src) {
+        Result.Ok(d) => d,
+        Result.Err(_) => { return; }
+    };
+    let elems = xml_parser.all_elements(&doc);
+    for i in 0usize..elems.len() {
+        let nid = elems[i];
+        if !str_eq(doc.nodes[nid].tag.as_str(), "t") { continue; }
+        let t_name = match xml_parser.attr(&doc, nid, "t-name") {
+            Option.Some(v) => { let t = str_util.trim_str(v.as_str()); if t.len() > 0 { Option.Some(t) } else { Option.None } }
+            Option.None => Option.None,
+        };
+        let t_inherit = match xml_parser.attr(&doc, nid, "t-inherit") {
+            Option.Some(v) => { let t = str_util.trim_str(v.as_str()); if t.len() > 0 { Option.Some(t) } else { Option.None } }
+            Option.None => Option.None,
+        };
+        let both_none = match &t_name {
+            &Option.None => match &t_inherit { &Option.None => true, &Option.Some(_) => false },
+            &Option.Some(_) => false,
+        };
+        if both_none { continue; }
+        let t_inherit_mode = match xml_parser.attr(&doc, nid, "t-inherit-mode") {
+            Option.Some(v) => { let t = str_util.trim_str(v.as_str()); if t.len() > 0 { Option.Some(t) } else { Option.None } }
+            Option.None => Option.None,
+        };
+        templates.push(ClientTemplateInfo {
+            mod_name: str_util.make_string(mod_name),
+            is_local,
+            t_name,
+            t_inherit,
+            t_inherit_mode,
+            path: str_util.make_string(canon_path),
+            file: str_util.make_string(rel),
+            line: doc.nodes[nid].line,
+        });
+    }
+}
+
+fn walk_static_files(mod_path: &str) -> Vec<String> / {effects.ReadOnlyAudit} {
+    let static_src = str_util.path_join(mod_path, "static/src");
+    let mut skip_dirs: Vec<String> = Vec.new();
+    skip_dirs.push(str_util.make_string("lib"));
+    skip_dirs.push(str_util.make_string("node_modules"));
+    let mut exts: Vec<String> = Vec.new();
+    exts.push(str_util.make_string("js"));
+    exts.push(str_util.make_string("ts"));
+    exts.push(str_util.make_string("mjs"));
+    exts.push(str_util.make_string("xml"));
+    let skip_names: Vec<String> = Vec.new();
+    let files = posix.walk_files_fast(static_src.as_str(), &skip_dirs, &exts, &skip_names);
+    let mut out: Vec<String> = Vec.new();
+    for i in 0usize..files.len() {
+        if !str_util.ends_with_str(files[i].as_str(), ".min.js") {
+            out.push(str_util.clone_string(&files[i]));
+        }
+    }
+    out
+}
+
+fn clone_asset(a: &AssetBundleEntry) -> AssetBundleEntry {
+    AssetBundleEntry {
+        mod_name: str_util.clone_string(&a.mod_name),
+        is_local: a.is_local,
+        bundle: str_util.clone_string(&a.bundle),
+        directive: str_util.clone_string(&a.directive),
+        target: str_util.clone_opt_string(&a.target),
+        spec: str_util.clone_string(&a.spec),
+        manifest_path: str_util.clone_string(&a.manifest_path),
+    }
+}
+
+fn clone_comp(c: &OwlComponentInfo) -> OwlComponentInfo {
+    OwlComponentInfo {
+        mod_name: str_util.clone_string(&c.mod_name),
+        is_local: c.is_local,
+        name: str_util.clone_string(&c.name),
+        extends: str_util.clone_string(&c.extends),
+        template: str_util.clone_opt_string(&c.template),
+        template_path: str_util.clone_opt_string(&c.template_path),
+        path: str_util.clone_string(&c.path),
+        file: str_util.clone_string(&c.file),
+        line: c.line,
+    }
+}
+
+fn clone_reg(r: &RegistryEntryInfo) -> RegistryEntryInfo {
+    RegistryEntryInfo {
+        mod_name: str_util.clone_string(&r.mod_name),
+        is_local: r.is_local,
+        category: str_util.clone_string(&r.category),
+        key: str_util.clone_string(&r.key),
+        path: str_util.clone_string(&r.path),
+        file: str_util.clone_string(&r.file),
+        line: r.line,
+    }
+}
+
+fn clone_patch(p: &JsPatchInfo) -> JsPatchInfo {
+    JsPatchInfo {
+        mod_name: str_util.clone_string(&p.mod_name),
+        is_local: p.is_local,
+        target: str_util.clone_string(&p.target),
+        path: str_util.clone_string(&p.path),
+        file: str_util.clone_string(&p.file),
+        line: p.line,
+    }
+}
+
+fn clone_tmpl(t: &ClientTemplateInfo) -> ClientTemplateInfo {
+    ClientTemplateInfo {
+        mod_name: str_util.clone_string(&t.mod_name),
+        is_local: t.is_local,
+        t_name: str_util.clone_opt_string(&t.t_name),
+        t_inherit: str_util.clone_opt_string(&t.t_inherit),
+        t_inherit_mode: str_util.clone_opt_string(&t.t_inherit_mode),
+        path: str_util.clone_string(&t.path),
+        file: str_util.clone_string(&t.file),
+        line: t.line,
+    }
+}
+
+fn opt_lower_contains(opt: &Option<String>, needle_lower: &str) -> bool {
+    match opt {
+        &Option.Some(ref s) => {
+            let low = str_util.to_ascii_lowercase(s.as_str());
+            str_util.contains_str(low.as_str(), needle_lower)
+        }
+        &Option.None => false,
+    }
+}
+
+pub fn inspect_owl(g: &graph.ModuleGraph, query: &OwlQuery) -> Result<OwlReport, String> / {effects.ReadOnlyAudit} {
+    let module_names: Vec<String> = match &query.scope_module {
+        &Option.Some(_) => match graph.scope_module_names(g, &query.scope_module) {
+            Result.Ok(ns) => ns,
+            Result.Err(e) => return Result.Err(e),
+        },
+        &Option.None => {
+            if query.only_local {
+                let mut locals: Vec<String> = Vec.new();
+                for i in 0usize..g.load_order.len() {
+                    if graph.is_local_module(g, g.load_order[i].as_str()) {
+                        locals.push(str_util.clone_string(&g.load_order[i]));
+                    }
+                }
+                locals
+            } else {
+                str_util.clone_vec_string(&g.load_order)
+            }
+        }
+    };
+
+    let mut asset_entries: Vec<AssetBundleEntry> = Vec.new();
+    let mut components: Vec<OwlComponentInfo> = Vec.new();
+    let mut registries: Vec<RegistryEntryInfo> = Vec.new();
+    let mut patches: Vec<JsPatchInfo> = Vec.new();
+    let mut templates: Vec<ClientTemplateInfo> = Vec.new();
+
+    for i in 0usize..module_names.len() {
+        let midx = match graph.find_module_idx(&g.modules, module_names[i].as_str()) {
+            Option.Some(idx) => idx,
+            Option.None => continue,
+        };
+        let info = &g.modules[midx];
+        let manifest_path = graph.resolve_file_path(g, info.name.as_str(), "__manifest__.py");
+        for bi in 0usize..info.manifest.assets.len() {
+            let b = &info.manifest.assets[bi];
+            for si in 0usize..b.specs.len() {
+                let sp = &b.specs[si];
+                asset_entries.push(AssetBundleEntry {
+                    mod_name: str_util.clone_string(&info.name),
+                    is_local: info.is_local,
+                    bundle: str_util.clone_string(&b.bundle),
+                    directive: str_util.clone_string(&sp.directive),
+                    target: str_util.clone_opt_string(&sp.target),
+                    spec: str_util.clone_string(&sp.path),
+                    manifest_path: str_util.clone_string(&manifest_path),
+                });
+            }
+        }
+
+        let files = walk_static_files(info.path.as_str());
+        for fi in 0usize..files.len() {
+            let src = match posix.read_file_to_string(files[fi].as_str()) {
+                Option.Some(s) => s,
+                Option.None => continue,
+            };
+            let rel = str_util.strip_path_prefix(files[fi].as_str(), info.path.as_str());
+            let canon = graph.resolve_file_path(g, info.name.as_str(), rel.as_str());
+            let is_xml = match str_util.path_extension(files[fi].as_str()) {
+                Option.Some(ext) => str_eq(ext.as_str(), "xml"),
+                Option.None => false,
+            };
+            if is_xml {
+                parse_client_xml(info.name.as_str(), info.is_local, canon.as_str(), rel.as_str(), src.as_str(), &mut templates);
+            } else {
+                parse_js_owl(info.name.as_str(), info.is_local, canon.as_str(), rel.as_str(), src.as_str(), &mut components, &mut registries, &mut patches);
+            }
+        }
+    }
+
+    // Resolve template_path against all scanned templates
+    let mut tpaths: Vec<StrKV> = Vec.new();
+    for i in 0usize..templates.len() {
+        match &templates[i].t_name {
+            &Option.Some(ref tn) => {
+                // Last write wins like Rust BTreeMap collect
+                let mut found = false;
+                for j in 0usize..tpaths.len() {
+                    if str_eq(tpaths[j].key.as_str(), tn.as_str()) {
+                        tpaths[j].val = str_util.clone_string(&templates[i].path);
+                        found = true;
+                    }
+                }
+                if !found {
+                    tpaths.push(StrKV {
+                        key: str_util.clone_string(tn),
+                        val: str_util.clone_string(&templates[i].path),
+                    });
+                }
+            }
+            &Option.None => {}
+        }
+    }
+    for i in 0usize..components.len() {
+        match &components[i].template {
+            &Option.Some(ref tn) => {
+                for j in 0usize..tpaths.len() {
+                    if str_eq(tpaths[j].key.as_str(), tn.as_str()) {
+                        components[i].template_path = Option.Some(str_util.clone_string(&tpaths[j].val));
+                        break;
+                    }
+                }
+            }
+            &Option.None => {}
+        }
+    }
+
+    if query.only_local {
+        let mut ka: Vec<AssetBundleEntry> = Vec.new();
+        for i in 0usize..asset_entries.len() { if asset_entries[i].is_local { ka.push(clone_asset(&asset_entries[i])); } }
+        asset_entries = ka;
+        let mut kc: Vec<OwlComponentInfo> = Vec.new();
+        for i in 0usize..components.len() { if components[i].is_local { kc.push(clone_comp(&components[i])); } }
+        components = kc;
+        let mut kr: Vec<RegistryEntryInfo> = Vec.new();
+        for i in 0usize..registries.len() { if registries[i].is_local { kr.push(clone_reg(&registries[i])); } }
+        registries = kr;
+        let mut kp: Vec<JsPatchInfo> = Vec.new();
+        for i in 0usize..patches.len() { if patches[i].is_local { kp.push(clone_patch(&patches[i])); } }
+        patches = kp;
+        let mut kt: Vec<ClientTemplateInfo> = Vec.new();
+        for i in 0usize..templates.len() { if templates[i].is_local { kt.push(clone_tmpl(&templates[i])); } }
+        templates = kt;
+    }
+
+    match &query.bundle {
+        &Option.Some(ref b) => {
+            let mut ka: Vec<AssetBundleEntry> = Vec.new();
+            for i in 0usize..asset_entries.len() {
+                if str_eq(asset_entries[i].bundle.as_str(), b.as_str()) {
+                    ka.push(clone_asset(&asset_entries[i]));
+                }
+            }
+            asset_entries = ka;
+        }
+        &Option.None => {}
+    }
+
+    match &query.symbol {
+        &Option.Some(ref sym) => {
+            let needle = str_util.to_ascii_lowercase(sym.as_str());
+            let ns = needle.as_str();
+
+            let mut kc: Vec<OwlComponentInfo> = Vec.new();
+            for i in 0usize..components.len() {
+                let nl = str_util.to_ascii_lowercase(components[i].name.as_str());
+                if str_util.contains_str(nl.as_str(), ns) || opt_lower_contains(&components[i].template, ns) {
+                    kc.push(clone_comp(&components[i]));
+                }
+            }
+            components = kc;
+
+            let mut kr: Vec<RegistryEntryInfo> = Vec.new();
+            for i in 0usize..registries.len() {
+                let kl = str_util.to_ascii_lowercase(registries[i].key.as_str());
+                let cl = str_util.to_ascii_lowercase(registries[i].category.as_str());
+                if str_util.contains_str(kl.as_str(), ns) || str_util.contains_str(cl.as_str(), ns) {
+                    kr.push(clone_reg(&registries[i]));
+                }
+            }
+            registries = kr;
+
+            let mut kp: Vec<JsPatchInfo> = Vec.new();
+            for i in 0usize..patches.len() {
+                let tl = str_util.to_ascii_lowercase(patches[i].target.as_str());
+                if str_util.contains_str(tl.as_str(), ns) {
+                    kp.push(clone_patch(&patches[i]));
+                }
+            }
+            patches = kp;
+
+            let mut kt: Vec<ClientTemplateInfo> = Vec.new();
+            for i in 0usize..templates.len() {
+                if opt_lower_contains(&templates[i].t_name, ns) || opt_lower_contains(&templates[i].t_inherit, ns) {
+                    kt.push(clone_tmpl(&templates[i]));
+                }
+            }
+            templates = kt;
+        }
+        &Option.None => {}
+    }
+
+    sort_assets(g, &mut asset_entries);
+    sort_comps(g, &mut components);
+    sort_regs(g, &mut registries);
+    sort_patches(g, &mut patches);
+    sort_tmpls(g, &mut templates);
+
+    Result.Ok(OwlReport {
+        scope_module: str_util.clone_opt_string(&query.scope_module),
+        bundle_filter: str_util.clone_opt_string(&query.bundle),
+        symbol_filter: str_util.clone_opt_string(&query.symbol),
+        only_local: query.only_local,
+        modules_scanned: module_names.len(),
+        asset_entries,
+        components,
+        registries,
+        patches,
+        templates,
+    })
+}
+
+fn cmp_asset(g: &graph.ModuleGraph, a: &AssetBundleEntry, b: &AssetBundleEntry) -> i32 {
+    let bc = str_util.cmp_str(a.bundle.as_str(), b.bundle.as_str());
+    if bc != 0 { return bc; }
+    let ra = graph.order_index_of(g, a.mod_name.as_str());
+    let rb = graph.order_index_of(g, b.mod_name.as_str());
+    if ra < rb { return -1; }
+    if ra > rb { return 1; }
+    str_util.cmp_str(a.spec.as_str(), b.spec.as_str())
+}
+
+fn sort_assets(g: &graph.ModuleGraph, items: &mut Vec<AssetBundleEntry>) {
+    let n = items.len(); if n <= 1 { return; }
+    let mut gap = n / 2;
+    while gap > 0 {
+        let mut i = gap;
+        while i < n {
+            let temp = clone_asset(&items[i]);
+            let mut j = i;
+            while j >= gap && cmp_asset(g, &items[j - gap], &temp) > 0 {
+                items[j] = clone_asset(&items[j - gap]);
+                j -= gap;
+            }
+            items[j] = temp;
+            i += 1;
+        }
+        gap /= 2;
+    }
+}
+
+fn cmp_mfl(g: &graph.ModuleGraph, ma: &str, fa: &str, la: usize, mb: &str, fb: &str, lb: usize) -> i32 {
+    let ra = graph.order_index_of(g, ma);
+    let rb = graph.order_index_of(g, mb);
+    if ra < rb { return -1; }
+    if ra > rb { return 1; }
+    let fc = str_util.cmp_str(fa, fb);
+    if fc != 0 { return fc; }
+    if la < lb { return -1; }
+    if la > lb { return 1; }
+    0
+}
+
+fn sort_comps(g: &graph.ModuleGraph, items: &mut Vec<OwlComponentInfo>) {
+    let n = items.len(); if n <= 1 { return; }
+    let mut gap = n / 2;
+    while gap > 0 {
+        let mut i = gap;
+        while i < n {
+            let temp = clone_comp(&items[i]);
+            let mut j = i;
+            while j >= gap && cmp_mfl(g, items[j - gap].mod_name.as_str(), items[j - gap].file.as_str(), items[j - gap].line, temp.mod_name.as_str(), temp.file.as_str(), temp.line) > 0 {
+                items[j] = clone_comp(&items[j - gap]);
+                j -= gap;
+            }
+            items[j] = temp;
+            i += 1;
+        }
+        gap /= 2;
+    }
+}
+
+fn cmp_reg(g: &graph.ModuleGraph, a: &RegistryEntryInfo, b: &RegistryEntryInfo) -> i32 {
+    let ra = graph.order_index_of(g, a.mod_name.as_str());
+    let rb = graph.order_index_of(g, b.mod_name.as_str());
+    if ra < rb { return -1; }
+    if ra > rb { return 1; }
+    let cc = str_util.cmp_str(a.category.as_str(), b.category.as_str());
+    if cc != 0 { return cc; }
+    str_util.cmp_str(a.key.as_str(), b.key.as_str())
+}
+
+fn sort_regs(g: &graph.ModuleGraph, items: &mut Vec<RegistryEntryInfo>) {
+    let n = items.len(); if n <= 1 { return; }
+    let mut gap = n / 2;
+    while gap > 0 {
+        let mut i = gap;
+        while i < n {
+            let temp = clone_reg(&items[i]);
+            let mut j = i;
+            while j >= gap && cmp_reg(g, &items[j - gap], &temp) > 0 {
+                items[j] = clone_reg(&items[j - gap]);
+                j -= gap;
+            }
+            items[j] = temp;
+            i += 1;
+        }
+        gap /= 2;
+    }
+}
+
+fn sort_patches(g: &graph.ModuleGraph, items: &mut Vec<JsPatchInfo>) {
+    let n = items.len(); if n <= 1 { return; }
+    let mut gap = n / 2;
+    while gap > 0 {
+        let mut i = gap;
+        while i < n {
+            let temp = clone_patch(&items[i]);
+            let mut j = i;
+            while j >= gap && cmp_mfl(g, items[j - gap].mod_name.as_str(), items[j - gap].file.as_str(), items[j - gap].line, temp.mod_name.as_str(), temp.file.as_str(), temp.line) > 0 {
+                items[j] = clone_patch(&items[j - gap]);
+                j -= gap;
+            }
+            items[j] = temp;
+            i += 1;
+        }
+        gap /= 2;
+    }
+}
+
+fn sort_tmpls(g: &graph.ModuleGraph, items: &mut Vec<ClientTemplateInfo>) {
+    let n = items.len(); if n <= 1 { return; }
+    let mut gap = n / 2;
+    while gap > 0 {
+        let mut i = gap;
+        while i < n {
+            let temp = clone_tmpl(&items[i]);
+            let mut j = i;
+            while j >= gap && cmp_mfl(g, items[j - gap].mod_name.as_str(), items[j - gap].file.as_str(), items[j - gap].line, temp.mod_name.as_str(), temp.file.as_str(), temp.line) > 0 {
+                items[j] = clone_tmpl(&items[j - gap]);
+                j -= gap;
+            }
+            items[j] = temp;
+            i += 1;
+        }
+        gap /= 2;
+    }
+}
+
+pub fn render_owl_json(r: &OwlReport, pretty: bool) -> String {
+    let mut w = json.JsonWriter.new(pretty);
+    w.begin_object();
+    w.field_opt_str("scope_module", &r.scope_module);
+    w.field_opt_str("bundle_filter", &r.bundle_filter);
+    w.field_opt_str("symbol_filter", &r.symbol_filter);
+    w.field_bool("only_local", r.only_local);
+    w.field_usize("modules_scanned", r.modules_scanned);
+
+    if r.asset_entries.len() > 0 {
+        w.key("asset_entries");
+        w.begin_array();
+        for i in 0usize..r.asset_entries.len() {
+            let a = &r.asset_entries[i];
+            w.array_begin_object();
+            w.field_str("module", a.mod_name.as_str());
+            w.field_bool("is_local", a.is_local);
+            w.field_str("bundle", a.bundle.as_str());
+            w.field_str("directive", a.directive.as_str());
+            w.field_opt_str("target", &a.target);
+            w.field_str("spec", a.spec.as_str());
+            w.field_str("manifest_path", a.manifest_path.as_str());
+            w.end_object();
+        }
+        w.end_array();
+    }
+
+    if r.components.len() > 0 {
+        w.key("components");
+        w.begin_array();
+        for i in 0usize..r.components.len() {
+            let c = &r.components[i];
+            w.array_begin_object();
+            w.field_str("module", c.mod_name.as_str());
+            w.field_bool("is_local", c.is_local);
+            w.field_str("name", c.name.as_str());
+            w.field_str("extends", c.extends.as_str());
+            w.field_opt_str("template", &c.template);
+            w.field_opt_str("template_path", &c.template_path);
+            w.field_str("path", c.path.as_str());
+            w.field_str("file", c.file.as_str());
+            w.field_usize("line", c.line);
+            w.end_object();
+        }
+        w.end_array();
+    }
+
+    if r.registries.len() > 0 {
+        w.key("registries");
+        w.begin_array();
+        for i in 0usize..r.registries.len() {
+            let rg = &r.registries[i];
+            w.array_begin_object();
+            w.field_str("module", rg.mod_name.as_str());
+            w.field_bool("is_local", rg.is_local);
+            w.field_str("category", rg.category.as_str());
+            w.field_str("key", rg.key.as_str());
+            w.field_str("path", rg.path.as_str());
+            w.field_str("file", rg.file.as_str());
+            w.field_usize("line", rg.line);
+            w.end_object();
+        }
+        w.end_array();
+    }
+
+    if r.patches.len() > 0 {
+        w.key("patches");
+        w.begin_array();
+        for i in 0usize..r.patches.len() {
+            let p = &r.patches[i];
+            w.array_begin_object();
+            w.field_str("module", p.mod_name.as_str());
+            w.field_bool("is_local", p.is_local);
+            w.field_str("target", p.target.as_str());
+            w.field_str("path", p.path.as_str());
+            w.field_str("file", p.file.as_str());
+            w.field_usize("line", p.line);
+            w.end_object();
+        }
+        w.end_array();
+    }
+
+    if r.templates.len() > 0 {
+        w.key("templates");
+        w.begin_array();
+        for i in 0usize..r.templates.len() {
+            let t = &r.templates[i];
+            w.array_begin_object();
+            w.field_str("module", t.mod_name.as_str());
+            w.field_bool("is_local", t.is_local);
+            w.field_opt_str("t_name", &t.t_name);
+            w.field_opt_str("t_inherit", &t.t_inherit);
+            w.field_opt_str("t_inherit_mode", &t.t_inherit_mode);
+            w.field_str("path", t.path.as_str());
+            w.field_str("file", t.file.as_str());
+            w.field_usize("line", t.line);
+            w.end_object();
+        }
+        w.end_array();
+    }
+
+    w.end_object();
+    w.buf
+}
+
+pub fn render_owl_text(r: &OwlReport) -> String {
+    let mut lines: Vec<String> = Vec.new();
+    let mut hdr = str_util.make_string("OWL / Assets");
+    if r.only_local { hdr.push_str(" [only-local; pass --all for full workspace]"); }
+    hdr.push_str(" | scanned ");
+    let s1 = str_util.usize_to_string(r.modules_scanned); hdr.push_str(s1.as_str());
+    hdr.push_str(" modules | ");
+    let s2 = str_util.usize_to_string(r.asset_entries.len()); hdr.push_str(s2.as_str());
+    hdr.push_str(" assets | ");
+    let s3 = str_util.usize_to_string(r.components.len()); hdr.push_str(s3.as_str());
+    hdr.push_str(" components | ");
+    let s4 = str_util.usize_to_string(r.registries.len()); hdr.push_str(s4.as_str());
+    hdr.push_str(" registries | ");
+    let s5 = str_util.usize_to_string(r.patches.len()); hdr.push_str(s5.as_str());
+    hdr.push_str(" patches | ");
+    let s6 = str_util.usize_to_string(r.templates.len()); hdr.push_str(s6.as_str());
+    hdr.push_str(" templates");
+    lines.push(hdr);
+
+    if r.components.len() > 0 {
+        lines.push(str_util.make_string("\nComponents:"));
+        for i in 0usize..r.components.len() {
+            let c = &r.components[i];
+            let mut l = str_util.make_string("  - [");
+            l.push_str(c.mod_name.as_str());
+            l.push(']');
+            if c.is_local { l.push_str(" [local]"); }
+            l.push_str(" class ");
+            l.push_str(c.name.as_str());
+            l.push_str(" extends ");
+            l.push_str(c.extends.as_str());
+            match &c.template { &Option.Some(ref t) => { l.push_str(" template="); l.push_str(t.as_str()); } &Option.None => {} }
+            l.push_str(" (");
+            l.push_str(c.path.as_str());
+            l.push(':');
+            let ls = str_util.usize_to_string(c.line); l.push_str(ls.as_str());
+            l.push(')');
+            lines.push(l);
+            match &c.template_path {
+                &Option.Some(ref tp) => {
+                    let mut tl = str_util.make_string("      template_path: ");
+                    tl.push_str(tp.as_str());
+                    lines.push(tl);
+                }
+                &Option.None => {}
+            }
+        }
+    }
+
+    if r.registries.len() > 0 {
+        lines.push(str_util.make_string("\nRegistries:"));
+        for i in 0usize..r.registries.len() {
+            let rg = &r.registries[i];
+            let mut l = str_util.make_string("  - [");
+            l.push_str(rg.mod_name.as_str());
+            l.push(']');
+            if rg.is_local { l.push_str(" [local]"); }
+            l.push(' ');
+            l.push_str(rg.category.as_str());
+            l.push_str(".add(\"");
+            l.push_str(rg.key.as_str());
+            l.push_str("\") (");
+            l.push_str(rg.path.as_str());
+            l.push(':');
+            let ls = str_util.usize_to_string(rg.line); l.push_str(ls.as_str());
+            l.push(')');
+            lines.push(l);
+        }
+    }
+
+    if r.patches.len() > 0 {
+        lines.push(str_util.make_string("\nPatches:"));
+        for i in 0usize..r.patches.len() {
+            let p = &r.patches[i];
+            let mut l = str_util.make_string("  - [");
+            l.push_str(p.mod_name.as_str());
+            l.push(']');
+            if p.is_local { l.push_str(" [local]"); }
+            l.push_str(" patch(");
+            l.push_str(p.target.as_str());
+            l.push_str(") (");
+            l.push_str(p.path.as_str());
+            l.push(':');
+            let ls = str_util.usize_to_string(p.line); l.push_str(ls.as_str());
+            l.push(')');
+            lines.push(l);
+        }
+    }
+
+    if r.templates.len() > 0 {
+        lines.push(str_util.make_string("\nClient QWeb templates:"));
+        for i in 0usize..r.templates.len() {
+            let t = &r.templates[i];
+            let mut l = str_util.make_string("  - [");
+            l.push_str(t.mod_name.as_str());
+            l.push(']');
+            if t.is_local { l.push_str(" [local]"); }
+            l.push(' ');
+            match &t.t_name {
+                &Option.Some(ref n) => {
+                    l.push_str("t-name=");
+                    l.push_str(n.as_str());
+                    match &t.t_inherit {
+                        &Option.Some(ref inh) => { l.push_str(" t-inherit="); l.push_str(inh.as_str()); }
+                        &Option.None => {}
+                    }
+                }
+                &Option.None => match &t.t_inherit {
+                    &Option.Some(ref inh) => { l.push_str("t-inherit="); l.push_str(inh.as_str()); }
+                    &Option.None => l.push('?'),
+                },
+            }
+            l.push_str(" (");
+            l.push_str(t.path.as_str());
+            l.push(':');
+            let ls = str_util.usize_to_string(t.line); l.push_str(ls.as_str());
+            l.push(')');
+            lines.push(l);
+        }
+    }
+
+    if r.asset_entries.len() > 0 {
+        lines.push(str_util.make_string("\nAsset bundles:"));
+        for i in 0usize..r.asset_entries.len() {
+            let a = &r.asset_entries[i];
+            let mut l = str_util.make_string("  - [");
+            l.push_str(a.mod_name.as_str());
+            l.push(']');
+            if a.is_local { l.push_str(" [local]"); }
+            l.push_str(" [");
+            l.push_str(a.bundle.as_str());
+            l.push_str("] ");
+            l.push_str(a.directive.as_str());
+            match &a.target {
+                &Option.Some(ref tgt) => { l.push('('); l.push_str(tgt.as_str()); l.push(')'); }
+                &Option.None => {}
+            }
+            l.push(' ');
+            l.push_str(a.spec.as_str());
+            lines.push(l);
+        }
+    }
+
+    str_util.join_strings(&lines, "\n")
+}

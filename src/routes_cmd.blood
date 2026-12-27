@@ -1,0 +1,464 @@
+// `routes` subcommand (Slice 16).
+//
+// Mirrors Rust `src/routes_cmd.rs`:
+// Inventories `@http.route` / `@route` controller methods, security flags
+// (`public_auth`, `csrf_disabled`), and route collisions across the full
+// scanned set even when `--only-local` is active.
+
+mod effects;
+mod graph;
+mod json;
+mod model_cmd;
+mod posix;
+mod py_ast;
+mod str_util;
+
+pub struct RouteInfo {
+    pub mod_name: String,
+    pub is_local: bool,
+    pub path: String,
+    pub file: String,
+    pub line: usize,
+    pub class_name: String,
+    pub method_name: String,
+    pub routes: Vec<String>,
+    pub route_type: String,
+    pub auth: String,
+    pub methods: Vec<String>,
+    pub csrf: Option<bool>,
+    pub readonly: Option<bool>,
+    pub cors: Option<String>,
+    pub security_flags: Vec<String>,
+}
+
+pub struct RouteCollision {
+    pub route: String,
+    pub handlers: Vec<String>,
+}
+
+pub struct RoutesReport {
+    pub scope_module: Option<String>,
+    pub path_prefix: Option<String>,
+    pub only_local: bool,
+    pub modules_scanned: usize,
+    pub routes_count: usize,
+    pub collisions_count: usize,
+    pub routes: Vec<RouteInfo>,
+    pub collisions: Vec<RouteCollision>,
+}
+
+pub struct RoutesQuery {
+    pub scope_module: Option<String>,
+    pub path_prefix: Option<String>,
+    pub only_local: bool,
+}
+
+fn extract_str_or_list(e: &py_ast.PyExpr) -> Vec<String> {
+    match py_ast.expr_as_str(e) {
+        Option.Some(s) => {
+            let mut v: Vec<String> = Vec.new();
+            v.push(s);
+            v
+        }
+        Option.None => py_ast.expr_as_str_list(e),
+    }
+}
+
+fn scan_module_routes(g: &graph.ModuleGraph, mod_name: &str, out: &mut Vec<RouteInfo>) / {effects.ReadOnlyAudit} {
+    let midx = match graph.find_module_idx(&g.modules, mod_name) {
+        Option.Some(idx) => idx,
+        Option.None => { return; }
+    };
+    let info = &g.modules[midx];
+    let files = model_cmd.walk_py_files(info.path.as_str(), false);
+
+    for fi in 0usize..files.len() {
+        let src = match posix.read_file_to_string(files[fi].as_str()) {
+            Option.Some(s) => s,
+            Option.None => continue,
+        };
+        if !str_util.contains_str(src.as_str(), "route") {
+            continue;
+        }
+        let rel = str_util.strip_path_prefix(files[fi].as_str(), info.path.as_str());
+        let canon = graph.resolve_file_path(g, mod_name, rel.as_str());
+        let classes = py_ast.parse_top_level_classes(src.as_str());
+
+        for ci in 0usize..classes.len() {
+            let cls = &classes[ci];
+            for mi in 0usize..cls.methods.len() {
+                let m = &cls.methods[mi];
+                for di in 0usize..m.decorators.len() {
+                    let dec = &m.decorators[di];
+                    if !str_eq(dec.fn_name.as_str(), "http.route") && !str_eq(dec.fn_name.as_str(), "route") {
+                        continue;
+                    }
+                    let mut routes: Vec<String> = Vec.new();
+                    let mut route_type = str_util.make_string("http");
+                    let mut auth = str_util.make_string("user");
+                    let mut methods: Vec<String> = Vec.new();
+                    let mut csrf: Option<bool> = Option.None;
+                    let mut readonly: Option<bool> = Option.None;
+                    let mut cors: Option<String> = Option.None;
+
+                    let mut pos_idx: usize = 0;
+                    for ai in 0usize..dec.args.len() {
+                        match &dec.args[ai].keyword {
+                            &Option.Some(ref k) => {
+                                let ks = k.as_str();
+                                if str_eq(ks, "route") {
+                                    let rs = extract_str_or_list(&dec.args[ai].val);
+                                    for rj in 0usize..rs.len() { routes.push(str_util.clone_string(&rs[rj])); }
+                                } else if str_eq(ks, "type") {
+                                    match py_ast.expr_as_str(&dec.args[ai].val) {
+                                        Option.Some(s) => { route_type = s; }
+                                        Option.None => {}
+                                    }
+                                } else if str_eq(ks, "auth") {
+                                    match py_ast.expr_as_str(&dec.args[ai].val) {
+                                        Option.Some(s) => { auth = s; }
+                                        Option.None => {}
+                                    }
+                                } else if str_eq(ks, "methods") {
+                                    methods = extract_str_or_list(&dec.args[ai].val);
+                                } else if str_eq(ks, "csrf") {
+                                    csrf = py_ast.expr_as_bool(&dec.args[ai].val);
+                                } else if str_eq(ks, "readonly") {
+                                    readonly = py_ast.expr_as_bool(&dec.args[ai].val);
+                                } else if str_eq(ks, "cors") {
+                                    cors = py_ast.expr_as_str(&dec.args[ai].val);
+                                }
+                            }
+                            &Option.None => {
+                                if pos_idx == 0 {
+                                    let rs = extract_str_or_list(&dec.args[ai].val);
+                                    for rj in 0usize..rs.len() { routes.push(str_util.clone_string(&rs[rj])); }
+                                }
+                                pos_idx += 1;
+                            }
+                        }
+                    }
+
+                    let mut security_flags: Vec<String> = Vec.new();
+                    if str_eq(auth.as_str(), "public") || str_eq(auth.as_str(), "none") {
+                        security_flags.push(str_util.make_string("public_auth"));
+                    }
+                    match csrf {
+                        Option.Some(b) => { if !b { security_flags.push(str_util.make_string("csrf_disabled")); } }
+                        Option.None => {}
+                    }
+
+                    out.push(RouteInfo {
+                        mod_name: str_util.make_string(mod_name),
+                        is_local: info.is_local,
+                        path: str_util.clone_string(&canon),
+                        file: str_util.clone_string(&rel),
+                        line: dec.line,
+                        class_name: str_util.clone_string(&cls.name),
+                        method_name: str_util.clone_string(&m.name),
+                        routes,
+                        route_type,
+                        auth,
+                        methods,
+                        csrf,
+                        readonly,
+                        cors,
+                        security_flags,
+                    });
+                }
+            }
+        }
+    }
+}
+
+fn clone_route(r: &RouteInfo) -> RouteInfo {
+    RouteInfo {
+        mod_name: str_util.clone_string(&r.mod_name),
+        is_local: r.is_local,
+        path: str_util.clone_string(&r.path),
+        file: str_util.clone_string(&r.file),
+        line: r.line,
+        class_name: str_util.clone_string(&r.class_name),
+        method_name: str_util.clone_string(&r.method_name),
+        routes: str_util.clone_vec_string(&r.routes),
+        route_type: str_util.clone_string(&r.route_type),
+        auth: str_util.clone_string(&r.auth),
+        methods: str_util.clone_vec_string(&r.methods),
+        csrf: r.csrf,
+        readonly: r.readonly,
+        cors: str_util.clone_opt_string(&r.cors),
+        security_flags: str_util.clone_vec_string(&r.security_flags),
+    }
+}
+
+fn cmp_route(g: &graph.ModuleGraph, a: &RouteInfo, b: &RouteInfo) -> i32 {
+    let ra = graph.order_index_of(g, a.mod_name.as_str());
+    let rb = graph.order_index_of(g, b.mod_name.as_str());
+    if ra < rb { return -1; }
+    if ra > rb { return 1; }
+    let fc = str_util.cmp_str(a.file.as_str(), b.file.as_str());
+    if fc != 0 { return fc; }
+    if a.line < b.line { return -1; }
+    if a.line > b.line { return 1; }
+    0
+}
+
+fn sort_routes(g: &graph.ModuleGraph, items: &mut Vec<RouteInfo>) {
+    let n = items.len(); if n <= 1 { return; }
+    let mut gap = n / 2;
+    while gap > 0 {
+        let mut i = gap;
+        while i < n {
+            let temp = clone_route(&items[i]);
+            let mut j = i;
+            while j >= gap && cmp_route(g, &items[j - gap], &temp) > 0 {
+                items[j] = clone_route(&items[j - gap]);
+                j -= gap;
+            }
+            items[j] = temp;
+            i += 1;
+        }
+        gap /= 2;
+    }
+}
+
+fn add_url_handler(by_url: &mut Vec<RouteCollision>, url: &str, handler: String) {
+    for i in 0usize..by_url.len() {
+        if str_eq(by_url[i].route.as_str(), url) {
+            by_url[i].handlers.push(handler);
+            return;
+        }
+    }
+    let mut hs: Vec<String> = Vec.new();
+    hs.push(handler);
+    by_url.push(RouteCollision { route: str_util.make_string(url), handlers: hs });
+}
+
+fn sort_collisions(items: &mut Vec<RouteCollision>) {
+    let n = items.len(); if n <= 1 { return; }
+    let mut gap = n / 2;
+    while gap > 0 {
+        let mut i = gap;
+        while i < n {
+            let tr = str_util.clone_string(&items[i].route);
+            let th = str_util.clone_vec_string(&items[i].handlers);
+            let mut j = i;
+            while j >= gap && str_util.cmp_str(items[j - gap].route.as_str(), tr.as_str()) > 0 {
+                items[j].route = str_util.clone_string(&items[j - gap].route);
+                items[j].handlers = str_util.clone_vec_string(&items[j - gap].handlers);
+                j -= gap;
+            }
+            items[j].route = tr;
+            items[j].handlers = th;
+            i += 1;
+        }
+        gap /= 2;
+    }
+}
+
+pub fn inspect_routes(g: &graph.ModuleGraph, query: &RoutesQuery) -> Result<RoutesReport, String> / {effects.ReadOnlyAudit} {
+    let module_names = match graph.scope_module_names(g, &query.scope_module) {
+        Result.Ok(ns) => ns,
+        Result.Err(e) => return Result.Err(e),
+    };
+
+    let mut routes: Vec<RouteInfo> = Vec.new();
+    for i in 0usize..module_names.len() {
+        scan_module_routes(g, module_names[i].as_str(), &mut routes);
+    }
+    sort_routes(g, &mut routes);
+
+    let mut by_url: Vec<RouteCollision> = Vec.new();
+    for i in 0usize..routes.len() {
+        let r = &routes[i];
+        let mut h = str_util.clone_string(&r.mod_name);
+        h.push('.');
+        h.push_str(r.method_name.as_str());
+        h.push_str(" (");
+        h.push_str(r.file.as_str());
+        h.push(':');
+        let ls = str_util.usize_to_string(r.line);
+        h.push_str(ls.as_str());
+        h.push(')');
+        for j in 0usize..r.routes.len() {
+            add_url_handler(&mut by_url, r.routes[j].as_str(), str_util.clone_string(&h));
+        }
+    }
+
+    if query.only_local {
+        let mut kept: Vec<RouteInfo> = Vec.new();
+        for i in 0usize..routes.len() {
+            if routes[i].is_local { kept.push(clone_route(&routes[i])); }
+        }
+        routes = kept;
+    }
+
+    match &query.path_prefix {
+        &Option.Some(ref pfx) => {
+            let mut kept: Vec<RouteInfo> = Vec.new();
+            for i in 0usize..routes.len() {
+                let mut ok = false;
+                for j in 0usize..routes[i].routes.len() {
+                    let u = routes[i].routes[j].as_str();
+                    if str_util.starts_with_str(u, pfx.as_str()) || str_util.contains_str(u, pfx.as_str()) {
+                        ok = true;
+                    }
+                }
+                if ok { kept.push(clone_route(&routes[i])); }
+            }
+            routes = kept;
+        }
+        &Option.None => {}
+    }
+
+    let mut active_urls: Vec<String> = Vec.new();
+    for i in 0usize..routes.len() {
+        for j in 0usize..routes[i].routes.len() {
+            str_util.vec_push_unique(&mut active_urls, str_util.clone_string(&routes[i].routes[j]));
+        }
+    }
+
+    let mut collisions: Vec<RouteCollision> = Vec.new();
+    for i in 0usize..by_url.len() {
+        if by_url[i].handlers.len() > 1 && str_util.vec_contains_str(&active_urls, by_url[i].route.as_str()) {
+            collisions.push(RouteCollision {
+                route: str_util.clone_string(&by_url[i].route),
+                handlers: str_util.clone_vec_string(&by_url[i].handlers),
+            });
+        }
+    }
+    sort_collisions(&mut collisions);
+
+    Result.Ok(RoutesReport {
+        scope_module: str_util.clone_opt_string(&query.scope_module),
+        path_prefix: str_util.clone_opt_string(&query.path_prefix),
+        only_local: query.only_local,
+        modules_scanned: module_names.len(),
+        routes_count: routes.len(),
+        collisions_count: collisions.len(),
+        routes,
+        collisions,
+    })
+}
+
+pub fn render_routes_json(r: &RoutesReport, pretty: bool) -> String {
+    let mut w = json.JsonWriter.new(pretty);
+    w.begin_object();
+    w.field_opt_str("scope_module", &r.scope_module);
+    w.field_opt_str("path_prefix", &r.path_prefix);
+    w.field_bool("only_local", r.only_local);
+    w.field_usize("modules_scanned", r.modules_scanned);
+    w.field_usize("routes_count", r.routes_count);
+    w.field_usize("collisions_count", r.collisions_count);
+
+    if r.routes.len() > 0 {
+        w.key("routes");
+        w.begin_array();
+        for i in 0usize..r.routes.len() {
+            let rt = &r.routes[i];
+            w.array_begin_object();
+            w.field_str("module", rt.mod_name.as_str());
+            w.field_bool("is_local", rt.is_local);
+            w.field_str("path", rt.path.as_str());
+            w.field_str("file", rt.file.as_str());
+            w.field_usize("line", rt.line);
+            w.field_str("class_name", rt.class_name.as_str());
+            w.field_str("method_name", rt.method_name.as_str());
+            w.field_str_vec_nonempty("routes", &rt.routes);
+            w.field_str("route_type", rt.route_type.as_str());
+            w.field_str("auth", rt.auth.as_str());
+            w.field_str_vec_nonempty("methods", &rt.methods);
+            w.field_opt_bool("csrf", &rt.csrf);
+            w.field_opt_bool("readonly", &rt.readonly);
+            w.field_opt_str("cors", &rt.cors);
+            w.field_str_vec_nonempty("security_flags", &rt.security_flags);
+            w.end_object();
+        }
+        w.end_array();
+    }
+
+    if r.collisions.len() > 0 {
+        w.key("collisions");
+        w.begin_array();
+        for i in 0usize..r.collisions.len() {
+            w.array_begin_object();
+            w.field_str("route", r.collisions[i].route.as_str());
+            w.field_str_vec_nonempty("handlers", &r.collisions[i].handlers);
+            w.end_object();
+        }
+        w.end_array();
+    }
+
+    w.end_object();
+    w.buf
+}
+
+pub fn render_routes_text(r: &RoutesReport) -> String {
+    let mut lines: Vec<String> = Vec.new();
+    let mut hdr = str_util.make_string("Routes");
+    if r.only_local { hdr.push_str(" [only-local; pass --all for full workspace]"); }
+    hdr.push_str(" | scanned ");
+    let s1 = str_util.usize_to_string(r.modules_scanned); hdr.push_str(s1.as_str());
+    hdr.push_str(" modules | ");
+    let s2 = str_util.usize_to_string(r.routes_count); hdr.push_str(s2.as_str());
+    hdr.push_str(" route(s) | ");
+    let s3 = str_util.usize_to_string(r.collisions_count); hdr.push_str(s3.as_str());
+    hdr.push_str(" collision(s)");
+    lines.push(hdr);
+
+    for i in 0usize..r.routes.len() {
+        let rt = &r.routes[i];
+        let mut l = str_util.make_string("  - [");
+        l.push_str(rt.mod_name.as_str());
+        l.push(']');
+        if rt.is_local { l.push_str(" [local]"); }
+        l.push(' ');
+        let rj = str_util.join_strings(&rt.routes, ", ");
+        l.push_str(rj.as_str());
+        l.push_str(" [");
+        if rt.methods.len() == 0 {
+            l.push_str("ANY");
+        } else {
+            let mj = str_util.join_strings(&rt.methods, ",");
+            l.push_str(mj.as_str());
+        }
+        l.push_str("] auth=");
+        l.push_str(rt.auth.as_str());
+        l.push_str(" type=");
+        l.push_str(rt.route_type.as_str());
+        match rt.readonly {
+            Option.Some(b) => { if b { l.push_str(" readonly"); } }
+            Option.None => {}
+        }
+        if rt.security_flags.len() > 0 {
+            l.push_str(" [");
+            let fj = str_util.join_strings(&rt.security_flags, ", ");
+            l.push_str(fj.as_str());
+            l.push(']');
+        }
+        l.push_str(" -> ");
+        l.push_str(rt.class_name.as_str());
+        l.push('.');
+        l.push_str(rt.method_name.as_str());
+        l.push_str(" (");
+        l.push_str(rt.path.as_str());
+        l.push(':');
+        let ls = str_util.usize_to_string(rt.line); l.push_str(ls.as_str());
+        l.push(')');
+        lines.push(l);
+    }
+
+    if r.collisions.len() > 0 {
+        lines.push(str_util.make_string("\nCollisions / overrides:"));
+        for i in 0usize..r.collisions.len() {
+            let mut l = str_util.make_string("  - ");
+            l.push_str(r.collisions[i].route.as_str());
+            l.push_str(" -> ");
+            let hj = str_util.join_strings(&r.collisions[i].handlers, " | ");
+            l.push_str(hj.as_str());
+            lines.push(l);
+        }
+    }
+
+    str_util.join_strings(&lines, "\n")
+}

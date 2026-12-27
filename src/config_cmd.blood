@@ -1,0 +1,533 @@
+// `config` subcommand (Slice 20).
+//
+// Mirrors Rust `src/config_cmd.rs`:
+// Inventories `ir.config_parameter` XML records (with automatic secret value
+// redaction), `res.config.settings` fields (`config_parameter=`), and
+// `get_param`/`set_param` Python calls.
+
+mod effects;
+mod graph;
+mod json;
+mod model_cmd;
+mod posix;
+mod py_ast;
+mod str_util;
+mod xml_parser;
+
+pub struct ConfigParamOccurrence {
+    pub key: String,
+    pub kind: String,
+    pub mod_name: String,
+    pub is_local: bool,
+    pub path: String,
+    pub file: String,
+    pub line: usize,
+    pub detail: Option<String>,
+}
+
+pub struct ConfigReport {
+    pub scope_module: Option<String>,
+    pub key_filter: Option<String>,
+    pub only_local: bool,
+    pub modules_scanned: usize,
+    pub unique_keys_count: usize,
+    pub occurrences_count: usize,
+    pub keys: Vec<String>,
+    pub occurrences: Vec<ConfigParamOccurrence>,
+}
+
+pub struct ConfigQuery {
+    pub scope_module: Option<String>,
+    pub key_filter: Option<String>,
+    pub only_local: bool,
+}
+
+fn is_secret_key(key: &str) -> bool {
+    let lower = str_util.to_ascii_lowercase(key);
+    let ls = lower.as_str();
+    str_util.contains_str(ls, "secret")
+        || str_util.contains_str(ls, "token")
+        || str_util.contains_str(ls, "password")
+        || str_util.contains_str(ls, "passwd")
+        || str_util.contains_str(ls, "api_key")
+        || str_util.contains_str(ls, "apikey")
+        || str_util.contains_str(ls, "private_key")
+        || str_util.contains_str(ls, "credential")
+}
+
+fn scan_py_config(
+    src: &str,
+    mod_name: &str,
+    is_local: bool,
+    canon: &str,
+    rel: &str,
+    out: &mut Vec<ConfigParamOccurrence>,
+) {
+    let toks = py_ast.tokenize_python(src);
+    let len = toks.len();
+    let mut pos: usize = 0;
+
+    while pos < len {
+        let is_ident = match &toks[pos].kind { &py_ast.PyTokKind.Ident => true, _ => false };
+        if !is_ident {
+            pos += 1;
+            continue;
+        }
+
+        // 1. Check `get_param(...)` / `set_param(...)` preceded by `.`
+        let name = toks[pos].text.as_str();
+        if (str_eq(name, "get_param") || str_eq(name, "set_param"))
+            && pos > 0
+            && pos + 1 < len
+        {
+            let prev_dot = match &toks[pos - 1].kind { &py_ast.PyTokKind.Dot => true, _ => false };
+            let next_lp = match &toks[pos + 1].kind { &py_ast.PyTokKind.LParen => true, _ => false };
+            if prev_dot && next_lp {
+                // Find the call's starting line (matching tree-sitter `node.start_position().row + 1`
+                // of the call expression: walk back over dotted receiver chain if on same expression,
+                // wait: usually `self.env[...].get_param(...)` starts on the same line as `get_param`
+                // or earlier on multiline chains. Let's walk back to the start of the call on the same statement!)
+                let call_line = call_start_line(&toks, pos);
+                let ar = py_ast.parse_call_args(&toks, pos + 1, len);
+                let mut key_opt: Option<String> = Option.None;
+                let mut p_idx: usize = 0;
+                for ai in 0usize..ar.args.len() {
+                    match &ar.args[ai].keyword {
+                        &Option.Some(ref kw) => {
+                            if str_eq(kw.as_str(), "key") {
+                                key_opt = py_ast.expr_as_str(&ar.args[ai].val);
+                            }
+                        }
+                        &Option.None => {
+                            let k_none = match &key_opt { &Option.None => true, &Option.Some(_) => false };
+                            if p_idx == 0 && k_none {
+                                key_opt = py_ast.expr_as_str(&ar.args[ai].val);
+                            }
+                            p_idx += 1;
+                        }
+                    }
+                }
+                match key_opt {
+                    Option.Some(k) => {
+                        out.push(ConfigParamOccurrence {
+                            key: k,
+                            kind: str_util.make_string(name),
+                            mod_name: str_util.make_string(mod_name),
+                            is_local,
+                            path: str_util.make_string(canon),
+                            file: str_util.make_string(rel),
+                            line: call_line,
+                            detail: Option.None,
+                        });
+                    }
+                    Option.None => {}
+                }
+            }
+        }
+
+        // 2. Check `fields.X(..., config_parameter="...")`
+        if str_eq(name, "fields") && pos + 3 < len {
+            let is_dot = match &toks[pos + 1].kind { &py_ast.PyTokKind.Dot => true, _ => false };
+            let is_ft = match &toks[pos + 2].kind { &py_ast.PyTokKind.Ident => true, _ => false };
+            let is_lp = match &toks[pos + 3].kind { &py_ast.PyTokKind.LParen => true, _ => false };
+            if is_dot && is_ft && is_lp {
+                // Check enclosing field assignment `field_name = fields.X(`
+                let enclosing: Option<String> = if pos >= 2 {
+                    let prev_eq = match &toks[pos - 1].kind { &py_ast.PyTokKind.Eq => true, _ => false };
+                    let prev_id = match &toks[pos - 2].kind { &py_ast.PyTokKind.Ident => true, _ => false };
+                    if prev_eq && prev_id {
+                        Option.Some(str_util.clone_string(&toks[pos - 2].text))
+                    } else {
+                        Option.None
+                    }
+                } else {
+                    Option.None
+                };
+
+                // Scan inside the call's parentheses for `config_parameter = "..."`
+                let mut scan = pos + 4;
+                let mut depth: i32 = 1;
+                while scan < len && depth > 0 {
+                    match &toks[scan].kind {
+                        &py_ast.PyTokKind.LParen => { depth += 1; scan += 1; }
+                        &py_ast.PyTokKind.RParen => { depth -= 1; scan += 1; }
+                        &py_ast.PyTokKind.Ident => {
+                            if depth == 1 && str_eq(toks[scan].text.as_str(), "config_parameter") && scan + 2 < len {
+                                let is_eq = match &toks[scan + 1].kind { &py_ast.PyTokKind.Eq => true, _ => false };
+                                if is_eq {
+                                    let kw_line = toks[scan].line;
+                                    let er = py_ast.parse_expr(&toks, scan + 2, len);
+                                    match py_ast.expr_as_str(&er.expr) {
+                                        Option.Some(k) => {
+                                            let detail = match &enclosing {
+                                                &Option.Some(ref ef) => {
+                                                    let mut d = str_util.make_string("field ");
+                                                    d.push_str(ef.as_str());
+                                                    Option.Some(d)
+                                                }
+                                                &Option.None => Option.None,
+                                            };
+                                            out.push(ConfigParamOccurrence {
+                                                key: k,
+                                                kind: str_util.make_string("settings_field"),
+                                                mod_name: str_util.make_string(mod_name),
+                                                is_local,
+                                                path: str_util.make_string(canon),
+                                                file: str_util.make_string(rel),
+                                                line: kw_line,
+                                                detail,
+                                            });
+                                        }
+                                        Option.None => {}
+                                    }
+                                    scan = er.next_pos;
+                                    continue;
+                                }
+                            }
+                            scan += 1;
+                        }
+                        _ => { scan += 1; }
+                    }
+                }
+            }
+        }
+
+        pos += 1;
+    }
+}
+
+fn call_start_line(toks: &Vec<py_ast.PyToken>, method_pos: usize) -> usize {
+    // Walk backwards over the receiver chain (`a.b[c].d().get_param`) to find the start line of the call expression
+    let mut cur = method_pos;
+    let mut keep = true;
+    while keep && cur >= 2 {
+        let is_dot = match &toks[cur - 1].kind { &py_ast.PyTokKind.Dot => true, _ => false };
+        if !is_dot {
+            keep = false;
+        } else {
+            let prev = cur - 2;
+            match &toks[prev].kind {
+                &py_ast.PyTokKind.Ident => { cur = prev; }
+                &py_ast.PyTokKind.RParen => {
+                    let mut d: i32 = 1;
+                    let mut k = prev;
+                    while k > 0 && d > 0 {
+                        k -= 1;
+                        match &toks[k].kind {
+                            &py_ast.PyTokKind.RParen => { d += 1; }
+                            &py_ast.PyTokKind.LParen => { d -= 1; }
+                            _ => {}
+                        }
+                    }
+                    if k > 0 {
+                        match &toks[k - 1].kind {
+                            &py_ast.PyTokKind.Ident => { cur = k - 1; }
+                            _ => { cur = k; keep = false; }
+                        }
+                    } else {
+                        cur = k; keep = false;
+                    }
+                }
+                &py_ast.PyTokKind.RBracket => {
+                    let mut d: i32 = 1;
+                    let mut k = prev;
+                    while k > 0 && d > 0 {
+                        k -= 1;
+                        match &toks[k].kind {
+                            &py_ast.PyTokKind.RBracket => { d += 1; }
+                            &py_ast.PyTokKind.LBracket => { d -= 1; }
+                            _ => {}
+                        }
+                    }
+                    if k > 0 {
+                        match &toks[k - 1].kind {
+                            &py_ast.PyTokKind.Ident => { cur = k - 1; }
+                            _ => { cur = k; keep = false; }
+                        }
+                    } else {
+                        cur = k; keep = false;
+                    }
+                }
+                _ => { keep = false; }
+            }
+        }
+    }
+    toks[cur].line
+}
+
+fn scan_module_config(g: &graph.ModuleGraph, mod_name: &str, out: &mut Vec<ConfigParamOccurrence>) / {effects.ReadOnlyAudit} {
+    let midx = match graph.find_module_idx(&g.modules, mod_name) {
+        Option.Some(idx) => idx,
+        Option.None => { return; }
+    };
+    let info = &g.modules[midx];
+    let is_local = info.is_local;
+
+    let mut rels: Vec<String> = Vec.new();
+    for i in 0usize..info.manifest.data.len() { rels.push(str_util.clone_string(&info.manifest.data[i])); }
+    for i in 0usize..info.manifest.demo.len() { rels.push(str_util.clone_string(&info.manifest.demo[i])); }
+
+    for ri in 0usize..rels.len() {
+        let rel = rels[ri].as_str();
+        if !str_util.ends_with_str(rel, ".xml") { continue; }
+        let full = str_util.path_join(info.path.as_str(), rel);
+        let text = match posix.read_file_to_string(full.as_str()) { Option.Some(t) => t, Option.None => continue };
+        if !str_util.contains_str(text.as_str(), "ir.config_parameter") { continue; }
+        let doc = match xml_parser.parse_xml(text.as_str()) { Result.Ok(d) => d, Result.Err(_) => continue };
+        let canon = graph.resolve_file_path(g, mod_name, rel);
+        let elems = xml_parser.all_elements(&doc);
+
+        for ei in 0usize..elems.len() {
+            let nid = elems[ei];
+            if !str_eq(doc.nodes[nid].tag.as_str(), "record") { continue; }
+            let is_cp = match xml_parser.attr(&doc, nid, "model") {
+                Option.Some(m) => str_eq(m.as_str(), "ir.config_parameter"),
+                Option.None => false,
+            };
+            if !is_cp { continue; }
+            let mut key: Option<String> = Option.None;
+            let mut value: Option<String> = Option.None;
+            let children = &doc.nodes[nid].children;
+            for ci in 0usize..children.len() {
+                let cid = children[ci];
+                if !doc.nodes[cid].is_elem || !str_eq(doc.nodes[cid].tag.as_str(), "field") { continue; }
+                let fname = match xml_parser.attr(&doc, cid, "name") { Option.Some(v) => v, Option.None => String.new() };
+                if str_eq(fname.as_str(), "key") {
+                    match xml_parser.node_text(&doc, cid) {
+                        Option.Some(t) => { let tt = str_util.trim_str(t.as_str()); if tt.len() > 0 { key = Option.Some(tt); } }
+                        Option.None => {}
+                    }
+                } else if str_eq(fname.as_str(), "value") {
+                    match xml_parser.node_text(&doc, cid) {
+                        Option.Some(t) => { let tt = str_util.trim_str(t.as_str()); if tt.len() > 0 { value = Option.Some(tt); } }
+                        Option.None => {}
+                    }
+                }
+            }
+            match key {
+                Option.Some(k) => {
+                    let detail = if is_secret_key(k.as_str()) {
+                        match value {
+                            Option.Some(_) => Option.Some(str_util.make_string("<redacted>")),
+                            Option.None => Option.None,
+                        }
+                    } else {
+                        value
+                    };
+                    out.push(ConfigParamOccurrence {
+                        key: k,
+                        kind: str_util.make_string("xml_record"),
+                        mod_name: str_util.make_string(mod_name),
+                        is_local,
+                        path: str_util.clone_string(&canon),
+                        file: str_util.make_string(rel),
+                        line: doc.nodes[nid].line,
+                        detail,
+                    });
+                }
+                Option.None => {}
+            }
+        }
+    }
+
+    let py_files = model_cmd.walk_py_files(info.path.as_str(), false);
+    for fi in 0usize..py_files.len() {
+        let src = match posix.read_file_to_string(py_files[fi].as_str()) { Option.Some(s) => s, Option.None => continue };
+        let ss = src.as_str();
+        if !(str_util.contains_str(ss, "config_parameter")
+            || str_util.contains_str(ss, "get_param")
+            || str_util.contains_str(ss, "set_param"))
+        {
+            continue;
+        }
+        let rel = str_util.strip_path_prefix(py_files[fi].as_str(), info.path.as_str());
+        let canon = graph.resolve_file_path(g, mod_name, rel.as_str());
+        scan_py_config(ss, mod_name, is_local, canon.as_str(), rel.as_str(), out);
+    }
+}
+
+fn clone_occ(o: &ConfigParamOccurrence) -> ConfigParamOccurrence {
+    ConfigParamOccurrence {
+        key: str_util.clone_string(&o.key),
+        kind: str_util.clone_string(&o.kind),
+        mod_name: str_util.clone_string(&o.mod_name),
+        is_local: o.is_local,
+        path: str_util.clone_string(&o.path),
+        file: str_util.clone_string(&o.file),
+        line: o.line,
+        detail: str_util.clone_opt_string(&o.detail),
+    }
+}
+
+fn cmp_occ(g: &graph.ModuleGraph, a: &ConfigParamOccurrence, b: &ConfigParamOccurrence) -> i32 {
+    let kc = str_util.cmp_str(a.key.as_str(), b.key.as_str());
+    if kc != 0 { return kc; }
+    let ra = graph.order_index_of(g, a.mod_name.as_str());
+    let rb = graph.order_index_of(g, b.mod_name.as_str());
+    if ra < rb { return -1; }
+    if ra > rb { return 1; }
+    let fc = str_util.cmp_str(a.file.as_str(), b.file.as_str());
+    if fc != 0 { return fc; }
+    if a.line < b.line { return -1; }
+    if a.line > b.line { return 1; }
+    0
+}
+
+fn sort_occs(g: &graph.ModuleGraph, items: &mut Vec<ConfigParamOccurrence>) {
+    let n = items.len(); if n <= 1 { return; }
+    let mut gap = n / 2;
+    while gap > 0 {
+        let mut i = gap;
+        while i < n {
+            let temp = clone_occ(&items[i]);
+            let mut j = i;
+            while j >= gap && cmp_occ(g, &items[j - gap], &temp) > 0 {
+                items[j] = clone_occ(&items[j - gap]);
+                j -= gap;
+            }
+            items[j] = temp;
+            i += 1;
+        }
+        gap /= 2;
+    }
+}
+
+pub fn inspect_config(g: &graph.ModuleGraph, query: &ConfigQuery) -> Result<ConfigReport, String> / {effects.ReadOnlyAudit} {
+    let module_names: Vec<String> = match &query.scope_module {
+        &Option.Some(_) => match graph.scope_module_names(g, &query.scope_module) {
+            Result.Ok(ns) => ns,
+            Result.Err(e) => return Result.Err(e),
+        },
+        &Option.None => {
+            if query.only_local {
+                let mut locals: Vec<String> = Vec.new();
+                for i in 0usize..g.load_order.len() {
+                    if graph.is_local_module(g, g.load_order[i].as_str()) {
+                        locals.push(str_util.clone_string(&g.load_order[i]));
+                    }
+                }
+                locals
+            } else {
+                str_util.clone_vec_string(&g.load_order)
+            }
+        }
+    };
+
+    let mut occurrences: Vec<ConfigParamOccurrence> = Vec.new();
+    for i in 0usize..module_names.len() {
+        scan_module_config(g, module_names[i].as_str(), &mut occurrences);
+    }
+
+    if query.only_local {
+        let mut kept: Vec<ConfigParamOccurrence> = Vec.new();
+        for i in 0usize..occurrences.len() {
+            if occurrences[i].is_local { kept.push(clone_occ(&occurrences[i])); }
+        }
+        occurrences = kept;
+    }
+
+    match &query.key_filter {
+        &Option.Some(ref kf) => {
+            let needle = str_util.to_ascii_lowercase(kf.as_str());
+            let mut kept: Vec<ConfigParamOccurrence> = Vec.new();
+            for i in 0usize..occurrences.len() {
+                let kl = str_util.to_ascii_lowercase(occurrences[i].key.as_str());
+                if str_util.contains_str(kl.as_str(), needle.as_str()) {
+                    kept.push(clone_occ(&occurrences[i]));
+                }
+            }
+            occurrences = kept;
+        }
+        &Option.None => {}
+    }
+
+    sort_occs(g, &mut occurrences);
+    let mut keys: Vec<String> = Vec.new();
+    for i in 0usize..occurrences.len() {
+        str_util.vec_push_unique(&mut keys, str_util.clone_string(&occurrences[i].key));
+    }
+    str_util.sort_strings(&mut keys);
+
+    Result.Ok(ConfigReport {
+        scope_module: str_util.clone_opt_string(&query.scope_module),
+        key_filter: str_util.clone_opt_string(&query.key_filter),
+        only_local: query.only_local,
+        modules_scanned: module_names.len(),
+        unique_keys_count: keys.len(),
+        occurrences_count: occurrences.len(),
+        keys,
+        occurrences,
+    })
+}
+
+pub fn render_config_json(r: &ConfigReport, pretty: bool) -> String {
+    let mut w = json.JsonWriter.new(pretty);
+    w.begin_object();
+    w.field_opt_str("scope_module", &r.scope_module);
+    w.field_opt_str("key_filter", &r.key_filter);
+    w.field_bool("only_local", r.only_local);
+    w.field_usize("modules_scanned", r.modules_scanned);
+    w.field_usize("unique_keys_count", r.unique_keys_count);
+    w.field_usize("occurrences_count", r.occurrences_count);
+    w.field_str_vec_nonempty("keys", &r.keys);
+
+    if r.occurrences.len() > 0 {
+        w.key("occurrences");
+        w.begin_array();
+        for i in 0usize..r.occurrences.len() {
+            let o = &r.occurrences[i];
+            w.array_begin_object();
+            w.field_str("key", o.key.as_str());
+            w.field_str("kind", o.kind.as_str());
+            w.field_str("module", o.mod_name.as_str());
+            w.field_bool("is_local", o.is_local);
+            w.field_str("path", o.path.as_str());
+            w.field_str("file", o.file.as_str());
+            w.field_usize("line", o.line);
+            w.field_opt_str("detail", &o.detail);
+            w.end_object();
+        }
+        w.end_array();
+    }
+
+    w.end_object();
+    w.buf
+}
+
+pub fn render_config_text(r: &ConfigReport) -> String {
+    let mut lines: Vec<String> = Vec.new();
+    let mut hdr = str_util.make_string("Config parameters (ir.config_parameter)");
+    if r.only_local { hdr.push_str(" [only-local; pass --all for full workspace]"); }
+    hdr.push_str(" | scanned ");
+    let s1 = str_util.usize_to_string(r.modules_scanned); hdr.push_str(s1.as_str());
+    hdr.push_str(" modules | ");
+    let s2 = str_util.usize_to_string(r.unique_keys_count); hdr.push_str(s2.as_str());
+    hdr.push_str(" unique key(s) | ");
+    let s3 = str_util.usize_to_string(r.occurrences_count); hdr.push_str(s3.as_str());
+    hdr.push_str(" occurrence(s)");
+    lines.push(hdr);
+
+    for i in 0usize..r.occurrences.len() {
+        let o = &r.occurrences[i];
+        let mut l = str_util.make_string("  - [");
+        l.push_str(o.mod_name.as_str());
+        l.push(']');
+        if o.is_local { l.push_str(" [local]"); }
+        l.push_str(" [");
+        l.push_str(o.kind.as_str());
+        l.push_str("] ");
+        l.push_str(o.key.as_str());
+        match &o.detail {
+            &Option.Some(ref d) => { l.push_str(" = "); l.push_str(d.as_str()); }
+            &Option.None => {}
+        }
+        l.push_str(" (");
+        l.push_str(o.path.as_str());
+        l.push(':');
+        let ls = str_util.usize_to_string(o.line); l.push_str(ls.as_str());
+        l.push(')');
+        lines.push(l);
+    }
+
+    str_util.join_strings(&lines, "\n")
+}

@@ -1,0 +1,901 @@
+// `automations` subcommand (Slice 18).
+//
+// Mirrors Rust `src/automations_cmd.rs`:
+// Inventories `ir.cron`, `mail.template`, `base.automation`, and Python
+// `TransientModel` wizards with optional `--model`, `--module`, `--only-local`, `--all`.
+
+mod effects;
+mod graph;
+mod json;
+mod model_cmd;
+mod posix;
+mod py_ast;
+mod str_util;
+mod xml_index;
+mod xml_parser;
+
+pub struct CronInfo {
+    pub xmlid: String,
+    pub mod_name: String,
+    pub is_local: bool,
+    pub path: String,
+    pub file: String,
+    pub line: usize,
+    pub name: Option<String>,
+    pub model_ref: Option<String>,
+    pub interval_number: Option<i32>,
+    pub interval_type: Option<String>,
+    pub active: bool,
+    pub code_snippet: Option<String>,
+}
+
+pub struct MailTemplateInfo {
+    pub xmlid: String,
+    pub mod_name: String,
+    pub is_local: bool,
+    pub path: String,
+    pub file: String,
+    pub line: usize,
+    pub name: Option<String>,
+    pub model_ref: Option<String>,
+    pub subject: Option<String>,
+    pub email_to: Option<String>,
+}
+
+pub struct BaseAutomationInfo {
+    pub xmlid: String,
+    pub mod_name: String,
+    pub is_local: bool,
+    pub path: String,
+    pub file: String,
+    pub line: usize,
+    pub name: Option<String>,
+    pub model_ref: Option<String>,
+    pub trigger: Option<String>,
+    pub state: Option<String>,
+    pub filter_domain: Option<String>,
+    pub active: bool,
+}
+
+pub struct WizardInfo {
+    pub mod_name: String,
+    pub is_local: bool,
+    pub model: String,
+    pub class_name: String,
+    pub description: Option<String>,
+    pub related_models: Vec<String>,
+    pub path: String,
+    pub file: String,
+    pub line: usize,
+}
+
+pub struct AutomationsReport {
+    pub model_filter: Option<String>,
+    pub scope_module: Option<String>,
+    pub only_local: bool,
+    pub modules_scanned: usize,
+    pub crons: Vec<CronInfo>,
+    pub mail_templates: Vec<MailTemplateInfo>,
+    pub base_automations: Vec<BaseAutomationInfo>,
+    pub wizards: Vec<WizardInfo>,
+}
+
+pub struct AutomationsQuery {
+    pub model: Option<String>,
+    pub scope_module: Option<String>,
+    pub only_local: bool,
+}
+
+fn field_norm_text(doc: &xml_parser.XmlDoc, cid: usize) -> Option<String> {
+    match xml_parser.node_text(doc, cid) {
+        Option.Some(t) => {
+            let norm = str_util.normalize_whitespace(t.as_str());
+            if norm.len() > 0 { Option.Some(norm) } else { Option.None }
+        }
+        Option.None => Option.None,
+    }
+}
+
+fn parse_bool_field(doc: &xml_parser.XmlDoc, cid: usize) -> Option<bool> {
+    let raw_s = match xml_parser.attr(doc, cid, "eval") {
+        Option.Some(ev) => ev,
+        Option.None => match xml_parser.node_text(doc, cid) {
+            Option.Some(t) => t,
+            Option.None => return Option.None,
+        },
+    };
+    let lower = str_util.to_ascii_lowercase(str_util.trim_str(raw_s.as_str()).as_str());
+    let ls = lower.as_str();
+    if str_eq(ls, "true") || str_eq(ls, "1") {
+        Option.Some(true)
+    } else if str_eq(ls, "false") || str_eq(ls, "0") {
+        Option.Some(false)
+    } else {
+        Option.None
+    }
+}
+
+fn truncate_snippet(s: &str, max_bytes: usize) -> String {
+    let single = str_util.normalize_whitespace(s);
+    if single.as_bytes().len() <= max_bytes {
+        single
+    } else {
+        let mut head = str_util.slice_str(single.as_str(), 0, max_bytes);
+        head.push_str("...");
+        head
+    }
+}
+
+fn matches_model_filter(
+    model_ref: &Option<String>,
+    model_filter: &Option<String>,
+    model_suffix: &Option<String>,
+) -> bool {
+    let mf = match model_filter {
+        &Option.Some(ref s) => s.as_str(),
+        &Option.None => return true,
+    };
+    let r = match model_ref {
+        &Option.Some(ref s) => str_util.trim_str(s.as_str()),
+        &Option.None => return false,
+    };
+    if r.len() == 0 {
+        return false;
+    }
+    let sfx = match model_suffix {
+        &Option.Some(ref s) => s.as_str(),
+        &Option.None => "",
+    };
+    let mut dot_sfx = str_util.make_string(".");
+    dot_sfx.push_str(sfx);
+    let rs = r.as_str();
+    str_eq(rs, mf) || str_eq(rs, sfx) || str_util.ends_with_str(rs, dot_sfx.as_str())
+}
+
+fn scan_module_automations(
+    g: &graph.ModuleGraph,
+    mod_name: &str,
+    model_filter: &Option<String>,
+    model_suffix: &Option<String>,
+    crons: &mut Vec<CronInfo>,
+    mail_templates: &mut Vec<MailTemplateInfo>,
+    base_automations: &mut Vec<BaseAutomationInfo>,
+    wizards: &mut Vec<WizardInfo>,
+) / {effects.ReadOnlyAudit} {
+    let midx = match graph.find_module_idx(&g.modules, mod_name) {
+        Option.Some(idx) => idx,
+        Option.None => { return; }
+    };
+    let info = &g.modules[midx];
+    let is_local = info.is_local;
+
+    let mut rels: Vec<String> = Vec.new();
+    for i in 0usize..info.manifest.data.len() { rels.push(str_util.clone_string(&info.manifest.data[i])); }
+    for i in 0usize..info.manifest.demo.len() { rels.push(str_util.clone_string(&info.manifest.demo[i])); }
+
+    for ri in 0usize..rels.len() {
+        let rel = rels[ri].as_str();
+        if !str_util.ends_with_str(rel, ".xml") { continue; }
+        let full = str_util.path_join(info.path.as_str(), rel);
+        let text = match posix.read_file_to_string(full.as_str()) {
+            Option.Some(t) => t,
+            Option.None => continue,
+        };
+        let ts = text.as_str();
+        if !(str_util.contains_str(ts, "ir.cron")
+            || str_util.contains_str(ts, "mail.template")
+            || str_util.contains_str(ts, "base.automation"))
+        {
+            continue;
+        }
+        let doc = match xml_parser.parse_xml(ts) {
+            Result.Ok(d) => d,
+            Result.Err(_) => continue,
+        };
+        let canon = graph.resolve_file_path(g, mod_name, rel);
+        let elems = xml_parser.all_elements(&doc);
+
+        for ei in 0usize..elems.len() {
+            let nid = elems[ei];
+            if !str_eq(doc.nodes[nid].tag.as_str(), "record") { continue; }
+            let raw_id = match xml_parser.attr(&doc, nid, "id") {
+                Option.Some(v) => str_util.trim_str(v.as_str()),
+                Option.None => String.new(),
+            };
+            if raw_id.len() == 0 { continue; }
+            let xmlid = xml_index.qualify_id(mod_name, raw_id.as_str());
+            let rec_model = match xml_parser.attr(&doc, nid, "model") {
+                Option.Some(v) => str_util.trim_str(v.as_str()),
+                Option.None => String.new(),
+            };
+            let rm = rec_model.as_str();
+            let line = doc.nodes[nid].line;
+
+            if str_eq(rm, "ir.cron") {
+                let mut name: Option<String> = Option.None;
+                let mut model_ref: Option<String> = Option.None;
+                let mut interval_number: Option<i32> = Option.None;
+                let mut interval_type: Option<String> = Option.None;
+                let mut active = true;
+                let mut code_snippet: Option<String> = Option.None;
+
+                let children = &doc.nodes[nid].children;
+                for ci in 0usize..children.len() {
+                    let cid = children[ci];
+                    if !doc.nodes[cid].is_elem || !str_eq(doc.nodes[cid].tag.as_str(), "field") { continue; }
+                    let fname = match xml_parser.attr(&doc, cid, "name") { Option.Some(v) => v, Option.None => String.new() };
+                    let fs = fname.as_str();
+                    if str_eq(fs, "name") { name = field_norm_text(&doc, cid); }
+                    else if str_eq(fs, "model_id") {
+                        match xml_parser.attr(&doc, cid, "ref") {
+                            Option.Some(r) => { model_ref = Option.Some(xml_index.qualify_id(mod_name, str_util.trim_str(r.as_str()).as_str())); }
+                            Option.None => {}
+                        }
+                    } else if str_eq(fs, "interval_number") {
+                        let iv_opt = match xml_parser.attr(&doc, cid, "eval") {
+                            Option.Some(ev) => Option.Some(ev),
+                            Option.None => xml_parser.node_text(&doc, cid),
+                        };
+                        match iv_opt {
+                            Option.Some(sv) => { interval_number = str_util.parse_i32(sv.as_str()); }
+                            Option.None => {}
+                        }
+                    } else if str_eq(fs, "interval_type") { interval_type = field_norm_text(&doc, cid); }
+                    else if str_eq(fs, "active") {
+                        match parse_bool_field(&doc, cid) { Option.Some(b) => { active = b; } Option.None => {} }
+                    } else if str_eq(fs, "code") {
+                        match xml_parser.node_text(&doc, cid) {
+                            Option.Some(t) => {
+                                let snip = truncate_snippet(t.as_str(), 120);
+                                if snip.len() > 0 { code_snippet = Option.Some(snip); }
+                            }
+                            Option.None => {}
+                        }
+                    }
+                }
+
+                if matches_model_filter(&model_ref, model_filter, model_suffix) {
+                    crons.push(CronInfo {
+                        xmlid,
+                        mod_name: str_util.make_string(mod_name),
+                        is_local,
+                        path: str_util.clone_string(&canon),
+                        file: str_util.make_string(rel),
+                        line,
+                        name,
+                        model_ref,
+                        interval_number,
+                        interval_type,
+                        active,
+                        code_snippet,
+                    });
+                }
+            } else if str_eq(rm, "mail.template") {
+                let mut name: Option<String> = Option.None;
+                let mut model_ref: Option<String> = Option.None;
+                let mut subject: Option<String> = Option.None;
+                let mut email_to: Option<String> = Option.None;
+
+                let children = &doc.nodes[nid].children;
+                for ci in 0usize..children.len() {
+                    let cid = children[ci];
+                    if !doc.nodes[cid].is_elem || !str_eq(doc.nodes[cid].tag.as_str(), "field") { continue; }
+                    let fname = match xml_parser.attr(&doc, cid, "name") { Option.Some(v) => v, Option.None => String.new() };
+                    let fs = fname.as_str();
+                    if str_eq(fs, "name") { name = field_norm_text(&doc, cid); }
+                    else if str_eq(fs, "model_id") {
+                        match xml_parser.attr(&doc, cid, "ref") {
+                            Option.Some(r) => { model_ref = Option.Some(xml_index.qualify_id(mod_name, str_util.trim_str(r.as_str()).as_str())); }
+                            Option.None => {}
+                        }
+                    } else if str_eq(fs, "subject") { subject = field_norm_text(&doc, cid); }
+                    else if str_eq(fs, "email_to") { email_to = field_norm_text(&doc, cid); }
+                }
+
+                if matches_model_filter(&model_ref, model_filter, model_suffix) {
+                    mail_templates.push(MailTemplateInfo {
+                        xmlid,
+                        mod_name: str_util.make_string(mod_name),
+                        is_local,
+                        path: str_util.clone_string(&canon),
+                        file: str_util.make_string(rel),
+                        line,
+                        name,
+                        model_ref,
+                        subject,
+                        email_to,
+                    });
+                }
+            } else if str_eq(rm, "base.automation") {
+                let mut name: Option<String> = Option.None;
+                let mut model_ref: Option<String> = Option.None;
+                let mut trigger: Option<String> = Option.None;
+                let mut state: Option<String> = Option.None;
+                let mut filter_domain: Option<String> = Option.None;
+                let mut active = true;
+
+                let children = &doc.nodes[nid].children;
+                for ci in 0usize..children.len() {
+                    let cid = children[ci];
+                    if !doc.nodes[cid].is_elem || !str_eq(doc.nodes[cid].tag.as_str(), "field") { continue; }
+                    let fname = match xml_parser.attr(&doc, cid, "name") { Option.Some(v) => v, Option.None => String.new() };
+                    let fs = fname.as_str();
+                    if str_eq(fs, "name") { name = field_norm_text(&doc, cid); }
+                    else if str_eq(fs, "model_id") {
+                        match xml_parser.attr(&doc, cid, "ref") {
+                            Option.Some(r) => { model_ref = Option.Some(xml_index.qualify_id(mod_name, str_util.trim_str(r.as_str()).as_str())); }
+                            Option.None => {}
+                        }
+                    } else if str_eq(fs, "trigger") { trigger = field_norm_text(&doc, cid); }
+                    else if str_eq(fs, "state") { state = field_norm_text(&doc, cid); }
+                    else if str_eq(fs, "filter_domain") { filter_domain = field_norm_text(&doc, cid); }
+                    else if str_eq(fs, "active") {
+                        match parse_bool_field(&doc, cid) { Option.Some(b) => { active = b; } Option.None => {} }
+                    }
+                }
+
+                if matches_model_filter(&model_ref, model_filter, model_suffix) {
+                    base_automations.push(BaseAutomationInfo {
+                        xmlid,
+                        mod_name: str_util.make_string(mod_name),
+                        is_local,
+                        path: str_util.clone_string(&canon),
+                        file: str_util.make_string(rel),
+                        line,
+                        name,
+                        model_ref,
+                        trigger,
+                        state,
+                        filter_domain,
+                        active,
+                    });
+                }
+            }
+        }
+    }
+
+    // TransientModel wizards
+    let py_files = model_cmd.walk_py_files(info.path.as_str(), false);
+    for fi in 0usize..py_files.len() {
+        let src = match posix.read_file_to_string(py_files[fi].as_str()) {
+            Option.Some(s) => s,
+            Option.None => continue,
+        };
+        if !str_util.contains_str(src.as_str(), "TransientModel") { continue; }
+        let rel = str_util.strip_path_prefix(py_files[fi].as_str(), info.path.as_str());
+        let canon = graph.resolve_file_path(g, mod_name, rel.as_str());
+        let classes = py_ast.parse_top_level_classes(src.as_str());
+        for ci in 0usize..classes.len() {
+            let cls = &classes[ci];
+            let mut is_transient = false;
+            for bi in 0usize..cls.base_classes.len() {
+                if str_util.contains_str(cls.base_classes[bi].as_str(), "TransientModel") {
+                    is_transient = true;
+                }
+            }
+            if !is_transient { continue; }
+            let mut model_opt: Option<String> = Option.None;
+            let mut description: Option<String> = Option.None;
+            let mut related: Vec<String> = Vec.new();
+
+            for ai in 0usize..cls.assignments.len() {
+                let a = &cls.assignments[ai];
+                let t = a.target.as_str();
+                if str_eq(t, "_name") {
+                    model_opt = py_ast.expr_as_str(&a.rhs);
+                } else if str_eq(t, "_description") {
+                    description = py_ast.expr_as_str(&a.rhs);
+                } else {
+                    match &a.rhs {
+                        &py_ast.PyExpr.Call { ref func, ref args, line: _ } => {
+                            let fs = func.as_str();
+                            if str_eq(fs, "fields.Many2one") || str_eq(fs, "fields.One2many") || str_eq(fs, "fields.Many2many") {
+                                let mut pos_idx: usize = 0;
+                                for ki in 0usize..args.len() {
+                                    match &args[ki].keyword {
+                                        &Option.Some(ref k) => {
+                                            if str_eq(k.as_str(), "comodel_name") {
+                                                match py_ast.expr_as_str(&args[ki].val) {
+                                                    Option.Some(v) => str_util.vec_push_unique(&mut related, v),
+                                                    Option.None => {}
+                                                }
+                                            }
+                                        }
+                                        &Option.None => {
+                                            if pos_idx == 0 {
+                                                match py_ast.expr_as_str(&args[ki].val) {
+                                                    Option.Some(v) => str_util.vec_push_unique(&mut related, v),
+                                                    Option.None => {}
+                                                }
+                                            }
+                                            pos_idx += 1;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+
+            let model_name = match model_opt {
+                Option.Some(mn) => mn,
+                Option.None => continue,
+            };
+            str_util.sort_strings(&mut related);
+            match model_filter {
+                &Option.Some(ref mf) => {
+                    if !str_eq(model_name.as_str(), mf.as_str()) && !str_util.vec_contains_str(&related, mf.as_str()) {
+                        continue;
+                    }
+                }
+                &Option.None => {}
+            }
+            wizards.push(WizardInfo {
+                mod_name: str_util.make_string(mod_name),
+                is_local,
+                model: model_name,
+                class_name: str_util.clone_string(&cls.name),
+                description,
+                related_models: related,
+                path: str_util.clone_string(&canon),
+                file: str_util.clone_string(&rel),
+                line: cls.line,
+            });
+        }
+    }
+}
+
+fn clone_cron(c: &CronInfo) -> CronInfo {
+    CronInfo {
+        xmlid: str_util.clone_string(&c.xmlid),
+        mod_name: str_util.clone_string(&c.mod_name),
+        is_local: c.is_local,
+        path: str_util.clone_string(&c.path),
+        file: str_util.clone_string(&c.file),
+        line: c.line,
+        name: str_util.clone_opt_string(&c.name),
+        model_ref: str_util.clone_opt_string(&c.model_ref),
+        interval_number: c.interval_number,
+        interval_type: str_util.clone_opt_string(&c.interval_type),
+        active: c.active,
+        code_snippet: str_util.clone_opt_string(&c.code_snippet),
+    }
+}
+
+fn clone_mt(c: &MailTemplateInfo) -> MailTemplateInfo {
+    MailTemplateInfo {
+        xmlid: str_util.clone_string(&c.xmlid),
+        mod_name: str_util.clone_string(&c.mod_name),
+        is_local: c.is_local,
+        path: str_util.clone_string(&c.path),
+        file: str_util.clone_string(&c.file),
+        line: c.line,
+        name: str_util.clone_opt_string(&c.name),
+        model_ref: str_util.clone_opt_string(&c.model_ref),
+        subject: str_util.clone_opt_string(&c.subject),
+        email_to: str_util.clone_opt_string(&c.email_to),
+    }
+}
+
+fn clone_ba(c: &BaseAutomationInfo) -> BaseAutomationInfo {
+    BaseAutomationInfo {
+        xmlid: str_util.clone_string(&c.xmlid),
+        mod_name: str_util.clone_string(&c.mod_name),
+        is_local: c.is_local,
+        path: str_util.clone_string(&c.path),
+        file: str_util.clone_string(&c.file),
+        line: c.line,
+        name: str_util.clone_opt_string(&c.name),
+        model_ref: str_util.clone_opt_string(&c.model_ref),
+        trigger: str_util.clone_opt_string(&c.trigger),
+        state: str_util.clone_opt_string(&c.state),
+        filter_domain: str_util.clone_opt_string(&c.filter_domain),
+        active: c.active,
+    }
+}
+
+fn clone_wiz(c: &WizardInfo) -> WizardInfo {
+    WizardInfo {
+        mod_name: str_util.clone_string(&c.mod_name),
+        is_local: c.is_local,
+        model: str_util.clone_string(&c.model),
+        class_name: str_util.clone_string(&c.class_name),
+        description: str_util.clone_opt_string(&c.description),
+        related_models: str_util.clone_vec_string(&c.related_models),
+        path: str_util.clone_string(&c.path),
+        file: str_util.clone_string(&c.file),
+        line: c.line,
+    }
+}
+
+fn cmp_mfl(g: &graph.ModuleGraph, ma: &str, fa: &str, la: usize, mb: &str, fb: &str, lb: usize) -> i32 {
+    let ra = graph.order_index_of(g, ma);
+    let rb = graph.order_index_of(g, mb);
+    if ra < rb { return -1; }
+    if ra > rb { return 1; }
+    let fc = str_util.cmp_str(fa, fb);
+    if fc != 0 { return fc; }
+    if la < lb { return -1; }
+    if la > lb { return 1; }
+    0
+}
+
+pub fn inspect_automations(g: &graph.ModuleGraph, query: &AutomationsQuery) -> Result<AutomationsReport, String> / {effects.ReadOnlyAudit} {
+    let module_names: Vec<String> = match &query.scope_module {
+        &Option.Some(_) => match graph.scope_module_names(g, &query.scope_module) {
+            Result.Ok(ns) => ns,
+            Result.Err(e) => return Result.Err(e),
+        },
+        &Option.None => {
+            if query.only_local {
+                let mut locals: Vec<String> = Vec.new();
+                for i in 0usize..g.load_order.len() {
+                    if graph.is_local_module(g, g.load_order[i].as_str()) {
+                        locals.push(str_util.clone_string(&g.load_order[i]));
+                    }
+                }
+                locals
+            } else {
+                str_util.clone_vec_string(&g.load_order)
+            }
+        }
+    };
+
+    let model_suffix: Option<String> = match &query.model {
+        &Option.Some(ref m) => {
+            let mut s = str_util.make_string("model_");
+            let u = str_util.replace_byte(m.as_str(), 46, 95);
+            s.push_str(u.as_str());
+            Option.Some(s)
+        }
+        &Option.None => Option.None,
+    };
+
+    let mut crons: Vec<CronInfo> = Vec.new();
+    let mut mail_templates: Vec<MailTemplateInfo> = Vec.new();
+    let mut base_automations: Vec<BaseAutomationInfo> = Vec.new();
+    let mut wizards: Vec<WizardInfo> = Vec.new();
+
+    for i in 0usize..module_names.len() {
+        scan_module_automations(
+            g,
+            module_names[i].as_str(),
+            &query.model,
+            &model_suffix,
+            &mut crons,
+            &mut mail_templates,
+            &mut base_automations,
+            &mut wizards,
+        );
+    }
+
+    if query.only_local {
+        let mut kc: Vec<CronInfo> = Vec.new();
+        for i in 0usize..crons.len() { if crons[i].is_local { kc.push(clone_cron(&crons[i])); } }
+        crons = kc;
+        let mut km: Vec<MailTemplateInfo> = Vec.new();
+        for i in 0usize..mail_templates.len() { if mail_templates[i].is_local { km.push(clone_mt(&mail_templates[i])); } }
+        mail_templates = km;
+        let mut kb: Vec<BaseAutomationInfo> = Vec.new();
+        for i in 0usize..base_automations.len() { if base_automations[i].is_local { kb.push(clone_ba(&base_automations[i])); } }
+        base_automations = kb;
+        let mut kw: Vec<WizardInfo> = Vec.new();
+        for i in 0usize..wizards.len() { if wizards[i].is_local { kw.push(clone_wiz(&wizards[i])); } }
+        wizards = kw;
+    }
+
+    // Sort all 4 lists deterministically
+    sort_crons(g, &mut crons);
+    sort_mts(g, &mut mail_templates);
+    sort_bas(g, &mut base_automations);
+    sort_wizs(g, &mut wizards);
+
+    Result.Ok(AutomationsReport {
+        model_filter: str_util.clone_opt_string(&query.model),
+        scope_module: str_util.clone_opt_string(&query.scope_module),
+        only_local: query.only_local,
+        modules_scanned: module_names.len(),
+        crons,
+        mail_templates,
+        base_automations,
+        wizards,
+    })
+}
+
+fn sort_crons(g: &graph.ModuleGraph, items: &mut Vec<CronInfo>) {
+    let n = items.len(); if n <= 1 { return; }
+    let mut gap = n / 2;
+    while gap > 0 {
+        let mut i = gap;
+        while i < n {
+            let temp = clone_cron(&items[i]);
+            let mut j = i;
+            while j >= gap && cmp_mfl(g, items[j - gap].mod_name.as_str(), items[j - gap].file.as_str(), items[j - gap].line, temp.mod_name.as_str(), temp.file.as_str(), temp.line) > 0 {
+                items[j] = clone_cron(&items[j - gap]);
+                j -= gap;
+            }
+            items[j] = temp;
+            i += 1;
+        }
+        gap /= 2;
+    }
+}
+
+fn sort_mts(g: &graph.ModuleGraph, items: &mut Vec<MailTemplateInfo>) {
+    let n = items.len(); if n <= 1 { return; }
+    let mut gap = n / 2;
+    while gap > 0 {
+        let mut i = gap;
+        while i < n {
+            let temp = clone_mt(&items[i]);
+            let mut j = i;
+            while j >= gap && cmp_mfl(g, items[j - gap].mod_name.as_str(), items[j - gap].file.as_str(), items[j - gap].line, temp.mod_name.as_str(), temp.file.as_str(), temp.line) > 0 {
+                items[j] = clone_mt(&items[j - gap]);
+                j -= gap;
+            }
+            items[j] = temp;
+            i += 1;
+        }
+        gap /= 2;
+    }
+}
+
+fn sort_bas(g: &graph.ModuleGraph, items: &mut Vec<BaseAutomationInfo>) {
+    let n = items.len(); if n <= 1 { return; }
+    let mut gap = n / 2;
+    while gap > 0 {
+        let mut i = gap;
+        while i < n {
+            let temp = clone_ba(&items[i]);
+            let mut j = i;
+            while j >= gap && cmp_mfl(g, items[j - gap].mod_name.as_str(), items[j - gap].file.as_str(), items[j - gap].line, temp.mod_name.as_str(), temp.file.as_str(), temp.line) > 0 {
+                items[j] = clone_ba(&items[j - gap]);
+                j -= gap;
+            }
+            items[j] = temp;
+            i += 1;
+        }
+        gap /= 2;
+    }
+}
+
+fn sort_wizs(g: &graph.ModuleGraph, items: &mut Vec<WizardInfo>) {
+    let n = items.len(); if n <= 1 { return; }
+    let mut gap = n / 2;
+    while gap > 0 {
+        let mut i = gap;
+        while i < n {
+            let temp = clone_wiz(&items[i]);
+            let mut j = i;
+            while j >= gap && cmp_mfl(g, items[j - gap].mod_name.as_str(), items[j - gap].file.as_str(), items[j - gap].line, temp.mod_name.as_str(), temp.file.as_str(), temp.line) > 0 {
+                items[j] = clone_wiz(&items[j - gap]);
+                j -= gap;
+            }
+            items[j] = temp;
+            i += 1;
+        }
+        gap /= 2;
+    }
+}
+
+pub fn render_automations_json(r: &AutomationsReport, pretty: bool) -> String {
+    let mut w = json.JsonWriter.new(pretty);
+    w.begin_object();
+    w.field_opt_str("model_filter", &r.model_filter);
+    w.field_opt_str("scope_module", &r.scope_module);
+    w.field_bool("only_local", r.only_local);
+    w.field_usize("modules_scanned", r.modules_scanned);
+
+    if r.crons.len() > 0 {
+        w.key("crons");
+        w.begin_array();
+        for i in 0usize..r.crons.len() {
+            let c = &r.crons[i];
+            w.array_begin_object();
+            w.field_str("xmlid", c.xmlid.as_str());
+            w.field_str("module", c.mod_name.as_str());
+            w.field_bool("is_local", c.is_local);
+            w.field_str("path", c.path.as_str());
+            w.field_str("file", c.file.as_str());
+            w.field_usize("line", c.line);
+            w.field_opt_str("name", &c.name);
+            w.field_opt_str("model_ref", &c.model_ref);
+            w.field_opt_i32("interval_number", &c.interval_number);
+            w.field_opt_str("interval_type", &c.interval_type);
+            w.field_bool("active", c.active);
+            w.field_opt_str("code_snippet", &c.code_snippet);
+            w.end_object();
+        }
+        w.end_array();
+    }
+
+    if r.mail_templates.len() > 0 {
+        w.key("mail_templates");
+        w.begin_array();
+        for i in 0usize..r.mail_templates.len() {
+            let mt = &r.mail_templates[i];
+            w.array_begin_object();
+            w.field_str("xmlid", mt.xmlid.as_str());
+            w.field_str("module", mt.mod_name.as_str());
+            w.field_bool("is_local", mt.is_local);
+            w.field_str("path", mt.path.as_str());
+            w.field_str("file", mt.file.as_str());
+            w.field_usize("line", mt.line);
+            w.field_opt_str("name", &mt.name);
+            w.field_opt_str("model_ref", &mt.model_ref);
+            w.field_opt_str("subject", &mt.subject);
+            w.field_opt_str("email_to", &mt.email_to);
+            w.end_object();
+        }
+        w.end_array();
+    }
+
+    if r.base_automations.len() > 0 {
+        w.key("base_automations");
+        w.begin_array();
+        for i in 0usize..r.base_automations.len() {
+            let ba = &r.base_automations[i];
+            w.array_begin_object();
+            w.field_str("xmlid", ba.xmlid.as_str());
+            w.field_str("module", ba.mod_name.as_str());
+            w.field_bool("is_local", ba.is_local);
+            w.field_str("path", ba.path.as_str());
+            w.field_str("file", ba.file.as_str());
+            w.field_usize("line", ba.line);
+            w.field_opt_str("name", &ba.name);
+            w.field_opt_str("model_ref", &ba.model_ref);
+            w.field_opt_str("trigger", &ba.trigger);
+            w.field_opt_str("state", &ba.state);
+            w.field_opt_str("filter_domain", &ba.filter_domain);
+            w.field_bool("active", ba.active);
+            w.end_object();
+        }
+        w.end_array();
+    }
+
+    if r.wizards.len() > 0 {
+        w.key("wizards");
+        w.begin_array();
+        for i in 0usize..r.wizards.len() {
+            let wz = &r.wizards[i];
+            w.array_begin_object();
+            w.field_str("module", wz.mod_name.as_str());
+            w.field_bool("is_local", wz.is_local);
+            w.field_str("model", wz.model.as_str());
+            w.field_str("class_name", wz.class_name.as_str());
+            w.field_opt_str("description", &wz.description);
+            w.field_str_vec_nonempty("related_models", &wz.related_models);
+            w.field_str("path", wz.path.as_str());
+            w.field_str("file", wz.file.as_str());
+            w.field_usize("line", wz.line);
+            w.end_object();
+        }
+        w.end_array();
+    }
+
+    w.end_object();
+    w.buf
+}
+
+pub fn render_automations_text(r: &AutomationsReport) -> String {
+    let mut lines: Vec<String> = Vec.new();
+    let mut hdr = str_util.make_string("Automations");
+    match &r.model_filter { &Option.Some(ref m) => { hdr.push_str(" for "); hdr.push_str(m.as_str()); } &Option.None => {} }
+    if r.only_local { hdr.push_str(" [only-local; pass --all for full workspace]"); }
+    hdr.push_str(" | scanned ");
+    let s1 = str_util.usize_to_string(r.modules_scanned); hdr.push_str(s1.as_str());
+    hdr.push_str(" modules | ");
+    let s2 = str_util.usize_to_string(r.crons.len()); hdr.push_str(s2.as_str());
+    hdr.push_str(" cron | ");
+    let s3 = str_util.usize_to_string(r.mail_templates.len()); hdr.push_str(s3.as_str());
+    hdr.push_str(" mail.template | ");
+    let s4 = str_util.usize_to_string(r.base_automations.len()); hdr.push_str(s4.as_str());
+    hdr.push_str(" base.automation | ");
+    let s5 = str_util.usize_to_string(r.wizards.len()); hdr.push_str(s5.as_str());
+    hdr.push_str(" wizard");
+    lines.push(hdr);
+
+    if r.crons.len() > 0 {
+        lines.push(str_util.make_string("\nCrons (ir.cron):"));
+        for i in 0usize..r.crons.len() {
+            let c = &r.crons[i];
+            let mut l = str_util.make_string("  - [");
+            l.push_str(c.mod_name.as_str());
+            l.push(']');
+            if c.is_local { l.push_str(" [local]"); }
+            l.push(' ');
+            l.push_str(c.xmlid.as_str());
+            l.push_str(if c.active { " [active] every=" } else { " [inactive] every=" });
+            let inum = match c.interval_number { Option.Some(v) => v, Option.None => 1 };
+            let in_s = str_util.i32_to_string(inum);
+            l.push_str(in_s.as_str());
+            l.push(' ');
+            match &c.interval_type { &Option.Some(ref it) => l.push_str(it.as_str()), &Option.None => l.push('?') }
+            l.push_str(" model=");
+            match &c.model_ref { &Option.Some(ref mr) => l.push_str(mr.as_str()), &Option.None => l.push('?') }
+            l.push_str(" (");
+            l.push_str(c.path.as_str());
+            l.push(':');
+            let ls = str_util.usize_to_string(c.line); l.push_str(ls.as_str());
+            l.push(')');
+            lines.push(l);
+        }
+    }
+
+    if r.mail_templates.len() > 0 {
+        lines.push(str_util.make_string("\nMail templates (mail.template):"));
+        for i in 0usize..r.mail_templates.len() {
+            let mt = &r.mail_templates[i];
+            let mut l = str_util.make_string("  - [");
+            l.push_str(mt.mod_name.as_str());
+            l.push(']');
+            if mt.is_local { l.push_str(" [local]"); }
+            l.push(' ');
+            l.push_str(mt.xmlid.as_str());
+            l.push_str(" model=");
+            match &mt.model_ref { &Option.Some(ref mr) => l.push_str(mr.as_str()), &Option.None => l.push('?') }
+            l.push_str(" subject=");
+            match &mt.subject {
+                &Option.Some(ref s) => json.write_escaped_string(&mut l, s.as_str()),
+                &Option.None => l.push_str("\"\""),
+            }
+            l.push_str(" (");
+            l.push_str(mt.path.as_str());
+            l.push(':');
+            let ls = str_util.usize_to_string(mt.line); l.push_str(ls.as_str());
+            l.push(')');
+            lines.push(l);
+        }
+    }
+
+    if r.base_automations.len() > 0 {
+        lines.push(str_util.make_string("\nBase automations (base.automation):"));
+        for i in 0usize..r.base_automations.len() {
+            let ba = &r.base_automations[i];
+            let mut l = str_util.make_string("  - [");
+            l.push_str(ba.mod_name.as_str());
+            l.push(']');
+            if ba.is_local { l.push_str(" [local]"); }
+            l.push(' ');
+            l.push_str(ba.xmlid.as_str());
+            l.push_str(" trigger=");
+            match &ba.trigger { &Option.Some(ref tr) => l.push_str(tr.as_str()), &Option.None => l.push('?') }
+            l.push_str(" model=");
+            match &ba.model_ref { &Option.Some(ref mr) => l.push_str(mr.as_str()), &Option.None => l.push('?') }
+            l.push_str(" (");
+            l.push_str(ba.path.as_str());
+            l.push(':');
+            let ls = str_util.usize_to_string(ba.line); l.push_str(ls.as_str());
+            l.push(')');
+            lines.push(l);
+        }
+    }
+
+    if r.wizards.len() > 0 {
+        lines.push(str_util.make_string("\nWizards (TransientModel):"));
+        for i in 0usize..r.wizards.len() {
+            let wz = &r.wizards[i];
+            let mut l = str_util.make_string("  - [");
+            l.push_str(wz.mod_name.as_str());
+            l.push(']');
+            if wz.is_local { l.push_str(" [local]"); }
+            l.push(' ');
+            l.push_str(wz.model.as_str());
+            l.push_str(" (");
+            l.push_str(wz.class_name.as_str());
+            l.push_str(") -> [");
+            let rj = str_util.join_strings(&wz.related_models, ", ");
+            l.push_str(rj.as_str());
+            l.push_str("] (");
+            l.push_str(wz.path.as_str());
+            l.push(':');
+            let ls = str_util.usize_to_string(wz.line); l.push_str(ls.as_str());
+            l.push(')');
+            lines.push(l);
+        }
+    }
+
+    str_util.join_strings(&lines, "\n")
+}
