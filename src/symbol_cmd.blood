@@ -1,0 +1,1481 @@
+// `field` and `method` subcommands (Slices 6, 7, 11, 12, 23).
+//
+// Mirrors Rust `src/symbol_cmd.rs`:
+// - `field <model.field>`: definitions/overrides, reactive methods (linked
+//   compute/inverse/search + @api.depends/constrains/onchange), cross-model
+//   reactive methods via relational fields, and view/QWeb usages (capped at 60).
+// - `method <model.method>`: topological override chain + full-chain `super()`
+//   break detection (computed before optional `--only-local` filtering).
+
+mod effects;
+mod graph;
+mod json;
+mod model_cmd;
+mod posix;
+mod str_util;
+mod xml_index;
+mod xml_parser;
+
+pub struct FieldOccurrence {
+    pub mod_name: String,
+    pub is_local: bool,
+    pub path: String,
+    pub file: String,
+    pub line: usize,
+    pub class_name: String,
+    pub kind: String,
+    pub info: model_cmd.FieldInfo,
+}
+
+pub struct ReactiveMethod {
+    pub mod_name: String,
+    pub is_local: bool,
+    pub path: String,
+    pub file: String,
+    pub line: usize,
+    pub class_name: String,
+    pub name: String,
+    pub reasons: Vec<String>,
+    pub decorators: Vec<String>,
+}
+
+pub struct FieldViewUsage {
+    pub mod_name: String,
+    pub is_local: bool,
+    pub xmlid: String,
+    pub path: String,
+    pub file: String,
+    pub line: usize,
+    pub usage: String,
+}
+
+pub struct CrossModelReactiveMethod {
+    pub mod_name: String,
+    pub is_local: bool,
+    pub model: String,
+    pub path: String,
+    pub file: String,
+    pub line: usize,
+    pub class_name: String,
+    pub name: String,
+    pub reasons: Vec<String>,
+    pub decorators: Vec<String>,
+}
+
+pub struct FieldReport {
+    pub model: String,
+    pub field: String,
+    pub scope_module: Option<String>,
+    pub only_local: bool,
+    pub modules_scanned: usize,
+    pub definitions: Vec<FieldOccurrence>,
+    pub reactive_methods: Vec<ReactiveMethod>,
+    pub cross_model_reactive_methods: Vec<CrossModelReactiveMethod>,
+    pub view_usages_count: usize,
+    pub view_usages: Vec<FieldViewUsage>,
+    pub view_usages_truncated: bool,
+}
+
+pub struct MethodOverride {
+    pub mod_name: String,
+    pub is_local: bool,
+    pub path: String,
+    pub file: String,
+    pub line: usize,
+    pub class_name: String,
+    pub kind: String,
+    pub params: String,
+    pub decorators: Vec<String>,
+    pub calls_super: bool,
+    pub breaks_super_chain: bool,
+}
+
+pub struct MethodReport {
+    pub model: String,
+    pub method: String,
+    pub scope_module: Option<String>,
+    pub only_local: bool,
+    pub modules_scanned: usize,
+    pub total_overrides_count: usize,
+    pub overrides_count: usize,
+    pub breaks_super_count: usize,
+    pub overrides: Vec<MethodOverride>,
+}
+
+struct SplitTarget {
+    model: String,
+    sym: String,
+}
+
+struct UsagePair {
+    line: usize,
+    usage: String,
+}
+
+struct ViewUsageEntry {
+    mod_name: String,
+    xmlid: String,
+    file: String,
+    target_model: Option<String>,
+    inherit_id: Option<String>,
+    kind: String,
+    usages: Vec<UsagePair>,
+}
+
+struct StrKV {
+    key: String,
+    val: String,
+}
+
+fn split_model_symbol(target: &str, label: &str) -> Result<SplitTarget, String> {
+    let bytes = target.as_bytes();
+    let mut dot: i64 = -1;
+    for i in 0usize..bytes.len() {
+        if bytes[i] == 46 {
+            dot = i as i64;
+        }
+    }
+    if dot <= 0 || ((dot + 1) as usize) >= bytes.len() {
+        let mut msg = str_util.make_string("'");
+        msg.push_str(target);
+        msg.push_str("' must be formatted as <model>.<");
+        msg.push_str(label);
+        msg.push_str("> (e.g. stock.move.subtotal)");
+        return Result.Err(msg);
+    }
+    let model = str_util.slice_str(target, 0, dot as usize);
+    let sym = str_util.slice_str(target, (dot + 1) as usize, bytes.len());
+    Result.Ok(SplitTarget { model, sym })
+}
+
+fn dep_references_field(dep: &str, field: &str) -> bool {
+    if str_eq(dep, field) {
+        return true;
+    }
+    let segs = str_util.split_byte(dep, 46);
+    for i in 0usize..segs.len() {
+        if str_eq(segs[i].as_str(), field) {
+            return true;
+        }
+    }
+    false
+}
+
+fn kv_find(map: &Vec<StrKV>, key: &str) -> Option<String> {
+    for i in 0usize..map.len() {
+        if str_eq(map[i].key.as_str(), key) {
+            return Option.Some(str_util.clone_string(&map[i].val));
+        }
+    }
+    Option.None
+}
+
+fn kv_insert_if_absent(map: &mut Vec<StrKV>, key: String, val: String) {
+    for i in 0usize..map.len() {
+        if str_eq(map[i].key.as_str(), key.as_str()) {
+            return;
+        }
+    }
+    map.push(StrKV { key, val });
+}
+
+fn kv_upsert(map: &mut Vec<StrKV>, key: String, val: String) {
+    for i in 0usize..map.len() {
+        if str_eq(map[i].key.as_str(), key.as_str()) {
+            map[i].val = val;
+            return;
+        }
+    }
+    map.push(StrKV { key, val });
+}
+
+fn resolve_view_model(xmlid: &str, model_map: &Vec<StrKV>, parent_map: &Vec<StrKV>) -> Option<String> {
+    let mut cur = str_util.make_string(xmlid);
+    let mut seen: Vec<String> = Vec.new();
+    while !str_util.vec_contains_str(&seen, cur.as_str()) {
+        seen.push(str_util.clone_string(&cur));
+        match kv_find(model_map, cur.as_str()) {
+            Option.Some(m) => return Option.Some(m),
+            Option.None => {}
+        }
+        match kv_find(parent_map, cur.as_str()) {
+            Option.Some(p) => { cur = p; }
+            Option.None => return Option.None,
+        }
+    }
+    Option.None
+}
+
+fn is_ident_byte(b: u8) -> bool {
+    (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || (b >= 48 && b <= 57) || b == 95
+}
+
+fn contains_field_ident(expr: &str, field: &str) -> bool {
+    let eb = expr.as_bytes();
+    let fb = field.as_bytes();
+    if fb.len() == 0 || eb.len() < fb.len() {
+        return false;
+    }
+    let limit = eb.len() - fb.len();
+    let mut i: usize = 0;
+    while i <= limit {
+        let mut ok = true;
+        let mut j: usize = 0;
+        while j < fb.len() {
+            if eb[i + j] != fb[j] {
+                ok = false;
+                j = fb.len();
+            } else {
+                j += 1;
+            }
+        }
+        if ok {
+            let before_ok = i == 0 || !is_ident_byte(eb[i - 1]);
+            let after_pos = i + fb.len();
+            let after_ok = after_pos >= eb.len() || !is_ident_byte(eb[after_pos]);
+            if before_ok && after_ok {
+                return true;
+            }
+        }
+        i += 1;
+    }
+    false
+}
+
+fn is_watched_attr(aname: &str) -> bool {
+    str_eq(aname, "invisible")
+        || str_eq(aname, "readonly")
+        || str_eq(aname, "required")
+        || str_eq(aname, "domain")
+        || str_eq(aname, "t-field")
+        || str_eq(aname, "t-esc")
+        || str_eq(aname, "t-out")
+        || str_eq(aname, "expr")
+}
+
+fn collect_arch_field_usages(
+    doc: &xml_parser.XmlDoc,
+    root_id: usize,
+    field: &str,
+    out: &mut Vec<UsagePair>,
+) {
+    let elems = xml_parser.descendant_elements(doc, root_id);
+    for i in 0usize..elems.len() {
+        let nid = elems[i];
+        if nid == root_id {
+            continue;
+        }
+        let tag = doc.nodes[nid].tag.as_str();
+        let line = doc.nodes[nid].line;
+        if str_eq(tag, "field") {
+            let is_match = match xml_parser.attr(doc, nid, "name") {
+                Option.Some(nm) => str_eq(nm.as_str(), field),
+                Option.None => false,
+            };
+            if is_match {
+                let mut u = str_util.make_string("<field name=\"");
+                u.push_str(field);
+                u.push_str("\">");
+                out.push(UsagePair { line, usage: u });
+                continue;
+            }
+        }
+        let attrs = &doc.nodes[nid].attrs;
+        for ai in 0usize..attrs.len() {
+            let aname = attrs[ai].name.as_str();
+            let aval = attrs[ai].value.as_str();
+            if is_watched_attr(aname) && contains_field_ident(aval, field) {
+                let snippet = if aval.as_bytes().len() > 80 {
+                    let mut s = str_util.slice_str(aval, 0, 80);
+                    s.push_str("...");
+                    s
+                } else {
+                    str_util.make_string(aval)
+                };
+                let mut u = str_util.make_string(aname);
+                u.push_str("=\"");
+                u.push_str(snippet.as_str());
+                u.push('"');
+                out.push(UsagePair { line, usage: u });
+            }
+        }
+    }
+}
+
+fn extract_view_field_usages(
+    mod_name: &str,
+    rel_file: &str,
+    doc: &xml_parser.XmlDoc,
+    field: &str,
+) -> Vec<ViewUsageEntry> {
+    let mut results: Vec<ViewUsageEntry> = Vec.new();
+    let elems = xml_parser.all_elements(doc);
+    for i in 0usize..elems.len() {
+        let nid = elems[i];
+        let tag = doc.nodes[nid].tag.as_str();
+        if str_eq(tag, "record") {
+            let is_view = match xml_parser.attr(doc, nid, "model") {
+                Option.Some(m) => str_eq(m.as_str(), "ir.ui.view"),
+                Option.None => false,
+            };
+            if !is_view {
+                continue;
+            }
+            let id_s = match xml_parser.attr(doc, nid, "id") {
+                Option.Some(v) => str_util.trim_str(v.as_str()),
+                Option.None => String.new(),
+            };
+            if id_s.len() == 0 {
+                continue;
+            }
+            let xmlid = xml_index.qualify_id(mod_name, id_s.as_str());
+            let mut target_model: Option<String> = Option.None;
+            let mut inherit_id: Option<String> = Option.None;
+            let mut usages: Vec<UsagePair> = Vec.new();
+            let children = &doc.nodes[nid].children;
+            for ci in 0usize..children.len() {
+                let cid = children[ci];
+                if !doc.nodes[cid].is_elem || !str_eq(doc.nodes[cid].tag.as_str(), "field") {
+                    continue;
+                }
+                let fname = match xml_parser.attr(doc, cid, "name") {
+                    Option.Some(v) => v,
+                    Option.None => String.new(),
+                };
+                if str_eq(fname.as_str(), "model") {
+                    match xml_parser.node_text(doc, cid) {
+                        Option.Some(t) => {
+                            let tt = str_util.trim_str(t.as_str());
+                            if tt.len() > 0 { target_model = Option.Some(tt); }
+                        }
+                        Option.None => {}
+                    }
+                } else if str_eq(fname.as_str(), "inherit_id") {
+                    match xml_parser.attr(doc, cid, "ref") {
+                        Option.Some(r) => {
+                            let rt = str_util.trim_str(r.as_str());
+                            inherit_id = Option.Some(xml_index.qualify_id(mod_name, rt.as_str()));
+                        }
+                        Option.None => {}
+                    }
+                } else if str_eq(fname.as_str(), "arch") {
+                    collect_arch_field_usages(doc, cid, field, &mut usages);
+                }
+            }
+            if usages.len() > 0 {
+                results.push(ViewUsageEntry {
+                    mod_name: str_util.make_string(mod_name),
+                    xmlid,
+                    file: str_util.make_string(rel_file),
+                    target_model,
+                    inherit_id,
+                    kind: str_util.make_string("view"),
+                    usages,
+                });
+            }
+        } else if str_eq(tag, "template") {
+            let id_s = match xml_parser.attr(doc, nid, "id") {
+                Option.Some(v) => str_util.trim_str(v.as_str()),
+                Option.None => String.new(),
+            };
+            if id_s.len() == 0 {
+                continue;
+            }
+            let xmlid = xml_index.qualify_id(mod_name, id_s.as_str());
+            let inherit_id = match xml_parser.attr(doc, nid, "inherit_id") {
+                Option.Some(r) => {
+                    let rt = str_util.trim_str(r.as_str());
+                    if rt.len() > 0 { Option.Some(xml_index.qualify_id(mod_name, rt.as_str())) } else { Option.None }
+                }
+                Option.None => Option.None,
+            };
+            let mut usages: Vec<UsagePair> = Vec.new();
+            collect_arch_field_usages(doc, nid, field, &mut usages);
+            if usages.len() > 0 {
+                results.push(ViewUsageEntry {
+                    mod_name: str_util.make_string(mod_name),
+                    xmlid,
+                    file: str_util.make_string(rel_file),
+                    target_model: Option.None,
+                    inherit_id,
+                    kind: str_util.make_string("template"),
+                    usages,
+                });
+            }
+        }
+    }
+    results
+}
+
+fn scan_field_view_usages(
+    g: &graph.ModuleGraph,
+    module_names: &Vec<String>,
+    target_model: &str,
+    field: &str,
+) -> Vec<FieldViewUsage> / {effects.ReadOnlyAudit} {
+    let mut entries: Vec<ViewUsageEntry> = Vec.new();
+    for i in 0usize..module_names.len() {
+        let midx = match graph.find_module_idx(&g.modules, module_names[i].as_str()) {
+            Option.Some(idx) => idx,
+            Option.None => continue,
+        };
+        let info = &g.modules[midx];
+        let mut rels: Vec<String> = Vec.new();
+        for d in 0usize..info.manifest.data.len() { rels.push(str_util.clone_string(&info.manifest.data[d])); }
+        for d in 0usize..info.manifest.demo.len() { rels.push(str_util.clone_string(&info.manifest.demo[d])); }
+        for ri in 0usize..rels.len() {
+            let rel = rels[ri].as_str();
+            if !str_util.ends_with_str(rel, ".xml") {
+                continue;
+            }
+            let full = str_util.path_join(info.path.as_str(), rel);
+            let text = match posix.read_file_to_string(full.as_str()) {
+                Option.Some(t) => t,
+                Option.None => continue,
+            };
+            if !str_util.contains_str(text.as_str(), field) {
+                continue;
+            }
+            let doc = match xml_parser.parse_xml(text.as_str()) {
+                Result.Ok(d) => d,
+                Result.Err(_) => continue,
+            };
+            let local = extract_view_field_usages(info.name.as_str(), rel, &doc, field);
+            for li in 0usize..local.len() {
+                let mut ucopy: Vec<UsagePair> = Vec.new();
+                for ui in 0usize..local[li].usages.len() {
+                    ucopy.push(UsagePair {
+                        line: local[li].usages[ui].line,
+                        usage: str_util.clone_string(&local[li].usages[ui].usage),
+                    });
+                }
+                entries.push(ViewUsageEntry {
+                    mod_name: str_util.clone_string(&local[li].mod_name),
+                    xmlid: str_util.clone_string(&local[li].xmlid),
+                    file: str_util.clone_string(&local[li].file),
+                    target_model: str_util.clone_opt_string(&local[li].target_model),
+                    inherit_id: str_util.clone_opt_string(&local[li].inherit_id),
+                    kind: str_util.clone_string(&local[li].kind),
+                    usages: ucopy,
+                });
+            }
+        }
+    }
+
+    let mut model_map: Vec<StrKV> = Vec.new();
+    let mut parent_map: Vec<StrKV> = Vec.new();
+    for i in 0usize..entries.len() {
+        match &entries[i].target_model {
+            &Option.Some(ref m) => kv_upsert(&mut model_map, str_util.clone_string(&entries[i].xmlid), str_util.clone_string(m)),
+            &Option.None => {}
+        }
+        match &entries[i].inherit_id {
+            &Option.Some(ref p) => kv_upsert(&mut parent_map, str_util.clone_string(&entries[i].xmlid), str_util.clone_string(p)),
+            &Option.None => {}
+        }
+    }
+
+    let mut need_headers = false;
+    for i in 0usize..entries.len() {
+        let tm_none = match &entries[i].target_model {
+            &Option.None => true,
+            &Option.Some(_) => false,
+        };
+        if str_eq(entries[i].kind.as_str(), "view") && tm_none {
+            match &entries[i].inherit_id {
+                &Option.Some(ref pid) => {
+                    match kv_find(&model_map, pid.as_str()) {
+                        Option.None => { need_headers = true; }
+                        Option.Some(_) => {}
+                    }
+                }
+                &Option.None => {}
+            }
+        }
+    }
+
+    if need_headers {
+        for i in 0usize..module_names.len() {
+            let midx = match graph.find_module_idx(&g.modules, module_names[i].as_str()) {
+                Option.Some(idx) => idx,
+                Option.None => continue,
+            };
+            let info = &g.modules[midx];
+            let mut rels: Vec<String> = Vec.new();
+            for d in 0usize..info.manifest.data.len() { rels.push(str_util.clone_string(&info.manifest.data[d])); }
+            for d in 0usize..info.manifest.demo.len() { rels.push(str_util.clone_string(&info.manifest.demo[d])); }
+            for ri in 0usize..rels.len() {
+                if !str_util.ends_with_str(rels[ri].as_str(), ".xml") { continue; }
+                let full = str_util.path_join(info.path.as_str(), rels[ri].as_str());
+                let text = match posix.read_file_to_string(full.as_str()) {
+                    Option.Some(t) => t,
+                    Option.None => continue,
+                };
+                if !str_util.contains_str(text.as_str(), "ir.ui.view") { continue; }
+                let doc = match xml_parser.parse_xml(text.as_str()) {
+                    Result.Ok(d) => d,
+                    Result.Err(_) => continue,
+                };
+                let elems = xml_parser.all_elements(&doc);
+                for ei in 0usize..elems.len() {
+                    let nid = elems[ei];
+                    if !str_eq(doc.nodes[nid].tag.as_str(), "record") { continue; }
+                    let is_view = match xml_parser.attr(&doc, nid, "model") {
+                        Option.Some(m) => str_eq(m.as_str(), "ir.ui.view"),
+                        Option.None => false,
+                    };
+                    if !is_view { continue; }
+                    let id_s = match xml_parser.attr(&doc, nid, "id") {
+                        Option.Some(v) => str_util.trim_str(v.as_str()),
+                        Option.None => String.new(),
+                    };
+                    if id_s.len() == 0 { continue; }
+                    let xid = xml_index.qualify_id(info.name.as_str(), id_s.as_str());
+                    let children = &doc.nodes[nid].children;
+                    for ci in 0usize..children.len() {
+                        let cid = children[ci];
+                        if !doc.nodes[cid].is_elem || !str_eq(doc.nodes[cid].tag.as_str(), "field") { continue; }
+                        let fname = match xml_parser.attr(&doc, cid, "name") {
+                            Option.Some(v) => v,
+                            Option.None => String.new(),
+                        };
+                        if str_eq(fname.as_str(), "model") {
+                            match xml_parser.node_text(&doc, cid) {
+                                Option.Some(t) => {
+                                    let tt = str_util.trim_str(t.as_str());
+                                    if tt.len() > 0 { kv_insert_if_absent(&mut model_map, str_util.clone_string(&xid), tt); }
+                                }
+                                Option.None => {}
+                            }
+                        } else if str_eq(fname.as_str(), "inherit_id") {
+                            match xml_parser.attr(&doc, cid, "ref") {
+                                Option.Some(r) => {
+                                    let rt = str_util.trim_str(r.as_str());
+                                    kv_insert_if_absent(&mut parent_map, str_util.clone_string(&xid), xml_index.qualify_id(info.name.as_str(), rt.as_str()));
+                                }
+                                Option.None => {}
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let mut dot_field = str_util.make_string(".");
+    dot_field.push_str(field);
+    let mut out: Vec<FieldViewUsage> = Vec.new();
+    for i in 0usize..entries.len() {
+        let e = &entries[i];
+        let include = if str_eq(e.kind.as_str(), "view") {
+            match resolve_view_model(e.xmlid.as_str(), &model_map, &parent_map) {
+                Option.Some(rm) => str_eq(rm.as_str(), target_model),
+                Option.None => false,
+            }
+        } else {
+            let mut any_qweb = false;
+            for ui in 0usize..e.usages.len() {
+                let us = e.usages[ui].usage.as_str();
+                if str_util.starts_with_str(us, "t-") || str_util.contains_str(us, dot_field.as_str()) {
+                    any_qweb = true;
+                }
+            }
+            any_qweb
+        };
+        if !include {
+            continue;
+        }
+        let is_local = graph.is_local_module(g, e.mod_name.as_str());
+        let path = graph.resolve_file_path(g, e.mod_name.as_str(), e.file.as_str());
+        for ui in 0usize..e.usages.len() {
+            out.push(FieldViewUsage {
+                mod_name: str_util.clone_string(&e.mod_name),
+                is_local,
+                xmlid: str_util.clone_string(&e.xmlid),
+                path: str_util.clone_string(&path),
+                file: str_util.clone_string(&e.file),
+                line: e.usages[ui].line,
+                usage: str_util.clone_string(&e.usages[ui].usage),
+            });
+        }
+    }
+    out
+}
+
+fn clone_field_info(f: &model_cmd.FieldInfo) -> model_cmd.FieldInfo {
+    model_cmd.FieldInfo {
+        name: str_util.clone_string(&f.name),
+        field_type: str_util.clone_string(&f.field_type),
+        comodel_name: str_util.clone_opt_string(&f.comodel_name),
+        compute: str_util.clone_opt_string(&f.compute),
+        inverse: str_util.clone_opt_string(&f.inverse),
+        search: str_util.clone_opt_string(&f.search),
+        related: str_util.clone_opt_string(&f.related),
+        store: f.store,
+        required: f.required,
+        readonly: f.readonly,
+        groups: str_util.clone_opt_string(&f.groups),
+        selection_add: f.selection_add,
+        tracking: f.tracking,
+        check_company: f.check_company,
+        line: f.line,
+    }
+}
+
+fn clone_cross(m: &CrossModelReactiveMethod) -> CrossModelReactiveMethod {
+    CrossModelReactiveMethod {
+        mod_name: str_util.clone_string(&m.mod_name),
+        is_local: m.is_local,
+        model: str_util.clone_string(&m.model),
+        path: str_util.clone_string(&m.path),
+        file: str_util.clone_string(&m.file),
+        line: m.line,
+        class_name: str_util.clone_string(&m.class_name),
+        name: str_util.clone_string(&m.name),
+        reasons: str_util.clone_vec_string(&m.reasons),
+        decorators: str_util.clone_vec_string(&m.decorators),
+    }
+}
+
+fn cmp_cross(g: &graph.ModuleGraph, a: &CrossModelReactiveMethod, b: &CrossModelReactiveMethod) -> i32 {
+    let ra = graph.order_index_of(g, a.mod_name.as_str());
+    let rb = graph.order_index_of(g, b.mod_name.as_str());
+    if ra < rb { return -1; }
+    if ra > rb { return 1; }
+    let mc = str_util.cmp_str(a.model.as_str(), b.model.as_str());
+    if mc != 0 { return mc; }
+    let fc = str_util.cmp_str(a.file.as_str(), b.file.as_str());
+    if fc != 0 { return fc; }
+    if a.line < b.line { return -1; }
+    if a.line > b.line { return 1; }
+    0
+}
+
+fn sort_cross(g: &graph.ModuleGraph, items: &mut Vec<CrossModelReactiveMethod>) {
+    let n = items.len();
+    if n <= 1 { return; }
+    let mut gap = n / 2;
+    while gap > 0 {
+        let mut i = gap;
+        while i < n {
+            let temp = clone_cross(&items[i]);
+            let mut j = i;
+            while j >= gap && cmp_cross(g, &items[j - gap], &temp) > 0 {
+                let shifted = clone_cross(&items[j - gap]);
+                items[j] = shifted;
+                j -= gap;
+            }
+            items[j] = temp;
+            i += 1;
+        }
+        gap /= 2;
+    }
+}
+
+fn clone_view_usage(u: &FieldViewUsage) -> FieldViewUsage {
+    FieldViewUsage {
+        mod_name: str_util.clone_string(&u.mod_name),
+        is_local: u.is_local,
+        xmlid: str_util.clone_string(&u.xmlid),
+        path: str_util.clone_string(&u.path),
+        file: str_util.clone_string(&u.file),
+        line: u.line,
+        usage: str_util.clone_string(&u.usage),
+    }
+}
+
+fn cmp_view_usage(g: &graph.ModuleGraph, a: &FieldViewUsage, b: &FieldViewUsage) -> i32 {
+    let ra = graph.order_index_of(g, a.mod_name.as_str());
+    let rb = graph.order_index_of(g, b.mod_name.as_str());
+    if ra < rb { return -1; }
+    if ra > rb { return 1; }
+    let fc = str_util.cmp_str(a.file.as_str(), b.file.as_str());
+    if fc != 0 { return fc; }
+    if a.line < b.line { return -1; }
+    if a.line > b.line { return 1; }
+    0
+}
+
+fn sort_view_usages(g: &graph.ModuleGraph, items: &mut Vec<FieldViewUsage>) {
+    let n = items.len();
+    if n <= 1 { return; }
+    let mut gap = n / 2;
+    while gap > 0 {
+        let mut i = gap;
+        while i < n {
+            let temp = clone_view_usage(&items[i]);
+            let mut j = i;
+            while j >= gap && cmp_view_usage(g, &items[j - gap], &temp) > 0 {
+                let shifted = clone_view_usage(&items[j - gap]);
+                items[j] = shifted;
+                j -= gap;
+            }
+            items[j] = temp;
+            i += 1;
+        }
+        gap /= 2;
+    }
+}
+
+pub fn inspect_field(
+    g: &graph.ModuleGraph,
+    target: &str,
+    scope_module: &Option<String>,
+    only_local: bool,
+) -> Result<FieldReport, String> / {effects.ReadOnlyAudit} {
+    let sp = match split_model_symbol(target, "field") {
+        Result.Ok(v) => v,
+        Result.Err(e) => return Result.Err(e),
+    };
+    let model = sp.model.as_str();
+    let field = sp.sym.as_str();
+
+    let module_names: Vec<String> = match scope_module {
+        &Option.Some(_) => match graph.scope_module_names(g, scope_module) {
+            Result.Ok(ns) => ns,
+            Result.Err(e) => return Result.Err(e),
+        },
+        &Option.None => {
+            if only_local {
+                let mut local_mods: Vec<String> = Vec.new();
+                for i in 0usize..g.load_order.len() {
+                    if graph.is_local_module(g, g.load_order[i].as_str()) {
+                        local_mods.push(str_util.clone_string(&g.load_order[i]));
+                    }
+                }
+                if local_mods.len() == 0 {
+                    return Result.Ok(FieldReport {
+                        model: str_util.make_string(model),
+                        field: str_util.make_string(field),
+                        scope_module: Option.None,
+                        only_local: true,
+                        modules_scanned: 0,
+                        definitions: Vec.new(),
+                        reactive_methods: Vec.new(),
+                        cross_model_reactive_methods: Vec.new(),
+                        view_usages_count: 0,
+                        view_usages: Vec.new(),
+                        view_usages_truncated: false,
+                    });
+                }
+                let mut closure: Vec<String> = Vec.new();
+                for i in 0usize..local_mods.len() {
+                    let deps = graph.transitive_depends_vec(g, local_mods[i].as_str());
+                    for j in 0usize..deps.len() {
+                        str_util.vec_push_unique(&mut closure, str_util.clone_string(&deps[j]));
+                    }
+                }
+                graph.sort_by_load_order(g, &mut closure);
+                closure
+            } else {
+                str_util.clone_vec_string(&g.load_order)
+            }
+        }
+    };
+
+    let mq = model_cmd.ModelQuery {
+        model: str_util.make_string(model),
+        scope_module: str_util.clone_opt_string(scope_module),
+        limit: 1000000,
+        include_tests: false,
+        only_local: false,
+    };
+    let model_report = match model_cmd.inspect_model_in_modules(g, &mq, &module_names) {
+        Result.Ok(r) => r,
+        Result.Err(e) => return Result.Err(e),
+    };
+
+    let mut definitions: Vec<FieldOccurrence> = Vec.new();
+    let mut linked_methods: Vec<String> = Vec.new();
+    for ci in 0usize..model_report.contributions.len() {
+        let c = &model_report.contributions[ci];
+        for fi in 0usize..c.fields.len() {
+            let f = &c.fields[fi];
+            if str_eq(f.name.as_str(), field) {
+                match &f.compute {
+                    &Option.Some(ref m) => str_util.vec_push_unique(&mut linked_methods, str_util.clone_string(m)),
+                    &Option.None => {}
+                }
+                match &f.inverse {
+                    &Option.Some(ref m) => str_util.vec_push_unique(&mut linked_methods, str_util.clone_string(m)),
+                    &Option.None => {}
+                }
+                match &f.search {
+                    &Option.Some(ref m) => str_util.vec_push_unique(&mut linked_methods, str_util.clone_string(m)),
+                    &Option.None => {}
+                }
+                definitions.push(FieldOccurrence {
+                    mod_name: str_util.clone_string(&c.mod_name),
+                    is_local: c.is_local,
+                    path: str_util.clone_string(&c.path),
+                    file: str_util.clone_string(&c.file),
+                    line: f.line,
+                    class_name: str_util.clone_string(&c.class_name),
+                    kind: str_util.clone_string(&c.kind),
+                    info: clone_field_info(f),
+                });
+            }
+        }
+    }
+
+    let mut reactive_methods: Vec<ReactiveMethod> = Vec.new();
+    for ci in 0usize..model_report.contributions.len() {
+        let c = &model_report.contributions[ci];
+        for mi in 0usize..c.methods.len() {
+            let m = &c.methods[mi];
+            let mut reasons: Vec<String> = Vec.new();
+            if str_util.vec_contains_str(&linked_methods, m.name.as_str()) {
+                reasons.push(str_util.make_string("linked_callback"));
+            }
+            for di in 0usize..m.decorator_targets.len() {
+                if dep_references_field(m.decorator_targets[di].as_str(), field) {
+                    let mut r = str_util.make_string("decorator(");
+                    r.push_str(m.decorator_targets[di].as_str());
+                    r.push(')');
+                    str_util.vec_push_unique(&mut reasons, r);
+                }
+            }
+            if reasons.len() > 0 {
+                str_util.sort_strings(&mut reasons);
+                reactive_methods.push(ReactiveMethod {
+                    mod_name: str_util.clone_string(&c.mod_name),
+                    is_local: c.is_local,
+                    path: str_util.clone_string(&c.path),
+                    file: str_util.clone_string(&c.file),
+                    line: m.line,
+                    class_name: str_util.clone_string(&c.class_name),
+                    name: str_util.clone_string(&m.name),
+                    reasons,
+                    decorators: str_util.clone_vec_string(&m.decorators),
+                });
+            }
+        }
+    }
+
+    let mut cross_scan_modules: Vec<String> = Vec.new();
+    if only_local {
+        for i in 0usize..module_names.len() {
+            if graph.is_local_module(g, module_names[i].as_str()) {
+                cross_scan_modules.push(str_util.clone_string(&module_names[i]));
+            }
+        }
+    } else {
+        cross_scan_modules = str_util.clone_vec_string(&module_names);
+    }
+
+    let mut cross_model_reactive_methods: Vec<CrossModelReactiveMethod> = Vec.new();
+    if cross_scan_modules.len() > 0 {
+        let rel_scan_modules: Vec<String> = if only_local {
+            let mut cl: Vec<String> = Vec.new();
+            for i in 0usize..cross_scan_modules.len() {
+                let deps = graph.transitive_depends_vec(g, cross_scan_modules[i].as_str());
+                for j in 0usize..deps.len() {
+                    str_util.vec_push_unique(&mut cl, str_util.clone_string(&deps[j]));
+                }
+            }
+            cl
+        } else {
+            str_util.clone_vec_string(&module_names)
+        };
+        let rel_fields = model_cmd.collect_relational_fields_to_model(g, &rel_scan_modules, model);
+        let hits = model_cmd.collect_cross_model_reactives(g, &cross_scan_modules, model, field, &rel_fields);
+        for hi in 0usize..hits.len() {
+            let h = &hits[hi];
+            let is_local = graph.is_local_module(g, h.mod_name.as_str());
+            let path = graph.resolve_file_path(g, h.mod_name.as_str(), h.file.as_str());
+            cross_model_reactive_methods.push(CrossModelReactiveMethod {
+                mod_name: str_util.clone_string(&h.mod_name),
+                is_local,
+                model: str_util.clone_string(&h.model),
+                path,
+                file: str_util.clone_string(&h.file),
+                line: h.line,
+                class_name: str_util.clone_string(&h.class_name),
+                name: str_util.clone_string(&h.name),
+                reasons: str_util.clone_vec_string(&h.reasons),
+                decorators: str_util.clone_vec_string(&h.decorators),
+            });
+        }
+    }
+    sort_cross(g, &mut cross_model_reactive_methods);
+
+    let mut view_usages = scan_field_view_usages(g, &module_names, model, field);
+    if only_local {
+        let mut kd: Vec<FieldOccurrence> = Vec.new();
+        for i in 0usize..definitions.len() {
+            if definitions[i].is_local {
+                kd.push(FieldOccurrence {
+                    mod_name: str_util.clone_string(&definitions[i].mod_name),
+                    is_local: true,
+                    path: str_util.clone_string(&definitions[i].path),
+                    file: str_util.clone_string(&definitions[i].file),
+                    line: definitions[i].line,
+                    class_name: str_util.clone_string(&definitions[i].class_name),
+                    kind: str_util.clone_string(&definitions[i].kind),
+                    info: clone_field_info(&definitions[i].info),
+                });
+            }
+        }
+        definitions = kd;
+
+        let mut kr: Vec<ReactiveMethod> = Vec.new();
+        for i in 0usize..reactive_methods.len() {
+            if reactive_methods[i].is_local {
+                kr.push(ReactiveMethod {
+                    mod_name: str_util.clone_string(&reactive_methods[i].mod_name),
+                    is_local: true,
+                    path: str_util.clone_string(&reactive_methods[i].path),
+                    file: str_util.clone_string(&reactive_methods[i].file),
+                    line: reactive_methods[i].line,
+                    class_name: str_util.clone_string(&reactive_methods[i].class_name),
+                    name: str_util.clone_string(&reactive_methods[i].name),
+                    reasons: str_util.clone_vec_string(&reactive_methods[i].reasons),
+                    decorators: str_util.clone_vec_string(&reactive_methods[i].decorators),
+                });
+            }
+        }
+        reactive_methods = kr;
+
+        let mut kv: Vec<FieldViewUsage> = Vec.new();
+        for i in 0usize..view_usages.len() {
+            if view_usages[i].is_local {
+                kv.push(clone_view_usage(&view_usages[i]));
+            }
+        }
+        view_usages = kv;
+    }
+
+    sort_view_usages(g, &mut view_usages);
+    let view_usages_count = view_usages.len();
+    let view_usages_truncated = view_usages_count > 60;
+    if view_usages_truncated {
+        let mut trimmed: Vec<FieldViewUsage> = Vec.new();
+        for i in 0usize..60 {
+            trimmed.push(clone_view_usage(&view_usages[i]));
+        }
+        view_usages = trimmed;
+    }
+
+    Result.Ok(FieldReport {
+        model: str_util.make_string(model),
+        field: str_util.make_string(field),
+        scope_module: str_util.clone_opt_string(scope_module),
+        only_local,
+        modules_scanned: model_report.modules_scanned,
+        definitions,
+        reactive_methods,
+        cross_model_reactive_methods,
+        view_usages_count,
+        view_usages,
+        view_usages_truncated,
+    })
+}
+
+pub fn inspect_method(
+    g: &graph.ModuleGraph,
+    target: &str,
+    scope_module: &Option<String>,
+    only_local: bool,
+) -> Result<MethodReport, String> / {effects.ReadOnlyAudit} {
+    let sp = match split_model_symbol(target, "method") {
+        Result.Ok(v) => v,
+        Result.Err(e) => return Result.Err(e),
+    };
+    let model = sp.model.as_str();
+    let method = sp.sym.as_str();
+
+    let mq = model_cmd.ModelQuery {
+        model: str_util.make_string(model),
+        scope_module: str_util.clone_opt_string(scope_module),
+        limit: 1000000,
+        include_tests: false,
+        only_local: false,
+    };
+    let model_report = match model_cmd.inspect_model(g, &mq) {
+        Result.Ok(r) => r,
+        Result.Err(e) => return Result.Err(e),
+    };
+
+    let mut overrides: Vec<MethodOverride> = Vec.new();
+    for ci in 0usize..model_report.contributions.len() {
+        let c = &model_report.contributions[ci];
+        for mi in 0usize..c.methods.len() {
+            let m = &c.methods[mi];
+            if str_eq(m.name.as_str(), method) {
+                overrides.push(MethodOverride {
+                    mod_name: str_util.clone_string(&c.mod_name),
+                    is_local: c.is_local,
+                    path: str_util.clone_string(&c.path),
+                    file: str_util.clone_string(&c.file),
+                    line: m.line,
+                    class_name: str_util.clone_string(&c.class_name),
+                    kind: str_util.clone_string(&c.kind),
+                    params: str_util.clone_string(&m.params),
+                    decorators: str_util.clone_vec_string(&m.decorators),
+                    calls_super: m.calls_super,
+                    breaks_super_chain: false,
+                });
+            }
+        }
+    }
+
+    for i in 0usize..overrides.len() {
+        if i > 0 && !overrides[i].calls_super {
+            overrides[i].breaks_super_chain = true;
+        }
+    }
+    let total_overrides_count = overrides.len();
+    if only_local {
+        let mut kept: Vec<MethodOverride> = Vec.new();
+        for i in 0usize..overrides.len() {
+            if overrides[i].is_local {
+                kept.push(MethodOverride {
+                    mod_name: str_util.clone_string(&overrides[i].mod_name),
+                    is_local: true,
+                    path: str_util.clone_string(&overrides[i].path),
+                    file: str_util.clone_string(&overrides[i].file),
+                    line: overrides[i].line,
+                    class_name: str_util.clone_string(&overrides[i].class_name),
+                    kind: str_util.clone_string(&overrides[i].kind),
+                    params: str_util.clone_string(&overrides[i].params),
+                    decorators: str_util.clone_vec_string(&overrides[i].decorators),
+                    calls_super: overrides[i].calls_super,
+                    breaks_super_chain: overrides[i].breaks_super_chain,
+                });
+            }
+        }
+        overrides = kept;
+    }
+
+    let mut breaks_super_count: usize = 0;
+    for i in 0usize..overrides.len() {
+        if overrides[i].breaks_super_chain {
+            breaks_super_count += 1;
+        }
+    }
+
+    Result.Ok(MethodReport {
+        model: str_util.make_string(model),
+        method: str_util.make_string(method),
+        scope_module: str_util.clone_opt_string(scope_module),
+        only_local,
+        modules_scanned: model_report.modules_scanned,
+        total_overrides_count,
+        overrides_count: overrides.len(),
+        breaks_super_count,
+        overrides,
+    })
+}
+
+// --- JSON & Text Renderers ---
+
+pub fn render_field_json(r: &FieldReport, pretty: bool) -> String {
+    let mut w = json.JsonWriter.new(pretty);
+    w.begin_object();
+    w.field_str("model", r.model.as_str());
+    w.field_str("field", r.field.as_str());
+    w.field_opt_str("scope_module", &r.scope_module);
+    w.field_bool("only_local", r.only_local);
+    w.field_usize("modules_scanned", r.modules_scanned);
+
+    if r.definitions.len() > 0 {
+        w.key("definitions");
+        w.begin_array();
+        for i in 0usize..r.definitions.len() {
+            let d = &r.definitions[i];
+            w.array_begin_object();
+            w.field_str("module", d.mod_name.as_str());
+            w.field_bool("is_local", d.is_local);
+            w.field_str("path", d.path.as_str());
+            w.field_str("file", d.file.as_str());
+            w.field_usize("line", d.line);
+            w.field_str("class_name", d.class_name.as_str());
+            w.field_str("kind", d.kind.as_str());
+            w.key("info");
+            w.begin_object();
+            let f = &d.info;
+            w.field_str("name", f.name.as_str());
+            w.field_str("field_type", f.field_type.as_str());
+            w.field_opt_str("comodel_name", &f.comodel_name);
+            w.field_opt_str("compute", &f.compute);
+            w.field_opt_str("inverse", &f.inverse);
+            w.field_opt_str("search", &f.search);
+            w.field_opt_str("related", &f.related);
+            w.field_opt_bool("store", &f.store);
+            w.field_opt_bool("required", &f.required);
+            w.field_opt_bool("readonly", &f.readonly);
+            w.field_opt_str("groups", &f.groups);
+            w.field_bool("selection_add", f.selection_add);
+            w.field_opt_bool("tracking", &f.tracking);
+            w.field_opt_bool("check_company", &f.check_company);
+            w.field_usize("line", f.line);
+            w.end_object();
+            w.end_object();
+        }
+        w.end_array();
+    }
+
+    if r.reactive_methods.len() > 0 {
+        w.key("reactive_methods");
+        w.begin_array();
+        for i in 0usize..r.reactive_methods.len() {
+            let m = &r.reactive_methods[i];
+            w.array_begin_object();
+            w.field_str("module", m.mod_name.as_str());
+            w.field_bool("is_local", m.is_local);
+            w.field_str("path", m.path.as_str());
+            w.field_str("file", m.file.as_str());
+            w.field_usize("line", m.line);
+            w.field_str("class_name", m.class_name.as_str());
+            w.field_str("name", m.name.as_str());
+            w.field_str_vec_nonempty("reasons", &m.reasons);
+            w.field_str_vec_nonempty("decorators", &m.decorators);
+            w.end_object();
+        }
+        w.end_array();
+    }
+
+    if r.cross_model_reactive_methods.len() > 0 {
+        w.key("cross_model_reactive_methods");
+        w.begin_array();
+        for i in 0usize..r.cross_model_reactive_methods.len() {
+            let m = &r.cross_model_reactive_methods[i];
+            w.array_begin_object();
+            w.field_str("module", m.mod_name.as_str());
+            w.field_bool("is_local", m.is_local);
+            w.field_str("model", m.model.as_str());
+            w.field_str("path", m.path.as_str());
+            w.field_str("file", m.file.as_str());
+            w.field_usize("line", m.line);
+            w.field_str("class_name", m.class_name.as_str());
+            w.field_str("name", m.name.as_str());
+            w.field_str_vec_nonempty("reasons", &m.reasons);
+            w.field_str_vec_nonempty("decorators", &m.decorators);
+            w.end_object();
+        }
+        w.end_array();
+    }
+
+    w.field_usize("view_usages_count", r.view_usages_count);
+    if r.view_usages.len() > 0 {
+        w.key("view_usages");
+        w.begin_array();
+        for i in 0usize..r.view_usages.len() {
+            let u = &r.view_usages[i];
+            w.array_begin_object();
+            w.field_str("module", u.mod_name.as_str());
+            w.field_bool("is_local", u.is_local);
+            w.field_str("xmlid", u.xmlid.as_str());
+            w.field_str("path", u.path.as_str());
+            w.field_str("file", u.file.as_str());
+            w.field_usize("line", u.line);
+            w.field_str("usage", u.usage.as_str());
+            w.end_object();
+        }
+        w.end_array();
+    }
+    w.field_bool("view_usages_truncated", r.view_usages_truncated);
+    w.end_object();
+    w.buf
+}
+
+pub fn render_method_json(r: &MethodReport, pretty: bool) -> String {
+    let mut w = json.JsonWriter.new(pretty);
+    w.begin_object();
+    w.field_str("model", r.model.as_str());
+    w.field_str("method", r.method.as_str());
+    // Note: Rust MethodReport does NOT skip_serializing_if on scope_module / overrides / decorators!
+    match &r.scope_module {
+        &Option.Some(ref s) => w.field_str("scope_module", s.as_str()),
+        &Option.None => {
+            w.key("scope_module");
+            w.buf.push_str("null");
+        }
+    }
+    w.field_bool("only_local", r.only_local);
+    w.field_usize("modules_scanned", r.modules_scanned);
+    w.field_usize("total_overrides_count", r.total_overrides_count);
+    w.field_usize("overrides_count", r.overrides_count);
+    w.field_usize("breaks_super_count", r.breaks_super_count);
+    w.key("overrides");
+    w.begin_array();
+    for i in 0usize..r.overrides.len() {
+        let ov = &r.overrides[i];
+        w.array_begin_object();
+        w.field_str("module", ov.mod_name.as_str());
+        w.field_bool("is_local", ov.is_local);
+        w.field_str("path", ov.path.as_str());
+        w.field_str("file", ov.file.as_str());
+        w.field_usize("line", ov.line);
+        w.field_str("class_name", ov.class_name.as_str());
+        w.field_str("kind", ov.kind.as_str());
+        w.field_str("params", ov.params.as_str());
+        w.key("decorators");
+        w.begin_array();
+        for di in 0usize..ov.decorators.len() {
+            w.array_push_str(ov.decorators[di].as_str());
+        }
+        w.end_array();
+        w.field_bool("calls_super", ov.calls_super);
+        w.field_bool("breaks_super_chain", ov.breaks_super_chain);
+        w.end_object();
+    }
+    w.end_array();
+    w.end_object();
+    w.buf
+}
+
+pub fn render_method_text(r: &MethodReport) -> String {
+    let mut lines: Vec<String> = Vec.new();
+    let mut hdr = str_util.make_string("Method: ");
+    hdr.push_str(r.model.as_str());
+    hdr.push('.');
+    hdr.push_str(r.method.as_str());
+    match &r.scope_module {
+        &Option.Some(ref s) => {
+            hdr.push_str(" (scope: ");
+            hdr.push_str(s.as_str());
+            hdr.push(')');
+        }
+        &Option.None => {}
+    }
+    hdr.push_str(" | scanned ");
+    let ms = str_util.usize_to_string(r.modules_scanned);
+    hdr.push_str(ms.as_str());
+    hdr.push_str(" modules | ");
+    if r.only_local {
+        let oc = str_util.usize_to_string(r.overrides_count);
+        hdr.push_str(oc.as_str());
+        hdr.push_str(" local / ");
+        let tc = str_util.usize_to_string(r.total_overrides_count);
+        hdr.push_str(tc.as_str());
+        hdr.push_str(" total override(s)");
+    } else {
+        let oc = str_util.usize_to_string(r.overrides_count);
+        hdr.push_str(oc.as_str());
+        hdr.push_str(" override(s)");
+    }
+    hdr.push_str(" | ");
+    let bc = str_util.usize_to_string(r.breaks_super_count);
+    hdr.push_str(bc.as_str());
+    hdr.push_str(" chain break(s)");
+    lines.push(hdr);
+
+    for i in 0usize..r.overrides.len() {
+        let ov = &r.overrides[i];
+        let mut l = str_util.make_string("  ");
+        let idx_s = str_util.usize_to_string(i + 1);
+        l.push_str(idx_s.as_str());
+        l.push_str(". [");
+        l.push_str(ov.mod_name.as_str());
+        l.push(']');
+        if ov.is_local { l.push_str(" [local]"); }
+        l.push_str(" def ");
+        l.push_str(r.method.as_str());
+        l.push_str(ov.params.as_str());
+        l.push_str(" (");
+        l.push_str(ov.path.as_str());
+        l.push(':');
+        let ls = str_util.usize_to_string(ov.line);
+        l.push_str(ls.as_str());
+        l.push_str(") — ");
+        if ov.breaks_super_chain {
+            l.push_str("BREAKS super() CHAIN");
+        } else if ov.calls_super {
+            l.push_str("calls super()");
+        } else {
+            l.push_str("base");
+        }
+        if ov.decorators.len() > 0 {
+            l.push_str(" [");
+            let dj = str_util.join_strings(&ov.decorators, " ");
+            l.push_str(dj.as_str());
+            l.push(']');
+        }
+        lines.push(l);
+    }
+
+    str_util.join_strings(&lines, "\n")
+}
+
+pub fn render_field_text(r: &FieldReport) -> String {
+    let mut lines: Vec<String> = Vec.new();
+    let mut hdr = str_util.make_string("Field: ");
+    hdr.push_str(r.model.as_str());
+    hdr.push('.');
+    hdr.push_str(r.field.as_str());
+    match &r.scope_module {
+        &Option.Some(ref s) => {
+            hdr.push_str(" (scope: ");
+            hdr.push_str(s.as_str());
+            hdr.push(')');
+        }
+        &Option.None => {}
+    }
+    if r.only_local {
+        hdr.push_str(" [only-local]");
+    }
+    hdr.push_str(" | scanned ");
+    let ms = str_util.usize_to_string(r.modules_scanned);
+    hdr.push_str(ms.as_str());
+    hdr.push_str(" modules");
+    lines.push(hdr);
+
+    let mut dh = str_util.make_string("Definitions / overrides (");
+    let dn = str_util.usize_to_string(r.definitions.len());
+    dh.push_str(dn.as_str());
+    dh.push_str("):");
+    lines.push(dh);
+
+    for i in 0usize..r.definitions.len() {
+        let d = &r.definitions[i];
+        let mut attrs: Vec<String> = Vec.new();
+        match &d.info.comodel_name {
+            &Option.Some(ref cm) => { let mut s = str_util.make_string("->"); s.push_str(cm.as_str()); attrs.push(s); }
+            &Option.None => {}
+        }
+        match &d.info.compute {
+            &Option.Some(ref v) => { let mut s = str_util.make_string("compute="); s.push_str(v.as_str()); attrs.push(s); }
+            &Option.None => {}
+        }
+        match &d.info.inverse {
+            &Option.Some(ref v) => { let mut s = str_util.make_string("inverse="); s.push_str(v.as_str()); attrs.push(s); }
+            &Option.None => {}
+        }
+        match &d.info.search {
+            &Option.Some(ref v) => { let mut s = str_util.make_string("search="); s.push_str(v.as_str()); attrs.push(s); }
+            &Option.None => {}
+        }
+        match &d.info.related {
+            &Option.Some(ref v) => { let mut s = str_util.make_string("related="); s.push_str(v.as_str()); attrs.push(s); }
+            &Option.None => {}
+        }
+        match &d.info.store {
+            &Option.Some(b) => attrs.push(str_util.make_string(if b { "store=true" } else { "store=false" })),
+            &Option.None => {}
+        }
+        match &d.info.required {
+            &Option.Some(b) => attrs.push(str_util.make_string(if b { "required=true" } else { "required=false" })),
+            &Option.None => {}
+        }
+        match &d.info.readonly {
+            &Option.Some(b) => attrs.push(str_util.make_string(if b { "readonly=true" } else { "readonly=false" })),
+            &Option.None => {}
+        }
+        match &d.info.groups {
+            &Option.Some(ref g) => { let mut s = str_util.make_string("groups="); s.push_str(g.as_str()); attrs.push(s); }
+            &Option.None => {}
+        }
+        if d.info.selection_add {
+            attrs.push(str_util.make_string("selection_add"));
+        }
+        match &d.info.tracking {
+            &Option.Some(b) => attrs.push(str_util.make_string(if b { "tracking=true" } else { "tracking=false" })),
+            &Option.None => {}
+        }
+        let mut l = str_util.make_string("  - [");
+        l.push_str(d.mod_name.as_str());
+        l.push(']');
+        if d.is_local { l.push_str(" [local]"); }
+        l.push(' ');
+        l.push_str(d.kind.as_str());
+        l.push(' ');
+        l.push_str(d.info.field_type.as_str());
+        l.push_str(" (");
+        l.push_str(d.path.as_str());
+        l.push(':');
+        let ls = str_util.usize_to_string(d.line);
+        l.push_str(ls.as_str());
+        l.push_str(") ");
+        let aj = str_util.join_strings(&attrs, " ");
+        l.push_str(aj.as_str());
+        lines.push(l);
+    }
+
+    if r.reactive_methods.len() > 0 {
+        let mut rh = str_util.make_string("Reactive methods (");
+        let rn = str_util.usize_to_string(r.reactive_methods.len());
+        rh.push_str(rn.as_str());
+        rh.push_str("):");
+        lines.push(rh);
+        for i in 0usize..r.reactive_methods.len() {
+            let m = &r.reactive_methods[i];
+            let mut l = str_util.make_string("  - [");
+            l.push_str(m.mod_name.as_str());
+            l.push(']');
+            if m.is_local { l.push_str(" [local]"); }
+            l.push_str(" def ");
+            l.push_str(m.name.as_str());
+            l.push_str(" (");
+            l.push_str(m.path.as_str());
+            l.push(':');
+            let ls = str_util.usize_to_string(m.line);
+            l.push_str(ls.as_str());
+            l.push_str(") [");
+            let rj = str_util.join_strings(&m.reasons, ", ");
+            l.push_str(rj.as_str());
+            l.push(']');
+            lines.push(l);
+        }
+    }
+
+    if r.cross_model_reactive_methods.len() > 0 {
+        let mut ch = str_util.make_string("Cross-model reactive methods (");
+        let cn = str_util.usize_to_string(r.cross_model_reactive_methods.len());
+        ch.push_str(cn.as_str());
+        ch.push_str("):");
+        lines.push(ch);
+        for i in 0usize..r.cross_model_reactive_methods.len() {
+            let m = &r.cross_model_reactive_methods[i];
+            let mut l = str_util.make_string("  - [");
+            l.push_str(m.mod_name.as_str());
+            l.push(']');
+            if m.is_local { l.push_str(" [local]"); }
+            l.push(' ');
+            l.push_str(m.model.as_str());
+            l.push_str(".def ");
+            l.push_str(m.name.as_str());
+            l.push_str(" (");
+            l.push_str(m.path.as_str());
+            l.push(':');
+            let ls = str_util.usize_to_string(m.line);
+            l.push_str(ls.as_str());
+            l.push_str(") [");
+            let rj = str_util.join_strings(&m.reasons, ", ");
+            l.push_str(rj.as_str());
+            l.push(']');
+            lines.push(l);
+        }
+    }
+
+    if r.view_usages.len() > 0 {
+        let mut vh = str_util.make_string("View / template usages (");
+        let vn = str_util.usize_to_string(r.view_usages_count);
+        vh.push_str(vn.as_str());
+        if r.view_usages_truncated {
+            vh.push_str(", truncated");
+        }
+        vh.push_str("):");
+        lines.push(vh);
+        for i in 0usize..r.view_usages.len() {
+            let u = &r.view_usages[i];
+            let mut l = str_util.make_string("  - [");
+            l.push_str(u.mod_name.as_str());
+            l.push(']');
+            if u.is_local { l.push_str(" [local]"); }
+            l.push(' ');
+            l.push_str(u.xmlid.as_str());
+            l.push(' ');
+            l.push_str(u.usage.as_str());
+            l.push_str(" (");
+            l.push_str(u.path.as_str());
+            l.push(':');
+            let ls = str_util.usize_to_string(u.line);
+            l.push_str(ls.as_str());
+            l.push(')');
+            lines.push(l);
+        }
+    }
+
+    str_util.join_strings(&lines, "\n")
+}

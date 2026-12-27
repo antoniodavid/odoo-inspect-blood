@@ -1,0 +1,1675 @@
+// `model` subcommand + shared model schema & cross-model reactive helpers (Slice 3+).
+//
+// Mirrors Rust `src/model_cmd.rs`:
+// - `_name` / `_inherit` / `_inherits` classification (`definition`, `prototype`,
+//   `extension`, `delegation`)
+// - `fields.*(...)` extraction (comodel_name, compute, inverse, search, related,
+//   store, required, readonly, groups, selection_add, tracking, check_company)
+// - Methods, decorators, `@api.depends`/`constrains`/`onchange` targets, `super()`
+// - Constraints (`_sql_constraints` + Odoo 20 `models.Constraint` / `models.Index`)
+// - ACL rows (`security/ir.access.csv` + `security/ir.model.access.csv`)
+// - `--only-local`, `--module`, `--limit`, `--include-tests`, `--section`, `--summary`
+
+mod effects;
+mod graph;
+mod json;
+mod posix;
+mod py_ast;
+mod str_util;
+
+pub enum ModelSection {
+    Fields,
+    Methods,
+    Constraints,
+    Acls,
+}
+
+pub struct FieldInfo {
+    pub name: String,
+    pub field_type: String,
+    pub comodel_name: Option<String>,
+    pub compute: Option<String>,
+    pub inverse: Option<String>,
+    pub search: Option<String>,
+    pub related: Option<String>,
+    pub store: Option<bool>,
+    pub required: Option<bool>,
+    pub readonly: Option<bool>,
+    pub groups: Option<String>,
+    pub selection_add: bool,
+    pub tracking: Option<bool>,
+    pub check_company: Option<bool>,
+    pub line: usize,
+}
+
+pub struct MethodInfo {
+    pub name: String,
+    pub params: String,
+    pub decorators: Vec<String>,
+    pub decorator_targets: Vec<String>,
+    pub calls_super: bool,
+    pub line: usize,
+}
+
+pub struct ConstraintInfo {
+    pub name: String,
+    pub kind: String,
+    pub line: usize,
+}
+
+pub struct ModelContribution {
+    pub mod_name: String,
+    pub is_local: bool,
+    pub path: String,
+    pub file: String,
+    pub line: usize,
+    pub class_name: String,
+    pub base_classes: Vec<String>,
+    pub kind: String,
+    pub fields_count: Option<usize>,
+    pub methods_count: Option<usize>,
+    pub constraints_count: Option<usize>,
+    pub fields: Vec<FieldInfo>,
+    pub methods: Vec<MethodInfo>,
+    pub constraints: Vec<ConstraintInfo>,
+}
+
+pub struct AclRow {
+    pub mod_name: String,
+    pub is_local: bool,
+    pub path: String,
+    pub file: String,
+    pub line: usize,
+    pub id: String,
+    pub model_id: String,
+    pub group_id: String,
+    pub permissions: String,
+    pub domain: Option<String>,
+}
+
+pub struct ModelReport {
+    pub model: String,
+    pub scope_module: Option<String>,
+    pub only_local: bool,
+    pub modules_scanned: usize,
+    pub contributions_count: usize,
+    pub truncated: bool,
+    pub contributions: Vec<ModelContribution>,
+    pub acl_rows: Vec<AclRow>,
+}
+
+pub struct ModelQuery {
+    pub model: String,
+    pub scope_module: Option<String>,
+    pub limit: usize,
+    pub include_tests: bool,
+    pub only_local: bool,
+}
+
+pub struct DelegatePair {
+    pub del_model: String,
+    pub del_field: String,
+}
+
+pub struct SchemaFieldEntry {
+    pub field_name: String,
+    pub comodel_name: Option<String>,
+}
+
+pub struct ModelSchema {
+    pub model: String,
+    pub fields: Vec<SchemaFieldEntry>,
+    pub inherits: Vec<String>,
+    pub delegates: Vec<DelegatePair>,
+}
+
+pub struct CrossModelReactiveHit {
+    pub mod_name: String,
+    pub model: String,
+    pub file: String,
+    pub line: usize,
+    pub class_name: String,
+    pub name: String,
+    pub reasons: Vec<String>,
+    pub decorators: Vec<String>,
+}
+
+pub struct RelFieldsForModel {
+    pub model: String,
+    pub field_names: Vec<String>,
+}
+
+struct ClassModelMeta {
+    name: Option<String>,
+    inherits: Vec<String>,
+    delegates: Vec<DelegatePair>,
+}
+
+fn has_section(sections: &Vec<ModelSection>, kind: i32) -> bool {
+    for i in 0usize..sections.len() {
+        let matches = match &sections[i] {
+            &ModelSection.Fields => kind == 1,
+            &ModelSection.Methods => kind == 2,
+            &ModelSection.Constraints => kind == 3,
+            &ModelSection.Acls => kind == 4,
+        };
+        if matches {
+            return true;
+        }
+    }
+    false
+}
+
+pub fn apply_model_filter(report: &mut ModelReport, sections: &Vec<ModelSection>, summary: bool) {
+    if !summary && sections.len() == 0 {
+        return;
+    }
+    let keep_fields = !summary && has_section(sections, 1);
+    let keep_methods = !summary && has_section(sections, 2);
+    let keep_constraints = !summary && has_section(sections, 3);
+    let keep_acls = !summary && has_section(sections, 4);
+
+    for i in 0usize..report.contributions.len() {
+        if !keep_fields {
+            if report.contributions[i].fields.len() > 0 {
+                report.contributions[i].fields_count = Option.Some(report.contributions[i].fields.len());
+            }
+            report.contributions[i].fields = Vec.new();
+        }
+        if !keep_methods {
+            if report.contributions[i].methods.len() > 0 {
+                report.contributions[i].methods_count = Option.Some(report.contributions[i].methods.len());
+            }
+            report.contributions[i].methods = Vec.new();
+        }
+        if !keep_constraints {
+            if report.contributions[i].constraints.len() > 0 {
+                report.contributions[i].constraints_count = Option.Some(report.contributions[i].constraints.len());
+            }
+            report.contributions[i].constraints = Vec.new();
+        }
+    }
+    if !keep_acls {
+        report.acl_rows = Vec.new();
+    }
+}
+
+pub fn walk_py_files(mod_path: &str, include_tests: bool) -> Vec<String> / {effects.ReadOnlyAudit} {
+    let mut skip_dirs: Vec<String> = Vec.new();
+    skip_dirs.push(str_util.make_string("__pycache__"));
+    skip_dirs.push(str_util.make_string("static"));
+    skip_dirs.push(str_util.make_string("migrations"));
+    if !include_tests {
+        skip_dirs.push(str_util.make_string("tests"));
+    }
+    let mut exts: Vec<String> = Vec.new();
+    exts.push(str_util.make_string("py"));
+    let mut skip_names: Vec<String> = Vec.new();
+    skip_names.push(str_util.make_string("__manifest__.py"));
+    skip_names.push(str_util.make_string("__init__.py"));
+    posix.walk_files_fast(mod_path, &skip_dirs, &exts, &skip_names)
+}
+
+pub fn inspect_model(g: &graph.ModuleGraph, query: &ModelQuery) -> Result<ModelReport, String> / {effects.ReadOnlyAudit} {
+    let module_names = match graph.scope_module_names(g, &query.scope_module) {
+        Result.Ok(ns) => ns,
+        Result.Err(e) => return Result.Err(e),
+    };
+    inspect_model_in_modules(g, query, &module_names)
+}
+
+pub fn inspect_model_in_modules(
+    g: &graph.ModuleGraph,
+    query: &ModelQuery,
+    module_names: &Vec<String>,
+) -> Result<ModelReport, String> / {effects.ReadOnlyAudit} {
+    let model_name = query.model.as_str();
+    let mut model_xml_suffix = str_util.make_string("model_");
+    let underscored = str_util.replace_byte(model_name, 46, 95);
+    model_xml_suffix.push_str(underscored.as_str());
+
+    let mut contributions: Vec<ModelContribution> = Vec.new();
+    let mut acl_rows: Vec<AclRow> = Vec.new();
+    let mut modules_scanned: usize = 0;
+
+    for i in 0usize..module_names.len() {
+        let midx = match graph.find_module_idx(&g.modules, module_names[i].as_str()) {
+            Option.Some(idx) => idx,
+            Option.None => continue,
+        };
+        modules_scanned += 1;
+        let mod_name = g.modules[midx].name.as_str();
+        let mod_path = g.modules[midx].path.as_str();
+        let is_local = g.modules[midx].is_local;
+
+        if query.only_local && !is_local {
+            continue;
+        }
+
+        let cs = scan_module_models(g, mod_name, mod_path, is_local, model_name, query.include_tests);
+        for k in 0usize..cs.len() {
+            contributions.push(clone_contribution(&cs[k]));
+        }
+        let acls = scan_module_acls(g, mod_name, mod_path, is_local, model_name, model_xml_suffix.as_str());
+        for k in 0usize..acls.len() {
+            acl_rows.push(clone_acl(&acls[k]));
+        }
+    }
+
+    sort_contributions(g, &mut contributions);
+    sort_acls(g, &mut acl_rows);
+
+    let contributions_count = contributions.len();
+    let truncated = contributions_count > query.limit;
+    if truncated {
+        let mut trimmed: Vec<ModelContribution> = Vec.new();
+        for i in 0usize..query.limit {
+            trimmed.push(clone_contribution(&contributions[i]));
+        }
+        contributions = trimmed;
+    }
+
+    Result.Ok(ModelReport {
+        model: str_util.make_string(model_name),
+        scope_module: str_util.clone_opt_string(&query.scope_module),
+        only_local: query.only_local,
+        modules_scanned,
+        contributions_count,
+        truncated,
+        contributions,
+        acl_rows,
+    })
+}
+
+fn scan_module_models(
+    g: &graph.ModuleGraph,
+    mod_name: &str,
+    mod_path: &str,
+    is_local: bool,
+    target_model: &str,
+    include_tests: bool,
+) -> Vec<ModelContribution> / {effects.ReadOnlyAudit} {
+    let mut results: Vec<ModelContribution> = Vec.new();
+    let files = walk_py_files(mod_path, include_tests);
+    for i in 0usize..files.len() {
+        let src = match posix.read_file_to_string(files[i].as_str()) {
+            Option.Some(s) => s,
+            Option.None => continue,
+        };
+        if !str_util.contains_str(src.as_str(), target_model) {
+            continue;
+        }
+        let rel = str_util.strip_path_prefix(files[i].as_str(), mod_path);
+        let full_path = graph.resolve_file_path(g, mod_name, rel.as_str());
+        let classes = py_ast.parse_top_level_classes(src.as_str());
+        for cidx in 0usize..classes.len() {
+            let cls = &classes[cidx];
+            let meta = read_class_model_meta(cls);
+            let matches_name = match &meta.name {
+                &Option.Some(ref n) => str_eq(n.as_str(), target_model),
+                &Option.None => false,
+            };
+            let matches_inherit = str_util.vec_contains_str(&meta.inherits, target_model);
+            let mut matches_delegate = false;
+            for d in 0usize..meta.delegates.len() {
+                if str_eq(meta.delegates[d].del_model.as_str(), target_model) {
+                    matches_delegate = true;
+                }
+            }
+            if !matches_name && !matches_inherit && !matches_delegate {
+                continue;
+            }
+            let kind = if matches_name && matches_inherit {
+                str_util.make_string("prototype")
+            } else if matches_name {
+                str_util.make_string("definition")
+            } else if matches_inherit {
+                str_util.make_string("extension")
+            } else {
+                str_util.make_string("delegation")
+            };
+
+            let (fields, methods, constraints) = extract_class_members(cls);
+            results.push(ModelContribution {
+                mod_name: str_util.make_string(mod_name),
+                is_local,
+                path: str_util.clone_string(&full_path),
+                file: str_util.clone_string(&rel),
+                line: cls.line,
+                class_name: str_util.clone_string(&cls.name),
+                base_classes: str_util.clone_vec_string(&cls.base_classes),
+                kind,
+                fields_count: Option.None,
+                methods_count: Option.None,
+                constraints_count: Option.None,
+                fields,
+                methods,
+                constraints,
+            });
+        }
+    }
+    results
+}
+
+fn read_class_model_meta(cls: &py_ast.PyClass) -> ClassModelMeta {
+    let mut name: Option<String> = Option.None;
+    let mut inherits: Vec<String> = Vec.new();
+    let mut delegates: Vec<DelegatePair> = Vec.new();
+
+    for i in 0usize..cls.assignments.len() {
+        let a = &cls.assignments[i];
+        let t = a.target.as_str();
+        if str_eq(t, "_name") {
+            name = py_ast.expr_as_str(&a.rhs);
+        } else if str_eq(t, "_inherit") {
+            match py_ast.expr_as_str(&a.rhs) {
+                Option.Some(s) => inherits.push(s),
+                Option.None => {
+                    let list = py_ast.expr_as_str_list(&a.rhs);
+                    for j in 0usize..list.len() {
+                        inherits.push(str_util.clone_string(&list[j]));
+                    }
+                }
+            }
+        } else if str_eq(t, "_inherits") {
+            match &a.rhs {
+                &py_ast.PyExpr.Dict(ref pairs) => {
+                    for j in 0usize..pairs.len() {
+                        match py_ast.expr_as_str(&pairs[j].val) {
+                            Option.Some(vs) => {
+                                delegates.push(DelegatePair {
+                                    del_model: str_util.clone_string(&pairs[j].key),
+                                    del_field: vs,
+                                });
+                            }
+                            Option.None => {}
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    ClassModelMeta { name, inherits, delegates }
+}
+
+fn extract_class_members(cls: &py_ast.PyClass) -> (Vec<FieldInfo>, Vec<MethodInfo>, Vec<ConstraintInfo>) {
+    let mut fields: Vec<FieldInfo> = Vec.new();
+    let mut methods: Vec<MethodInfo> = Vec.new();
+    let mut constraints: Vec<ConstraintInfo> = Vec.new();
+
+    for i in 0usize..cls.assignments.len() {
+        let a = &cls.assignments[i];
+        let attr = a.target.as_str();
+        if str_eq(attr, "_sql_constraints") {
+            let sql_cs = extract_legacy_sql_constraints(&a.rhs, a.line);
+            for j in 0usize..sql_cs.len() {
+                constraints.push(ConstraintInfo {
+                    name: str_util.clone_string(&sql_cs[j].name),
+                    kind: str_util.clone_string(&sql_cs[j].kind),
+                    line: sql_cs[j].line,
+                });
+            }
+        } else {
+            match &a.rhs {
+                &py_ast.PyExpr.Call { ref func, ref args, line } => {
+                    match str_util.strip_prefix_str(func.as_str(), "fields.") {
+                        Option.Some(ftype) => {
+                            fields.push(build_field_info(attr, ftype.as_str(), args, line));
+                        }
+                        Option.None => {
+                            if str_eq(func.as_str(), "models.Constraint") || str_eq(func.as_str(), "models.Index") {
+                                constraints.push(ConstraintInfo {
+                                    name: str_util.make_string(attr),
+                                    kind: str_util.clone_string(func),
+                                    line: a.line,
+                                });
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    for i in 0usize..cls.methods.len() {
+        let m = &cls.methods[i];
+        let mut decs: Vec<String> = Vec.new();
+        let mut targets: Vec<String> = Vec.new();
+        for j in 0usize..m.decorators.len() {
+            let d = &m.decorators[j];
+            decs.push(str_util.clone_string(&d.first_line_text));
+            let fn_s = d.fn_name.as_str();
+            if str_eq(fn_s, "api.depends")
+                || str_eq(fn_s, "api.constrains")
+                || str_eq(fn_s, "api.onchange")
+                || str_eq(fn_s, "depends")
+                || str_eq(fn_s, "constrains")
+                || str_eq(fn_s, "onchange")
+            {
+                for k in 0usize..d.args.len() {
+                    match py_ast.expr_as_str(&d.args[k].val) {
+                        Option.Some(s) => targets.push(s),
+                        Option.None => {}
+                    }
+                }
+            }
+        }
+        methods.push(MethodInfo {
+            name: str_util.clone_string(&m.name),
+            params: str_util.clone_string(&m.params),
+            decorators: decs,
+            decorator_targets: targets,
+            calls_super: m.calls_super,
+            line: m.line,
+        });
+    }
+
+    (fields, methods, constraints)
+}
+
+fn build_field_info(
+    name: &str,
+    field_type: &str,
+    args: &Vec<py_ast.PyCallArg>,
+    line: usize,
+) -> FieldInfo {
+    let mut comodel_name: Option<String> = Option.None;
+    let mut compute: Option<String> = Option.None;
+    let mut inverse: Option<String> = Option.None;
+    let mut search: Option<String> = Option.None;
+    let mut related: Option<String> = Option.None;
+    let mut store: Option<bool> = Option.None;
+    let mut required: Option<bool> = Option.None;
+    let mut readonly: Option<bool> = Option.None;
+    let mut groups: Option<String> = Option.None;
+    let mut selection_add = false;
+    let mut tracking: Option<bool> = Option.None;
+    let mut check_company: Option<bool> = Option.None;
+
+    let is_relational = str_eq(field_type, "Many2one")
+        || str_eq(field_type, "One2many")
+        || str_eq(field_type, "Many2many");
+    let mut positional_idx: usize = 0;
+
+    for i in 0usize..args.len() {
+        match &args[i].keyword {
+            &Option.Some(ref k) => {
+                let ks = k.as_str();
+                if str_eq(ks, "comodel_name") {
+                    comodel_name = py_ast.expr_as_str(&args[i].val);
+                } else if str_eq(ks, "compute") {
+                    compute = py_ast.expr_as_str(&args[i].val);
+                } else if str_eq(ks, "inverse") {
+                    inverse = py_ast.expr_as_str(&args[i].val);
+                } else if str_eq(ks, "search") {
+                    search = py_ast.expr_as_str(&args[i].val);
+                } else if str_eq(ks, "related") {
+                    related = py_ast.expr_as_str(&args[i].val);
+                } else if str_eq(ks, "store") {
+                    store = py_ast.expr_as_bool(&args[i].val);
+                } else if str_eq(ks, "required") {
+                    required = py_ast.expr_as_bool(&args[i].val);
+                } else if str_eq(ks, "readonly") {
+                    readonly = py_ast.expr_as_bool(&args[i].val);
+                } else if str_eq(ks, "groups") {
+                    groups = py_ast.expr_as_str(&args[i].val);
+                } else if str_eq(ks, "selection_add") {
+                    selection_add = true;
+                } else if str_eq(ks, "tracking") {
+                    match py_ast.expr_as_bool(&args[i].val) {
+                        Option.Some(b) => { tracking = Option.Some(b); }
+                        Option.None => { tracking = Option.Some(true); }
+                    }
+                } else if str_eq(ks, "check_company") {
+                    check_company = py_ast.expr_as_bool(&args[i].val);
+                }
+            }
+            &Option.None => {
+                let cm_none = match &comodel_name {
+                    &Option.None => true,
+                    &Option.Some(_) => false,
+                };
+                if positional_idx == 0 && is_relational && cm_none {
+                    comodel_name = py_ast.expr_as_str(&args[i].val);
+                }
+                positional_idx += 1;
+            }
+        }
+    }
+
+    FieldInfo {
+        name: str_util.make_string(name),
+        field_type: str_util.make_string(field_type),
+        comodel_name,
+        compute,
+        inverse,
+        search,
+        related,
+        store,
+        required,
+        readonly,
+        groups,
+        selection_add,
+        tracking,
+        check_company,
+        line,
+    }
+}
+
+fn extract_legacy_sql_constraints(rhs: &py_ast.PyExpr, fallback_line: usize) -> Vec<ConstraintInfo> {
+    let mut out: Vec<ConstraintInfo> = Vec.new();
+    match rhs {
+        &py_ast.PyExpr.List(ref items) => {
+            for i in 0usize..items.len() {
+                match &items[i] {
+                    &py_ast.PyExpr.Tuple { items: ref elems, line: tline } => {
+                        if elems.len() > 0 {
+                            match py_ast.expr_as_str(&elems[0]) {
+                                Option.Some(name) => {
+                                    out.push(ConstraintInfo {
+                                        name,
+                                        kind: str_util.make_string("_sql_constraints"),
+                                        line: tline,
+                                    });
+                                }
+                                Option.None => {}
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        &py_ast.PyExpr.Tuple { ref items, line: _ } => {
+            for i in 0usize..items.len() {
+                match &items[i] {
+                    &py_ast.PyExpr.Tuple { items: ref elems, line: tline } => {
+                        if elems.len() > 0 {
+                            match py_ast.expr_as_str(&elems[0]) {
+                                Option.Some(name) => {
+                                    out.push(ConstraintInfo {
+                                        name,
+                                        kind: str_util.make_string("_sql_constraints"),
+                                        line: tline,
+                                    });
+                                }
+                                Option.None => {}
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        _ => {}
+    }
+    let _ = fallback_line;
+    out
+}
+
+fn find_header_col(headers: &Vec<String>, names: &Vec<String>) -> Option<usize> {
+    for i in 0usize..headers.len() {
+        if str_util.vec_contains_str(names, headers[i].as_str()) {
+            return Option.Some(i);
+        }
+    }
+    Option.None
+}
+
+fn scan_module_acls(
+    g: &graph.ModuleGraph,
+    mod_name: &str,
+    mod_path: &str,
+    is_local: bool,
+    model_name: &str,
+    model_xml_suffix: &str,
+) -> Vec<AclRow> / {effects.ReadOnlyAudit} {
+    let mut rows: Vec<AclRow> = Vec.new();
+    let mut rels: Vec<String> = Vec.new();
+    rels.push(str_util.make_string("security/ir.access.csv"));
+    rels.push(str_util.make_string("security/ir.model.access.csv"));
+
+    let mut dot_suffix = str_util.make_string(".");
+    dot_suffix.push_str(model_xml_suffix);
+
+    for ridx in 0usize..rels.len() {
+        let rel = rels[ridx].as_str();
+        let full = str_util.path_join(mod_path, rel);
+        let text = match posix.read_file_to_string(full.as_str()) {
+            Option.Some(t) => t,
+            Option.None => continue,
+        };
+        let lines = str_util.split_lines(text.as_str());
+        if lines.len() == 0 {
+            continue;
+        }
+        let raw_headers = str_util.split_byte(lines[0].as_str(), 44);
+        let mut headers: Vec<String> = Vec.new();
+        for h in 0usize..raw_headers.len() {
+            headers.push(str_util.trim_str(raw_headers[h].as_str()));
+        }
+
+        let mut id_names: Vec<String> = Vec.new();
+        id_names.push(str_util.make_string("id"));
+        let mut model_names: Vec<String> = Vec.new();
+        model_names.push(str_util.make_string("model_id:id"));
+        model_names.push(str_util.make_string("model_id/id"));
+        model_names.push(str_util.make_string("model_id"));
+        let mut group_names: Vec<String> = Vec.new();
+        group_names.push(str_util.make_string("group_id:id"));
+        group_names.push(str_util.make_string("group_id/id"));
+        group_names.push(str_util.make_string("group_id"));
+        let mut op_names: Vec<String> = Vec.new();
+        op_names.push(str_util.make_string("operation"));
+        let mut dom_names: Vec<String> = Vec.new();
+        dom_names.push(str_util.make_string("domain"));
+        let mut r_names: Vec<String> = Vec.new();
+        r_names.push(str_util.make_string("perm_read"));
+        let mut w_names: Vec<String> = Vec.new();
+        w_names.push(str_util.make_string("perm_write"));
+        let mut c_names: Vec<String> = Vec.new();
+        c_names.push(str_util.make_string("perm_create"));
+        let mut u_names: Vec<String> = Vec.new();
+        u_names.push(str_util.make_string("perm_unlink"));
+
+        let id_i = match find_header_col(&headers, &id_names) {
+            Option.Some(v) => v,
+            Option.None => continue,
+        };
+        let model_i = match find_header_col(&headers, &model_names) {
+            Option.Some(v) => v,
+            Option.None => continue,
+        };
+        let group_i = find_header_col(&headers, &group_names);
+        let op_i = find_header_col(&headers, &op_names);
+        let domain_i = find_header_col(&headers, &dom_names);
+        let r_i = find_header_col(&headers, &r_names);
+        let w_i = find_header_col(&headers, &w_names);
+        let c_i = find_header_col(&headers, &c_names);
+        let u_i = find_header_col(&headers, &u_names);
+
+        let canon_path = graph.resolve_file_path(g, mod_name, rel);
+
+        for line_idx in 1usize..lines.len() {
+            let trimmed = str_util.trim_str(lines[line_idx].as_str());
+            if trimmed.len() == 0 {
+                continue;
+            }
+            let cols = str_util.parse_csv_line(trimmed.as_str());
+            if model_i >= cols.len() {
+                continue;
+            }
+            let model_val = str_util.trim_str(cols[model_i].as_str());
+            let mv = model_val.as_str();
+            let matches = str_eq(mv, model_name)
+                || str_eq(mv, model_xml_suffix)
+                || str_util.ends_with_str(mv, dot_suffix.as_str());
+            if !matches {
+                continue;
+            }
+            let id_val = if id_i < cols.len() { str_util.trim_str(cols[id_i].as_str()) } else { String.new() };
+            let group_val = match &group_i {
+                &Option.Some(gi) => if gi < cols.len() { str_util.trim_str(cols[gi].as_str()) } else { String.new() },
+                &Option.None => String.new(),
+            };
+            let permissions = match &op_i {
+                &Option.Some(oi) => {
+                    let op_raw = if oi < cols.len() { str_util.trim_str(cols[oi].as_str()) } else { String.new() };
+                    let op = str_util.to_ascii_lowercase(op_raw.as_str());
+                    let os = op.as_str();
+                    let mut perm = String.new();
+                    perm.push(if str_util.contains_str(os, "r") { 'r' } else { '-' });
+                    perm.push(if str_util.contains_str(os, "w") || str_util.contains_str(os, "u") { 'w' } else { '-' });
+                    perm.push(if str_util.contains_str(os, "c") { 'c' } else { '-' });
+                    perm.push(if str_util.contains_str(os, "d") { 'u' } else { '-' });
+                    perm
+                }
+                &Option.None => {
+                    let mut perm = String.new();
+                    perm.push(csv_perm_char(&cols, &r_i, 'r'));
+                    perm.push(csv_perm_char(&cols, &w_i, 'w'));
+                    perm.push(csv_perm_char(&cols, &c_i, 'c'));
+                    perm.push(csv_perm_char(&cols, &u_i, 'u'));
+                    perm
+                }
+            };
+            let domain = match &domain_i {
+                &Option.Some(di) => {
+                    if di < cols.len() {
+                        let d = str_util.trim_str(cols[di].as_str());
+                        if d.len() > 0 { Option.Some(d) } else { Option.None }
+                    } else {
+                        Option.None
+                    }
+                }
+                &Option.None => Option.None,
+            };
+            rows.push(AclRow {
+                mod_name: str_util.make_string(mod_name),
+                is_local,
+                path: str_util.clone_string(&canon_path),
+                file: str_util.make_string(rel),
+                line: line_idx + 1,
+                id: id_val,
+                model_id: model_val,
+                group_id: group_val,
+                permissions,
+                domain,
+            });
+        }
+    }
+    rows
+}
+
+fn csv_perm_char(cols: &Vec<String>, col_opt: &Option<usize>, ch: char) -> char {
+    match col_opt {
+        &Option.Some(idx) => {
+            if idx < cols.len() {
+                let v = str_util.trim_str(cols[idx].as_str());
+                let vs = v.as_str();
+                if str_eq(vs, "1") || str_eq(vs, "true") || str_eq(vs, "True") {
+                    ch
+                } else {
+                    '-'
+                }
+            } else {
+                '-'
+            }
+        }
+        &Option.None => '-',
+    }
+}
+
+// --- Shared helpers used by verify-refs, verify-views, field, security ---
+
+pub fn collect_all_model_names(g: &graph.ModuleGraph, module_names: &Vec<String>) -> Vec<String> / {effects.ReadOnlyAudit} {
+    let mut found: Vec<String> = Vec.new();
+    for i in 0usize..module_names.len() {
+        let midx = match graph.find_module_idx(&g.modules, module_names[i].as_str()) {
+            Option.Some(idx) => idx,
+            Option.None => continue,
+        };
+        let files = walk_py_files(g.modules[midx].path.as_str(), false);
+        for f in 0usize..files.len() {
+            let src = match posix.read_file_to_string(files[f].as_str()) {
+                Option.Some(s) => s,
+                Option.None => continue,
+            };
+            if !str_util.contains_str(src.as_str(), "_name") && !str_util.contains_str(src.as_str(), "_inherit") {
+                continue;
+            }
+            let classes = py_ast.parse_top_level_classes(src.as_str());
+            for c in 0usize..classes.len() {
+                let meta = read_class_model_meta(&classes[c]);
+                match meta.name {
+                    Option.Some(n) => str_util.vec_push_unique(&mut found, n),
+                    Option.None => {}
+                }
+                for j in 0usize..meta.inherits.len() {
+                    str_util.vec_push_unique(&mut found, str_util.clone_string(&meta.inherits[j]));
+                }
+            }
+        }
+    }
+    str_util.sort_strings(&mut found);
+    found
+}
+
+fn find_schema_idx(schemas: &Vec<ModelSchema>, model: &str) -> Option<usize> {
+    for i in 0usize..schemas.len() {
+        if str_eq(schemas[i].model.as_str(), model) {
+            return Option.Some(i);
+        }
+    }
+    Option.None
+}
+
+fn upsert_schema_field(fields: &mut Vec<SchemaFieldEntry>, fname: &str, comodel: &Option<String>) {
+    for i in 0usize..fields.len() {
+        if str_eq(fields[i].field_name.as_str(), fname) {
+            let existing_none = match &fields[i].comodel_name {
+                &Option.None => true,
+                &Option.Some(_) => false,
+            };
+            if existing_none {
+                fields[i].comodel_name = str_util.clone_opt_string(comodel);
+            }
+            return;
+        }
+    }
+    fields.push(SchemaFieldEntry {
+        field_name: str_util.make_string(fname),
+        comodel_name: str_util.clone_opt_string(comodel),
+    });
+}
+
+pub fn collect_model_schemas(g: &graph.ModuleGraph, module_names: &Vec<String>) -> Vec<ModelSchema> / {effects.ReadOnlyAudit} {
+    let mut schemas: Vec<ModelSchema> = Vec.new();
+    for i in 0usize..module_names.len() {
+        let midx = match graph.find_module_idx(&g.modules, module_names[i].as_str()) {
+            Option.Some(idx) => idx,
+            Option.None => continue,
+        };
+        let files = walk_py_files(g.modules[midx].path.as_str(), false);
+        for f in 0usize..files.len() {
+            let src = match posix.read_file_to_string(files[f].as_str()) {
+                Option.Some(s) => s,
+                Option.None => continue,
+            };
+            if !str_util.contains_str(src.as_str(), "_name") && !str_util.contains_str(src.as_str(), "_inherit") {
+                continue;
+            }
+            let classes = py_ast.parse_top_level_classes(src.as_str());
+            for c in 0usize..classes.len() {
+                let meta = read_class_model_meta(&classes[c]);
+                let cls_models: Vec<String> = match &meta.name {
+                    &Option.Some(ref n) => {
+                        let mut v: Vec<String> = Vec.new();
+                        v.push(str_util.clone_string(n));
+                        v
+                    }
+                    &Option.None => str_util.clone_vec_string(&meta.inherits),
+                };
+                if cls_models.len() == 0 {
+                    continue;
+                }
+                let (fields, _, _) = extract_class_members(&classes[c]);
+                for m_i in 0usize..cls_models.len() {
+                    let m = cls_models[m_i].as_str();
+                    let sidx = match find_schema_idx(&schemas, m) {
+                        Option.Some(idx) => idx,
+                        Option.None => {
+                            let new_idx = schemas.len();
+                            schemas.push(ModelSchema {
+                                model: str_util.make_string(m),
+                                fields: Vec.new(),
+                                inherits: Vec.new(),
+                                delegates: Vec.new(),
+                            });
+                            new_idx
+                        }
+                    };
+                    for fi in 0usize..fields.len() {
+                        upsert_schema_field(&mut schemas[sidx].fields, fields[fi].name.as_str(), &fields[fi].comodel_name);
+                    }
+                    for ii in 0usize..meta.inherits.len() {
+                        if !str_eq(meta.inherits[ii].as_str(), m) {
+                            str_util.vec_push_unique(&mut schemas[sidx].inherits, str_util.clone_string(&meta.inherits[ii]));
+                        }
+                    }
+                    for di in 0usize..meta.delegates.len() {
+                        let dm = meta.delegates[di].del_model.as_str();
+                        let df = meta.delegates[di].del_field.as_str();
+                        let mut dup = false;
+                        for ex in 0usize..schemas[sidx].delegates.len() {
+                            if str_eq(schemas[sidx].delegates[ex].del_model.as_str(), dm)
+                                && str_eq(schemas[sidx].delegates[ex].del_field.as_str(), df)
+                            {
+                                dup = true;
+                            }
+                        }
+                        if !dup {
+                            schemas[sidx].delegates.push(DelegatePair {
+                                del_model: str_util.make_string(dm),
+                                del_field: str_util.make_string(df),
+                            });
+                        }
+                    }
+                }
+            }
+        }
+    }
+    schemas
+}
+
+pub fn resolve_effective_fields(schemas: &Vec<ModelSchema>, model: &str) -> Option<Vec<SchemaFieldEntry>> {
+    match find_schema_idx(schemas, model) {
+        Option.None => return Option.None,
+        Option.Some(_) => {}
+    }
+    let mut result: Vec<SchemaFieldEntry> = Vec.new();
+    let mut visited: Vec<String> = Vec.new();
+    let mut stack: Vec<String> = Vec.new();
+    stack.push(str_util.make_string(model));
+
+    while stack.len() > 0 {
+        let cur = match stack.pop() {
+            Option.Some(c) => c,
+            Option.None => { break; }
+        };
+        if str_util.vec_contains_str(&visited, cur.as_str()) {
+            continue;
+        }
+        visited.push(str_util.clone_string(&cur));
+        let sidx = match find_schema_idx(schemas, cur.as_str()) {
+            Option.Some(idx) => idx,
+            Option.None => continue,
+        };
+        for fi in 0usize..schemas[sidx].fields.len() {
+            upsert_schema_field(
+                &mut result,
+                schemas[sidx].fields[fi].field_name.as_str(),
+                &schemas[sidx].fields[fi].comodel_name,
+            );
+        }
+        for ii in 0usize..schemas[sidx].inherits.len() {
+            let inh = schemas[sidx].inherits[ii].as_str();
+            if !str_util.vec_contains_str(&visited, inh) {
+                stack.push(str_util.make_string(inh));
+            }
+        }
+        for di in 0usize..schemas[sidx].delegates.len() {
+            let dm = schemas[sidx].delegates[di].del_model.as_str();
+            if !str_util.vec_contains_str(&visited, dm) {
+                stack.push(str_util.make_string(dm));
+            }
+        }
+    }
+
+    let none_opt: Option<String> = Option.None;
+    upsert_schema_field(&mut result, "id", &none_opt);
+    upsert_schema_field(&mut result, "display_name", &none_opt);
+    upsert_schema_field(&mut result, "create_uid", &none_opt);
+    upsert_schema_field(&mut result, "create_date", &none_opt);
+    upsert_schema_field(&mut result, "write_uid", &none_opt);
+    upsert_schema_field(&mut result, "write_date", &none_opt);
+    upsert_schema_field(&mut result, "__last_update", &none_opt);
+
+    Option.Some(result)
+}
+
+pub fn collect_relational_fields_to_model(
+    g: &graph.ModuleGraph,
+    module_names: &Vec<String>,
+    target_model: &str,
+) -> Vec<RelFieldsForModel> / {effects.ReadOnlyAudit} {
+    let mut map: Vec<RelFieldsForModel> = Vec.new();
+    for i in 0usize..module_names.len() {
+        let midx = match graph.find_module_idx(&g.modules, module_names[i].as_str()) {
+            Option.Some(idx) => idx,
+            Option.None => continue,
+        };
+        let files = walk_py_files(g.modules[midx].path.as_str(), false);
+        for f in 0usize..files.len() {
+            let src = match posix.read_file_to_string(files[f].as_str()) {
+                Option.Some(s) => s,
+                Option.None => continue,
+            };
+            let ss = src.as_str();
+            if !str_util.contains_str(ss, target_model)
+                || !str_util.contains_str(ss, "fields.")
+                || !(str_util.contains_str(ss, "One2many")
+                    || str_util.contains_str(ss, "Many2one")
+                    || str_util.contains_str(ss, "Many2many"))
+            {
+                continue;
+            }
+            let classes = py_ast.parse_top_level_classes(ss);
+            for c in 0usize..classes.len() {
+                let meta = read_class_model_meta(&classes[c]);
+                let cls_models: Vec<String> = match &meta.name {
+                    &Option.Some(ref n) => {
+                        let mut v: Vec<String> = Vec.new();
+                        v.push(str_util.clone_string(n));
+                        v
+                    }
+                    &Option.None => str_util.clone_vec_string(&meta.inherits),
+                };
+                if cls_models.len() == 0 {
+                    continue;
+                }
+                let (fields, _, _) = extract_class_members(&classes[c]);
+                for fi in 0usize..fields.len() {
+                    let is_target = match &fields[fi].comodel_name {
+                        &Option.Some(ref cm) => str_eq(cm.as_str(), target_model),
+                        &Option.None => false,
+                    };
+                    if is_target {
+                        for mi in 0usize..cls_models.len() {
+                            add_rel_field(&mut map, cls_models[mi].as_str(), fields[fi].name.as_str());
+                        }
+                    }
+                }
+            }
+        }
+    }
+    map
+}
+
+fn add_rel_field(map: &mut Vec<RelFieldsForModel>, model: &str, fname: &str) {
+    for i in 0usize..map.len() {
+        if str_eq(map[i].model.as_str(), model) {
+            str_util.vec_push_unique(&mut map[i].field_names, str_util.make_string(fname));
+            return;
+        }
+    }
+    let mut fns: Vec<String> = Vec.new();
+    fns.push(str_util.make_string(fname));
+    map.push(RelFieldsForModel {
+        model: str_util.make_string(model),
+        field_names: fns,
+    });
+}
+
+fn rel_fields_has(map: &Vec<RelFieldsForModel>, model: &str, fname: &str) -> bool {
+    for i in 0usize..map.len() {
+        if str_eq(map[i].model.as_str(), model) {
+            return str_util.vec_contains_str(&map[i].field_names, fname);
+        }
+    }
+    false
+}
+
+pub fn collect_cross_model_reactives(
+    g: &graph.ModuleGraph,
+    module_names: &Vec<String>,
+    target_model: &str,
+    field: &str,
+    rel_fields_by_model: &Vec<RelFieldsForModel>,
+) -> Vec<CrossModelReactiveHit> / {effects.ReadOnlyAudit} {
+    let mut all_rel_names: Vec<String> = Vec.new();
+    for i in 0usize..rel_fields_by_model.len() {
+        for j in 0usize..rel_fields_by_model[i].field_names.len() {
+            str_util.vec_push_unique(
+                &mut all_rel_names,
+                str_util.clone_string(&rel_fields_by_model[i].field_names[j]),
+            );
+        }
+    }
+    if all_rel_names.len() == 0 {
+        return Vec.new();
+    }
+
+    let mut needle = str_util.make_string(".");
+    needle.push_str(field);
+    let mut hits: Vec<CrossModelReactiveHit> = Vec.new();
+
+    for i in 0usize..module_names.len() {
+        let midx = match graph.find_module_idx(&g.modules, module_names[i].as_str()) {
+            Option.Some(idx) => idx,
+            Option.None => continue,
+        };
+        let mod_name = g.modules[midx].name.as_str();
+        let mod_path = g.modules[midx].path.as_str();
+        let files = walk_py_files(mod_path, false);
+        for f in 0usize..files.len() {
+            let src = match posix.read_file_to_string(files[f].as_str()) {
+                Option.Some(s) => s,
+                Option.None => continue,
+            };
+            let ss = src.as_str();
+            if !str_util.contains_str(ss, needle.as_str())
+                || !(str_util.contains_str(ss, "depends")
+                    || str_util.contains_str(ss, "constrains")
+                    || str_util.contains_str(ss, "onchange"))
+            {
+                continue;
+            }
+            let rel = str_util.strip_path_prefix(files[f].as_str(), mod_path);
+            let classes = py_ast.parse_top_level_classes(ss);
+            for c in 0usize..classes.len() {
+                let meta = read_class_model_meta(&classes[c]);
+                let cls_models: Vec<String> = match &meta.name {
+                    &Option.Some(ref n) => {
+                        let mut v: Vec<String> = Vec.new();
+                        v.push(str_util.clone_string(n));
+                        v
+                    }
+                    &Option.None => str_util.clone_vec_string(&meta.inherits),
+                };
+                let mut primary_opt: Option<String> = Option.None;
+                for mi in 0usize..cls_models.len() {
+                    if !str_eq(cls_models[mi].as_str(), target_model) {
+                        primary_opt = Option.Some(str_util.clone_string(&cls_models[mi]));
+                        break;
+                    }
+                }
+                let primary_model = match primary_opt {
+                    Option.Some(pm) => pm,
+                    Option.None => continue,
+                };
+                let (_, methods, _) = extract_class_members(&classes[c]);
+                for mi in 0usize..methods.len() {
+                    let m = &methods[mi];
+                    let mut reasons: Vec<String> = Vec.new();
+                    for di in 0usize..m.decorator_targets.len() {
+                        let dep = m.decorator_targets[di].as_str();
+                        let segs = str_util.split_byte(dep, 46);
+                        if segs.len() < 2 {
+                            continue;
+                        }
+                        let mut matched = false;
+                        for si in 1usize..segs.len() {
+                            if !str_eq(segs[si].as_str(), field) {
+                                continue;
+                            }
+                            let prev = segs[si - 1].as_str();
+                            if si == 1 {
+                                for cm_i in 0usize..cls_models.len() {
+                                    if rel_fields_has(rel_fields_by_model, cls_models[cm_i].as_str(), prev) {
+                                        matched = true;
+                                    }
+                                }
+                            } else if str_util.vec_contains_str(&all_rel_names, prev) {
+                                matched = true;
+                            }
+                        }
+                        if matched {
+                            let mut r = str_util.make_string("decorator(");
+                            r.push_str(dep);
+                            r.push(')');
+                            str_util.vec_push_unique(&mut reasons, r);
+                        }
+                    }
+                    if reasons.len() > 0 {
+                        str_util.sort_strings(&mut reasons);
+                        hits.push(CrossModelReactiveHit {
+                            mod_name: str_util.make_string(mod_name),
+                            model: str_util.clone_string(&primary_model),
+                            file: str_util.clone_string(&rel),
+                            line: m.line,
+                            class_name: str_util.clone_string(&classes[c].name),
+                            name: str_util.clone_string(&m.name),
+                            reasons,
+                            decorators: str_util.clone_vec_string(&m.decorators),
+                        });
+                    }
+                }
+            }
+        }
+    }
+    hits
+}
+
+// --- Cloning & Sorting ---
+
+fn clone_field(f: &FieldInfo) -> FieldInfo {
+    FieldInfo {
+        name: str_util.clone_string(&f.name),
+        field_type: str_util.clone_string(&f.field_type),
+        comodel_name: str_util.clone_opt_string(&f.comodel_name),
+        compute: str_util.clone_opt_string(&f.compute),
+        inverse: str_util.clone_opt_string(&f.inverse),
+        search: str_util.clone_opt_string(&f.search),
+        related: str_util.clone_opt_string(&f.related),
+        store: f.store,
+        required: f.required,
+        readonly: f.readonly,
+        groups: str_util.clone_opt_string(&f.groups),
+        selection_add: f.selection_add,
+        tracking: f.tracking,
+        check_company: f.check_company,
+        line: f.line,
+    }
+}
+
+fn clone_method(m: &MethodInfo) -> MethodInfo {
+    MethodInfo {
+        name: str_util.clone_string(&m.name),
+        params: str_util.clone_string(&m.params),
+        decorators: str_util.clone_vec_string(&m.decorators),
+        decorator_targets: str_util.clone_vec_string(&m.decorator_targets),
+        calls_super: m.calls_super,
+        line: m.line,
+    }
+}
+
+fn clone_constraint(c: &ConstraintInfo) -> ConstraintInfo {
+    ConstraintInfo {
+        name: str_util.clone_string(&c.name),
+        kind: str_util.clone_string(&c.kind),
+        line: c.line,
+    }
+}
+
+fn clone_contribution(c: &ModelContribution) -> ModelContribution {
+    let mut fields: Vec<FieldInfo> = Vec.new();
+    for i in 0usize..c.fields.len() { fields.push(clone_field(&c.fields[i])); }
+    let mut methods: Vec<MethodInfo> = Vec.new();
+    for i in 0usize..c.methods.len() { methods.push(clone_method(&c.methods[i])); }
+    let mut constraints: Vec<ConstraintInfo> = Vec.new();
+    for i in 0usize..c.constraints.len() { constraints.push(clone_constraint(&c.constraints[i])); }
+    ModelContribution {
+        mod_name: str_util.clone_string(&c.mod_name),
+        is_local: c.is_local,
+        path: str_util.clone_string(&c.path),
+        file: str_util.clone_string(&c.file),
+        line: c.line,
+        class_name: str_util.clone_string(&c.class_name),
+        base_classes: str_util.clone_vec_string(&c.base_classes),
+        kind: str_util.clone_string(&c.kind),
+        fields_count: c.fields_count,
+        methods_count: c.methods_count,
+        constraints_count: c.constraints_count,
+        fields,
+        methods,
+        constraints,
+    }
+}
+
+fn clone_acl(a: &AclRow) -> AclRow {
+    AclRow {
+        mod_name: str_util.clone_string(&a.mod_name),
+        is_local: a.is_local,
+        path: str_util.clone_string(&a.path),
+        file: str_util.clone_string(&a.file),
+        line: a.line,
+        id: str_util.clone_string(&a.id),
+        model_id: str_util.clone_string(&a.model_id),
+        group_id: str_util.clone_string(&a.group_id),
+        permissions: str_util.clone_string(&a.permissions),
+        domain: str_util.clone_opt_string(&a.domain),
+    }
+}
+
+fn cmp_contribution(g: &graph.ModuleGraph, a: &ModelContribution, b: &ModelContribution) -> i32 {
+    let ra = graph.order_index_of(g, a.mod_name.as_str());
+    let rb = graph.order_index_of(g, b.mod_name.as_str());
+    if ra < rb { return -1; }
+    if ra > rb { return 1; }
+    let fc = str_util.cmp_str(a.file.as_str(), b.file.as_str());
+    if fc != 0 { return fc; }
+    if a.line < b.line { return -1; }
+    if a.line > b.line { return 1; }
+    0
+}
+
+fn sort_contributions(g: &graph.ModuleGraph, items: &mut Vec<ModelContribution>) {
+    let n = items.len();
+    if n <= 1 { return; }
+    let mut gap = n / 2;
+    while gap > 0 {
+        let mut i = gap;
+        while i < n {
+            let temp = clone_contribution(&items[i]);
+            let mut j = i;
+            while j >= gap && cmp_contribution(g, &items[j - gap], &temp) > 0 {
+                let shifted = clone_contribution(&items[j - gap]);
+                items[j] = shifted;
+                j -= gap;
+            }
+            items[j] = temp;
+            i += 1;
+        }
+        gap /= 2;
+    }
+}
+
+fn cmp_acl(g: &graph.ModuleGraph, a: &AclRow, b: &AclRow) -> i32 {
+    let ra = graph.order_index_of(g, a.mod_name.as_str());
+    let rb = graph.order_index_of(g, b.mod_name.as_str());
+    if ra < rb { return -1; }
+    if ra > rb { return 1; }
+    let fc = str_util.cmp_str(a.file.as_str(), b.file.as_str());
+    if fc != 0 { return fc; }
+    if a.line < b.line { return -1; }
+    if a.line > b.line { return 1; }
+    0
+}
+
+fn sort_acls(g: &graph.ModuleGraph, items: &mut Vec<AclRow>) {
+    let n = items.len();
+    if n <= 1 { return; }
+    let mut gap = n / 2;
+    while gap > 0 {
+        let mut i = gap;
+        while i < n {
+            let temp = clone_acl(&items[i]);
+            let mut j = i;
+            while j >= gap && cmp_acl(g, &items[j - gap], &temp) > 0 {
+                let shifted = clone_acl(&items[j - gap]);
+                items[j] = shifted;
+                j -= gap;
+            }
+            items[j] = temp;
+            i += 1;
+        }
+        gap /= 2;
+    }
+}
+
+// --- JSON & Text Renderers ---
+
+pub fn write_acl_json(w: &mut json.JsonWriter, a: &AclRow) {
+    w.field_str("module", a.mod_name.as_str());
+    w.field_bool("is_local", a.is_local);
+    w.field_str("path", a.path.as_str());
+    w.field_str("file", a.file.as_str());
+    w.field_usize("line", a.line);
+    w.field_str("id", a.id.as_str());
+    w.field_str("model_id", a.model_id.as_str());
+    w.field_str("group_id", a.group_id.as_str());
+    w.field_str("permissions", a.permissions.as_str());
+    w.field_opt_str("domain", &a.domain);
+}
+
+pub fn render_model_json(r: &ModelReport, pretty: bool) -> String {
+    let mut w = json.JsonWriter.new(pretty);
+    w.begin_object();
+    w.field_str("model", r.model.as_str());
+    w.field_opt_str("scope_module", &r.scope_module);
+    w.field_bool("only_local", r.only_local);
+    w.field_usize("modules_scanned", r.modules_scanned);
+    w.field_usize("contributions_count", r.contributions_count);
+    w.field_bool("truncated", r.truncated);
+
+    if r.contributions.len() > 0 {
+        w.key("contributions");
+        w.begin_array();
+        for i in 0usize..r.contributions.len() {
+            let c = &r.contributions[i];
+            w.array_begin_object();
+            w.field_str("module", c.mod_name.as_str());
+            w.field_bool("is_local", c.is_local);
+            w.field_str("path", c.path.as_str());
+            w.field_str("file", c.file.as_str());
+            w.field_usize("line", c.line);
+            w.field_str("class_name", c.class_name.as_str());
+            w.field_str_vec_nonempty("base_classes", &c.base_classes);
+            w.field_str("kind", c.kind.as_str());
+            w.field_opt_usize("fields_count", &c.fields_count);
+            w.field_opt_usize("methods_count", &c.methods_count);
+            w.field_opt_usize("constraints_count", &c.constraints_count);
+
+            if c.fields.len() > 0 {
+                w.key("fields");
+                w.begin_array();
+                for j in 0usize..c.fields.len() {
+                    let f = &c.fields[j];
+                    w.array_begin_object();
+                    w.field_str("name", f.name.as_str());
+                    w.field_str("field_type", f.field_type.as_str());
+                    w.field_opt_str("comodel_name", &f.comodel_name);
+                    w.field_opt_str("compute", &f.compute);
+                    w.field_opt_str("inverse", &f.inverse);
+                    w.field_opt_str("search", &f.search);
+                    w.field_opt_str("related", &f.related);
+                    w.field_opt_bool("store", &f.store);
+                    w.field_opt_bool("required", &f.required);
+                    w.field_opt_bool("readonly", &f.readonly);
+                    w.field_opt_str("groups", &f.groups);
+                    w.field_bool("selection_add", f.selection_add);
+                    w.field_opt_bool("tracking", &f.tracking);
+                    w.field_opt_bool("check_company", &f.check_company);
+                    w.field_usize("line", f.line);
+                    w.end_object();
+                }
+                w.end_array();
+            }
+
+            if c.methods.len() > 0 {
+                w.key("methods");
+                w.begin_array();
+                for j in 0usize..c.methods.len() {
+                    let m = &c.methods[j];
+                    w.array_begin_object();
+                    w.field_str("name", m.name.as_str());
+                    w.field_str("params", m.params.as_str());
+                    w.field_str_vec_nonempty("decorators", &m.decorators);
+                    w.field_str_vec_nonempty("decorator_targets", &m.decorator_targets);
+                    w.field_bool("calls_super", m.calls_super);
+                    w.field_usize("line", m.line);
+                    w.end_object();
+                }
+                w.end_array();
+            }
+
+            if c.constraints.len() > 0 {
+                w.key("constraints");
+                w.begin_array();
+                for j in 0usize..c.constraints.len() {
+                    let k = &c.constraints[j];
+                    w.array_begin_object();
+                    w.field_str("name", k.name.as_str());
+                    w.field_str("kind", k.kind.as_str());
+                    w.field_usize("line", k.line);
+                    w.end_object();
+                }
+                w.end_array();
+            }
+
+            w.end_object();
+        }
+        w.end_array();
+    }
+
+    if r.acl_rows.len() > 0 {
+        w.key("acl_rows");
+        w.begin_array();
+        for i in 0usize..r.acl_rows.len() {
+            w.array_begin_object();
+            write_acl_json(&mut w, &r.acl_rows[i]);
+            w.end_object();
+        }
+        w.end_array();
+    }
+
+    w.end_object();
+    w.buf
+}
+
+pub fn render_model_text(r: &ModelReport) -> String {
+    let mut lines: Vec<String> = Vec.new();
+
+    let mut hdr = str_util.make_string("Model: ");
+    hdr.push_str(r.model.as_str());
+    match &r.scope_module {
+        &Option.Some(ref s) => {
+            hdr.push_str(" (scope: ");
+            hdr.push_str(s.as_str());
+            hdr.push(')');
+        }
+        &Option.None => {}
+    }
+    if r.only_local {
+        hdr.push_str(" [only-local]");
+    }
+    hdr.push_str(" | scanned ");
+    let ms = str_util.usize_to_string(r.modules_scanned);
+    hdr.push_str(ms.as_str());
+    hdr.push_str(" modules | ");
+    let cc = str_util.usize_to_string(r.contributions_count);
+    hdr.push_str(cc.as_str());
+    hdr.push_str(" contribution(s)");
+    if r.truncated {
+        hdr.push_str(" [truncated]");
+    }
+    lines.push(hdr);
+
+    for i in 0usize..r.contributions.len() {
+        let c = &r.contributions[i];
+        let mut counts: Vec<String> = Vec.new();
+        match &c.fields_count {
+            &Option.Some(n) => {
+                let mut s = str_util.make_string("fields=");
+                let ns = str_util.usize_to_string(n);
+                s.push_str(ns.as_str());
+                counts.push(s);
+            }
+            &Option.None => {}
+        }
+        match &c.methods_count {
+            &Option.Some(n) => {
+                let mut s = str_util.make_string("methods=");
+                let ns = str_util.usize_to_string(n);
+                s.push_str(ns.as_str());
+                counts.push(s);
+            }
+            &Option.None => {}
+        }
+        match &c.constraints_count {
+            &Option.Some(n) => {
+                let mut s = str_util.make_string("constraints=");
+                let ns = str_util.usize_to_string(n);
+                s.push_str(ns.as_str());
+                counts.push(s);
+            }
+            &Option.None => {}
+        }
+
+        let mut chdr = str_util.make_string("\n[");
+        chdr.push_str(c.mod_name.as_str());
+        chdr.push(']');
+        if c.is_local {
+            chdr.push_str(" [local]");
+        }
+        chdr.push(' ');
+        chdr.push_str(c.kind.as_str());
+        chdr.push_str(" (");
+        chdr.push_str(c.path.as_str());
+        chdr.push(':');
+        let cl = str_util.usize_to_string(c.line);
+        chdr.push_str(cl.as_str());
+        chdr.push_str(") class ");
+        chdr.push_str(c.class_name.as_str());
+        chdr.push_str(" [");
+        let bases = str_util.join_strings(&c.base_classes, ", ");
+        chdr.push_str(bases.as_str());
+        chdr.push(']');
+        if counts.len() > 0 {
+            chdr.push_str(" (");
+            let cj = str_util.join_strings(&counts, ", ");
+            chdr.push_str(cj.as_str());
+            chdr.push(')');
+        }
+        lines.push(chdr);
+
+        if c.fields.len() > 0 {
+            let mut fh = str_util.make_string("  Fields (");
+            let fn_s = str_util.usize_to_string(c.fields.len());
+            fh.push_str(fn_s.as_str());
+            fh.push_str("):");
+            lines.push(fh);
+            for j in 0usize..c.fields.len() {
+                let f = &c.fields[j];
+                let mut extras: Vec<String> = Vec.new();
+                match &f.comodel_name {
+                    &Option.Some(ref cm) => {
+                        let mut s = str_util.make_string("->");
+                        s.push_str(cm.as_str());
+                        extras.push(s);
+                    }
+                    &Option.None => {}
+                }
+                match &f.compute {
+                    &Option.Some(ref comp) => {
+                        let mut s = str_util.make_string("compute=");
+                        s.push_str(comp.as_str());
+                        extras.push(s);
+                    }
+                    &Option.None => {}
+                }
+                match &f.related {
+                    &Option.Some(ref rel) => {
+                        let mut s = str_util.make_string("related=");
+                        s.push_str(rel.as_str());
+                        extras.push(s);
+                    }
+                    &Option.None => {}
+                }
+                match &f.store {
+                    &Option.Some(b) => { if b { extras.push(str_util.make_string("store=True")); } }
+                    &Option.None => {}
+                }
+                match &f.check_company {
+                    &Option.Some(b) => { if b { extras.push(str_util.make_string("check_company=True")); } }
+                    &Option.None => {}
+                }
+                let mut fl = str_util.make_string("    - ");
+                fl.push_str(f.name.as_str());
+                fl.push_str(": ");
+                fl.push_str(f.field_type.as_str());
+                fl.push(' ');
+                let ej = str_util.join_strings(&extras, " ");
+                fl.push_str(ej.as_str());
+                fl.push_str(" (L");
+                let fln = str_util.usize_to_string(f.line);
+                fl.push_str(fln.as_str());
+                fl.push(')');
+                lines.push(fl);
+            }
+        }
+
+        if c.constraints.len() > 0 {
+            let mut kh = str_util.make_string("  Constraints (");
+            let kn = str_util.usize_to_string(c.constraints.len());
+            kh.push_str(kn.as_str());
+            kh.push_str("):");
+            lines.push(kh);
+            for j in 0usize..c.constraints.len() {
+                let k = &c.constraints[j];
+                let mut kl = str_util.make_string("    - ");
+                kl.push_str(k.name.as_str());
+                kl.push_str(" [");
+                kl.push_str(k.kind.as_str());
+                kl.push_str("] (L");
+                let kln = str_util.usize_to_string(k.line);
+                kl.push_str(kln.as_str());
+                kl.push(')');
+                lines.push(kl);
+            }
+        }
+
+        if c.methods.len() > 0 {
+            let mut mh = str_util.make_string("  Methods (");
+            let mn = str_util.usize_to_string(c.methods.len());
+            mh.push_str(mn.as_str());
+            mh.push_str("):");
+            lines.push(mh);
+            for j in 0usize..c.methods.len() {
+                let m = &c.methods[j];
+                let mut ml = str_util.make_string("    - def ");
+                ml.push_str(m.name.as_str());
+                ml.push_str(" (L");
+                let mln = str_util.usize_to_string(m.line);
+                ml.push_str(mln.as_str());
+                ml.push(')');
+                if m.decorators.len() > 0 {
+                    ml.push(' ');
+                    let dj = str_util.join_strings(&m.decorators, " ");
+                    ml.push_str(dj.as_str());
+                }
+                lines.push(ml);
+            }
+        }
+    }
+
+    if r.acl_rows.len() > 0 {
+        let mut ah = str_util.make_string("\nACL rows (");
+        let an = str_util.usize_to_string(r.acl_rows.len());
+        ah.push_str(an.as_str());
+        ah.push_str("):");
+        lines.push(ah);
+        for i in 0usize..r.acl_rows.len() {
+            let a = &r.acl_rows[i];
+            let mut al = str_util.make_string("  - [");
+            al.push_str(a.mod_name.as_str());
+            al.push(']');
+            if a.is_local {
+                al.push_str(" [local]");
+            }
+            al.push(' ');
+            al.push_str(a.id.as_str());
+            al.push_str(" group=");
+            if a.group_id.len() == 0 {
+                al.push_str("<all>");
+            } else {
+                al.push_str(a.group_id.as_str());
+            }
+            al.push(' ');
+            al.push_str(a.permissions.as_str());
+            al.push_str(" (");
+            al.push_str(a.path.as_str());
+            al.push(':');
+            let aln = str_util.usize_to_string(a.line);
+            al.push_str(aln.as_str());
+            al.push(')');
+            lines.push(al);
+        }
+    }
+
+    str_util.join_strings(&lines, "\n")
+}

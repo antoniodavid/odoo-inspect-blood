@@ -1,0 +1,1237 @@
+// `actions` subcommand (Slice 13).
+//
+// Mirrors Rust `src/actions_cmd.rs`:
+// Inventories menus (with full breadcrumbs), `ir.actions.act_window`,
+// `ir.actions.report`, `ir.actions.server`, `ir.actions.client`, and legacy
+// `<act_window>`, `<report>`, `<menuitem>` tags.
+
+mod effects;
+mod graph;
+mod json;
+mod posix;
+mod str_util;
+mod xml_index;
+mod xml_parser;
+
+pub struct ActWindowInfo {
+    pub xmlid: String,
+    pub mod_name: String,
+    pub is_local: bool,
+    pub path: String,
+    pub file: String,
+    pub line: usize,
+    pub name: Option<String>,
+    pub res_model: Option<String>,
+    pub binding_model: Option<String>,
+    pub view_mode: Option<String>,
+    pub view_id: Option<String>,
+    pub domain: Option<String>,
+    pub context: Option<String>,
+    pub target: Option<String>,
+    pub groups: Option<String>,
+}
+
+pub struct ReportActionInfo {
+    pub xmlid: String,
+    pub mod_name: String,
+    pub is_local: bool,
+    pub path: String,
+    pub file: String,
+    pub line: usize,
+    pub name: Option<String>,
+    pub model: Option<String>,
+    pub binding_model: Option<String>,
+    pub report_type: Option<String>,
+    pub report_name: Option<String>,
+    pub report_file: Option<String>,
+    pub print_report_name: Option<String>,
+}
+
+pub struct ServerActionInfo {
+    pub xmlid: String,
+    pub mod_name: String,
+    pub is_local: bool,
+    pub path: String,
+    pub file: String,
+    pub line: usize,
+    pub name: Option<String>,
+    pub model_ref: Option<String>,
+    pub binding_model: Option<String>,
+    pub state: Option<String>,
+    pub code_snippet: Option<String>,
+}
+
+pub struct ClientActionInfo {
+    pub xmlid: String,
+    pub mod_name: String,
+    pub is_local: bool,
+    pub path: String,
+    pub file: String,
+    pub line: usize,
+    pub name: Option<String>,
+    pub tag: Option<String>,
+    pub target: Option<String>,
+    pub context: Option<String>,
+}
+
+pub struct MenuEntryInfo {
+    pub xmlid: String,
+    pub mod_name: String,
+    pub is_local: bool,
+    pub path: String,
+    pub file: String,
+    pub line: usize,
+    pub name: Option<String>,
+    pub parent: Option<String>,
+    pub action: Option<String>,
+    pub sequence: Option<i32>,
+    pub groups: Option<String>,
+    pub breadcrumb: Vec<String>,
+}
+
+pub struct ActionsReport {
+    pub model: String,
+    pub scope_module: Option<String>,
+    pub only_local: bool,
+    pub modules_scanned: usize,
+    pub act_windows: Vec<ActWindowInfo>,
+    pub reports: Vec<ReportActionInfo>,
+    pub server_actions: Vec<ServerActionInfo>,
+    pub client_actions: Vec<ClientActionInfo>,
+    pub menus: Vec<MenuEntryInfo>,
+}
+
+struct MenuNodeLookup {
+    xmlid: String,
+    name: Option<String>,
+    parent: Option<String>,
+}
+
+fn matches_model_ref(opt_val: &Option<String>, model: &str, suffix: &str) -> bool {
+    let r = match opt_val {
+        &Option.Some(ref s) => str_util.trim_str(s.as_str()),
+        &Option.None => return false,
+    };
+    if r.len() == 0 {
+        return false;
+    }
+    let mut dot_suf = str_util.make_string(".");
+    dot_suf.push_str(suffix);
+    let rs = r.as_str();
+    str_eq(rs, model) || str_eq(rs, suffix) || str_util.ends_with_str(rs, dot_suf.as_str())
+}
+
+fn field_norm_text(doc: &xml_parser.XmlDoc, cid: usize) -> Option<String> {
+    match xml_parser.node_text(doc, cid) {
+        Option.Some(t) => {
+            let norm = str_util.normalize_whitespace(t.as_str());
+            if norm.len() > 0 { Option.Some(norm) } else { Option.None }
+        }
+        Option.None => Option.None,
+    }
+}
+
+fn truncate_snippet(s: &str, max_bytes: usize) -> String {
+    let single = str_util.normalize_whitespace(s);
+    if single.as_bytes().len() <= max_bytes {
+        single
+    } else {
+        let mut head = str_util.slice_str(single.as_str(), 0, max_bytes);
+        head.push_str("...");
+        head
+    }
+}
+
+fn attr_nonempty(doc: &xml_parser.XmlDoc, nid: usize, name: &str) -> Option<String> {
+    match xml_parser.attr(doc, nid, name) {
+        Option.Some(v) => {
+            let t = str_util.trim_str(v.as_str());
+            if t.len() > 0 { Option.Some(t) } else { Option.None }
+        }
+        Option.None => Option.None,
+    }
+}
+
+fn opt_eq_str(opt: &Option<String>, target: &str) -> bool {
+    match opt {
+        &Option.Some(ref s) => str_eq(s.as_str(), target),
+        &Option.None => false,
+    }
+}
+
+fn opt_contains_str(opt: &Option<String>, needle: &str) -> bool {
+    match opt {
+        &Option.Some(ref s) => str_util.contains_str(s.as_str(), needle),
+        &Option.None => false,
+    }
+}
+
+fn scan_module_actions(
+    g: &graph.ModuleGraph,
+    mod_name: &str,
+    model: &str,
+    model_xml_suffix: &str,
+    act_windows: &mut Vec<ActWindowInfo>,
+    reports: &mut Vec<ReportActionInfo>,
+    server_actions: &mut Vec<ServerActionInfo>,
+    client_actions: &mut Vec<ClientActionInfo>,
+    all_menus: &mut Vec<MenuEntryInfo>,
+) / {effects.ReadOnlyAudit} {
+    let midx = match graph.find_module_idx(&g.modules, mod_name) {
+        Option.Some(idx) => idx,
+        Option.None => { return; }
+    };
+    let info = &g.modules[midx];
+    let is_local = info.is_local;
+
+    let mut rels: Vec<String> = Vec.new();
+    for i in 0usize..info.manifest.data.len() { rels.push(str_util.clone_string(&info.manifest.data[i])); }
+    for i in 0usize..info.manifest.demo.len() { rels.push(str_util.clone_string(&info.manifest.demo[i])); }
+
+    for ri in 0usize..rels.len() {
+        let rel = rels[ri].as_str();
+        if !str_util.ends_with_str(rel, ".xml") {
+            continue;
+        }
+        let full = str_util.path_join(info.path.as_str(), rel);
+        let text = match posix.read_file_to_string(full.as_str()) {
+            Option.Some(t) => t,
+            Option.None => continue,
+        };
+        let ts = text.as_str();
+        if !(str_util.contains_str(ts, "ir.actions.")
+            || str_util.contains_str(ts, "<menuitem")
+            || str_util.contains_str(ts, "<report")
+            || str_util.contains_str(ts, "<act_window")
+            || str_util.contains_str(ts, "ir.ui.menu"))
+        {
+            continue;
+        }
+        let doc = match xml_parser.parse_xml(ts) {
+            Result.Ok(d) => d,
+            Result.Err(_) => continue,
+        };
+        let canon_path = graph.resolve_file_path(g, mod_name, rel);
+        let elems = xml_parser.all_elements(&doc);
+
+        for ei in 0usize..elems.len() {
+            let nid = elems[ei];
+            let tag = doc.nodes[nid].tag.as_str();
+            let line = doc.nodes[nid].line;
+
+            if str_eq(tag, "record") {
+                let raw_id = match xml_parser.attr(&doc, nid, "id") {
+                    Option.Some(v) => str_util.trim_str(v.as_str()),
+                    Option.None => String.new(),
+                };
+                if raw_id.len() == 0 {
+                    continue;
+                }
+                let xmlid = xml_index.qualify_id(mod_name, raw_id.as_str());
+                let rec_model = match xml_parser.attr(&doc, nid, "model") {
+                    Option.Some(v) => str_util.trim_str(v.as_str()),
+                    Option.None => String.new(),
+                };
+                let rm = rec_model.as_str();
+
+                if str_eq(rm, "ir.actions.act_window") {
+                    let mut name: Option<String> = Option.None;
+                    let mut res_model: Option<String> = Option.None;
+                    let mut binding_model: Option<String> = Option.None;
+                    let mut view_mode: Option<String> = Option.None;
+                    let mut view_id: Option<String> = Option.None;
+                    let mut domain: Option<String> = Option.None;
+                    let mut context: Option<String> = Option.None;
+                    let mut target: Option<String> = Option.None;
+                    let mut groups: Option<String> = Option.None;
+
+                    let children = &doc.nodes[nid].children;
+                    for ci in 0usize..children.len() {
+                        let cid = children[ci];
+                        if !doc.nodes[cid].is_elem || !str_eq(doc.nodes[cid].tag.as_str(), "field") { continue; }
+                        let fname = match xml_parser.attr(&doc, cid, "name") { Option.Some(v) => v, Option.None => String.new() };
+                        let fs = fname.as_str();
+                        if str_eq(fs, "name") { name = field_norm_text(&doc, cid); }
+                        else if str_eq(fs, "res_model") { res_model = field_norm_text(&doc, cid); }
+                        else if str_eq(fs, "binding_model_id") {
+                            match xml_parser.attr(&doc, cid, "ref") {
+                                Option.Some(r) => { binding_model = Option.Some(xml_index.qualify_id(mod_name, str_util.trim_str(r.as_str()).as_str())); }
+                                Option.None => {}
+                            }
+                        } else if str_eq(fs, "view_mode") { view_mode = field_norm_text(&doc, cid); }
+                        else if str_eq(fs, "view_id") {
+                            match xml_parser.attr(&doc, cid, "ref") {
+                                Option.Some(r) => { view_id = Option.Some(xml_index.qualify_id(mod_name, str_util.trim_str(r.as_str()).as_str())); }
+                                Option.None => {}
+                            }
+                        } else if str_eq(fs, "domain") { domain = field_norm_text(&doc, cid); }
+                        else if str_eq(fs, "context") { context = field_norm_text(&doc, cid); }
+                        else if str_eq(fs, "target") { target = field_norm_text(&doc, cid); }
+                        else if str_eq(fs, "groups_id") || str_eq(fs, "group_ids") {
+                            groups = match xml_parser.attr(&doc, cid, "eval") {
+                                Option.Some(ev) => Option.Some(ev),
+                                Option.None => xml_parser.attr(&doc, cid, "ref"),
+                            };
+                        }
+                    }
+
+                    if opt_eq_str(&res_model, model) || matches_model_ref(&binding_model, model, model_xml_suffix) {
+                        act_windows.push(ActWindowInfo {
+                            xmlid,
+                            mod_name: str_util.make_string(mod_name),
+                            is_local,
+                            path: str_util.clone_string(&canon_path),
+                            file: str_util.make_string(rel),
+                            line,
+                            name,
+                            res_model,
+                            binding_model,
+                            view_mode,
+                            view_id,
+                            domain,
+                            context,
+                            target,
+                            groups,
+                        });
+                    }
+                } else if str_eq(rm, "ir.actions.report") {
+                    let mut name: Option<String> = Option.None;
+                    let mut rep_model: Option<String> = Option.None;
+                    let mut binding_model: Option<String> = Option.None;
+                    let mut report_type: Option<String> = Option.None;
+                    let mut report_name: Option<String> = Option.None;
+                    let mut report_file: Option<String> = Option.None;
+                    let mut print_report_name: Option<String> = Option.None;
+
+                    let children = &doc.nodes[nid].children;
+                    for ci in 0usize..children.len() {
+                        let cid = children[ci];
+                        if !doc.nodes[cid].is_elem || !str_eq(doc.nodes[cid].tag.as_str(), "field") { continue; }
+                        let fname = match xml_parser.attr(&doc, cid, "name") { Option.Some(v) => v, Option.None => String.new() };
+                        let fs = fname.as_str();
+                        if str_eq(fs, "name") { name = field_norm_text(&doc, cid); }
+                        else if str_eq(fs, "model") { rep_model = field_norm_text(&doc, cid); }
+                        else if str_eq(fs, "binding_model_id") {
+                            match xml_parser.attr(&doc, cid, "ref") {
+                                Option.Some(r) => { binding_model = Option.Some(xml_index.qualify_id(mod_name, str_util.trim_str(r.as_str()).as_str())); }
+                                Option.None => {}
+                            }
+                        } else if str_eq(fs, "report_type") { report_type = field_norm_text(&doc, cid); }
+                        else if str_eq(fs, "report_name") { report_name = field_norm_text(&doc, cid); }
+                        else if str_eq(fs, "report_file") { report_file = field_norm_text(&doc, cid); }
+                        else if str_eq(fs, "print_report_name") { print_report_name = field_norm_text(&doc, cid); }
+                    }
+
+                    if opt_eq_str(&rep_model, model) || matches_model_ref(&binding_model, model, model_xml_suffix) {
+                        reports.push(ReportActionInfo {
+                            xmlid,
+                            mod_name: str_util.make_string(mod_name),
+                            is_local,
+                            path: str_util.clone_string(&canon_path),
+                            file: str_util.make_string(rel),
+                            line,
+                            name,
+                            model: rep_model,
+                            binding_model,
+                            report_type,
+                            report_name,
+                            report_file,
+                            print_report_name,
+                        });
+                    }
+                } else if str_eq(rm, "ir.actions.server") {
+                    let mut name: Option<String> = Option.None;
+                    let mut model_ref: Option<String> = Option.None;
+                    let mut binding_model: Option<String> = Option.None;
+                    let mut state: Option<String> = Option.None;
+                    let mut code_snippet: Option<String> = Option.None;
+
+                    let children = &doc.nodes[nid].children;
+                    for ci in 0usize..children.len() {
+                        let cid = children[ci];
+                        if !doc.nodes[cid].is_elem || !str_eq(doc.nodes[cid].tag.as_str(), "field") { continue; }
+                        let fname = match xml_parser.attr(&doc, cid, "name") { Option.Some(v) => v, Option.None => String.new() };
+                        let fs = fname.as_str();
+                        if str_eq(fs, "name") { name = field_norm_text(&doc, cid); }
+                        else if str_eq(fs, "model_id") {
+                            match xml_parser.attr(&doc, cid, "ref") {
+                                Option.Some(r) => { model_ref = Option.Some(xml_index.qualify_id(mod_name, str_util.trim_str(r.as_str()).as_str())); }
+                                Option.None => {}
+                            }
+                        } else if str_eq(fs, "binding_model_id") {
+                            match xml_parser.attr(&doc, cid, "ref") {
+                                Option.Some(r) => { binding_model = Option.Some(xml_index.qualify_id(mod_name, str_util.trim_str(r.as_str()).as_str())); }
+                                Option.None => {}
+                            }
+                        } else if str_eq(fs, "state") { state = field_norm_text(&doc, cid); }
+                        else if str_eq(fs, "code") {
+                            match xml_parser.node_text(&doc, cid) {
+                                Option.Some(t) => {
+                                    let snip = truncate_snippet(t.as_str(), 120);
+                                    if snip.len() > 0 { code_snippet = Option.Some(snip); }
+                                }
+                                Option.None => {}
+                            }
+                        }
+                    }
+
+                    if matches_model_ref(&model_ref, model, model_xml_suffix) || matches_model_ref(&binding_model, model, model_xml_suffix) {
+                        server_actions.push(ServerActionInfo {
+                            xmlid,
+                            mod_name: str_util.make_string(mod_name),
+                            is_local,
+                            path: str_util.clone_string(&canon_path),
+                            file: str_util.make_string(rel),
+                            line,
+                            name,
+                            model_ref,
+                            binding_model,
+                            state,
+                            code_snippet,
+                        });
+                    }
+                } else if str_eq(rm, "ir.actions.client") {
+                    let mut name: Option<String> = Option.None;
+                    let mut client_tag: Option<String> = Option.None;
+                    let mut target: Option<String> = Option.None;
+                    let mut context: Option<String> = Option.None;
+                    let mut params: Option<String> = Option.None;
+                    let mut binding_model: Option<String> = Option.None;
+
+                    let children = &doc.nodes[nid].children;
+                    for ci in 0usize..children.len() {
+                        let cid = children[ci];
+                        if !doc.nodes[cid].is_elem || !str_eq(doc.nodes[cid].tag.as_str(), "field") { continue; }
+                        let fname = match xml_parser.attr(&doc, cid, "name") { Option.Some(v) => v, Option.None => String.new() };
+                        let fs = fname.as_str();
+                        if str_eq(fs, "name") { name = field_norm_text(&doc, cid); }
+                        else if str_eq(fs, "tag") { client_tag = field_norm_text(&doc, cid); }
+                        else if str_eq(fs, "target") { target = field_norm_text(&doc, cid); }
+                        else if str_eq(fs, "context") { context = field_norm_text(&doc, cid); }
+                        else if str_eq(fs, "params") {
+                            params = match xml_parser.attr(&doc, cid, "eval") {
+                                Option.Some(ev) => Option.Some(ev),
+                                Option.None => field_norm_text(&doc, cid),
+                            };
+                        } else if str_eq(fs, "binding_model_id") {
+                            match xml_parser.attr(&doc, cid, "ref") {
+                                Option.Some(r) => { binding_model = Option.Some(xml_index.qualify_id(mod_name, str_util.trim_str(r.as_str()).as_str())); }
+                                Option.None => {}
+                            }
+                        }
+                    }
+
+                    if matches_model_ref(&binding_model, model, model_xml_suffix)
+                        || opt_contains_str(&context, model)
+                        || opt_contains_str(&params, model)
+                    {
+                        client_actions.push(ClientActionInfo {
+                            xmlid,
+                            mod_name: str_util.make_string(mod_name),
+                            is_local,
+                            path: str_util.clone_string(&canon_path),
+                            file: str_util.make_string(rel),
+                            line,
+                            name,
+                            tag: client_tag,
+                            target,
+                            context,
+                        });
+                    }
+                } else if str_eq(rm, "ir.ui.menu") {
+                    let mut name: Option<String> = Option.None;
+                    let mut parent: Option<String> = Option.None;
+                    let mut action: Option<String> = Option.None;
+                    let mut sequence: Option<i32> = Option.None;
+                    let mut groups: Option<String> = Option.None;
+
+                    let children = &doc.nodes[nid].children;
+                    for ci in 0usize..children.len() {
+                        let cid = children[ci];
+                        if !doc.nodes[cid].is_elem || !str_eq(doc.nodes[cid].tag.as_str(), "field") { continue; }
+                        let fname = match xml_parser.attr(&doc, cid, "name") { Option.Some(v) => v, Option.None => String.new() };
+                        let fs = fname.as_str();
+                        if str_eq(fs, "name") { name = field_norm_text(&doc, cid); }
+                        else if str_eq(fs, "parent_id") {
+                            match xml_parser.attr(&doc, cid, "ref") {
+                                Option.Some(r) => { parent = Option.Some(xml_index.qualify_id(mod_name, str_util.trim_str(r.as_str()).as_str())); }
+                                Option.None => {}
+                            }
+                        } else if str_eq(fs, "action") {
+                            match xml_parser.attr(&doc, cid, "ref") {
+                                Option.Some(r) => { action = Option.Some(xml_index.qualify_id(mod_name, str_util.trim_str(r.as_str()).as_str())); }
+                                Option.None => {}
+                            }
+                        } else if str_eq(fs, "sequence") {
+                            let s_opt = match xml_parser.attr(&doc, cid, "eval") {
+                                Option.Some(ev) => Option.Some(ev),
+                                Option.None => xml_parser.node_text(&doc, cid),
+                            };
+                            match s_opt {
+                                Option.Some(sv) => { sequence = str_util.parse_i32(sv.as_str()); }
+                                Option.None => {}
+                            }
+                        } else if str_eq(fs, "groups_id") || str_eq(fs, "group_ids") {
+                            groups = match xml_parser.attr(&doc, cid, "eval") {
+                                Option.Some(ev) => Option.Some(ev),
+                                Option.None => xml_parser.attr(&doc, cid, "ref"),
+                            };
+                        }
+                    }
+
+                    all_menus.push(MenuEntryInfo {
+                        xmlid,
+                        mod_name: str_util.make_string(mod_name),
+                        is_local,
+                        path: str_util.clone_string(&canon_path),
+                        file: str_util.make_string(rel),
+                        line,
+                        name,
+                        parent,
+                        action,
+                        sequence,
+                        groups,
+                        breadcrumb: Vec.new(),
+                    });
+                }
+            } else if str_eq(tag, "act_window") {
+                let raw_id = match xml_parser.attr(&doc, nid, "id") { Option.Some(v) => str_util.trim_str(v.as_str()), Option.None => String.new() };
+                let res_model = attr_nonempty(&doc, nid, "res_model");
+                if raw_id.len() > 0 && opt_eq_str(&res_model, model) {
+                    let view_id = match xml_parser.attr(&doc, nid, "view_id") {
+                        Option.Some(r) => Option.Some(xml_index.qualify_id(mod_name, str_util.trim_str(r.as_str()).as_str())),
+                        Option.None => Option.None,
+                    };
+                    act_windows.push(ActWindowInfo {
+                        xmlid: xml_index.qualify_id(mod_name, raw_id.as_str()),
+                        mod_name: str_util.make_string(mod_name),
+                        is_local,
+                        path: str_util.clone_string(&canon_path),
+                        file: str_util.make_string(rel),
+                        line,
+                        name: xml_parser.attr(&doc, nid, "name"),
+                        res_model,
+                        binding_model: Option.None,
+                        view_mode: xml_parser.attr(&doc, nid, "view_mode"),
+                        view_id,
+                        domain: xml_parser.attr(&doc, nid, "domain"),
+                        context: xml_parser.attr(&doc, nid, "context"),
+                        target: xml_parser.attr(&doc, nid, "target"),
+                        groups: xml_parser.attr(&doc, nid, "groups"),
+                    });
+                }
+            } else if str_eq(tag, "report") {
+                let raw_id = match xml_parser.attr(&doc, nid, "id") { Option.Some(v) => str_util.trim_str(v.as_str()), Option.None => String.new() };
+                let rep_model = attr_nonempty(&doc, nid, "model");
+                if raw_id.len() > 0 && opt_eq_str(&rep_model, model) {
+                    reports.push(ReportActionInfo {
+                        xmlid: xml_index.qualify_id(mod_name, raw_id.as_str()),
+                        mod_name: str_util.make_string(mod_name),
+                        is_local,
+                        path: str_util.clone_string(&canon_path),
+                        file: str_util.make_string(rel),
+                        line,
+                        name: xml_parser.attr(&doc, nid, "string"),
+                        model: rep_model,
+                        binding_model: Option.None,
+                        report_type: xml_parser.attr(&doc, nid, "report_type"),
+                        report_name: xml_parser.attr(&doc, nid, "name"),
+                        report_file: xml_parser.attr(&doc, nid, "file"),
+                        print_report_name: xml_parser.attr(&doc, nid, "print_report_name"),
+                    });
+                }
+            } else if str_eq(tag, "menuitem") {
+                let raw_id = match xml_parser.attr(&doc, nid, "id") { Option.Some(v) => str_util.trim_str(v.as_str()), Option.None => String.new() };
+                if raw_id.len() == 0 { continue; }
+                let xmlid = xml_index.qualify_id(mod_name, raw_id.as_str());
+                let parent = match attr_nonempty(&doc, nid, "parent") {
+                    Option.Some(r) => Option.Some(xml_index.qualify_id(mod_name, r.as_str())),
+                    Option.None => Option.None,
+                };
+                let action = match attr_nonempty(&doc, nid, "action") {
+                    Option.Some(r) => Option.Some(xml_index.qualify_id(mod_name, r.as_str())),
+                    Option.None => Option.None,
+                };
+                let sequence = match xml_parser.attr(&doc, nid, "sequence") {
+                    Option.Some(sv) => str_util.parse_i32(sv.as_str()),
+                    Option.None => Option.None,
+                };
+                let groups = attr_nonempty(&doc, nid, "groups");
+                all_menus.push(MenuEntryInfo {
+                    xmlid,
+                    mod_name: str_util.make_string(mod_name),
+                    is_local,
+                    path: str_util.clone_string(&canon_path),
+                    file: str_util.make_string(rel),
+                    line,
+                    name: xml_parser.attr(&doc, nid, "name"),
+                    parent,
+                    action,
+                    sequence,
+                    groups,
+                    breadcrumb: Vec.new(),
+                });
+            }
+        }
+    }
+}
+
+fn find_menu_lookup(lookup: &Vec<MenuNodeLookup>, xmlid: &str) -> Option<usize> {
+    let mut found: Option<usize> = Option.None;
+    for i in 0usize..lookup.len() {
+        if str_eq(lookup[i].xmlid.as_str(), xmlid) {
+            found = Option.Some(i);
+        }
+    }
+    found
+}
+
+fn build_breadcrumb(menu_id: &str, lookup: &Vec<MenuNodeLookup>) -> Vec<String> {
+    let mut rev_parts: Vec<String> = Vec.new();
+    let mut seen: Vec<String> = Vec.new();
+    let mut cur: Option<String> = Option.Some(str_util.make_string(menu_id));
+    let mut walking = true;
+    while walking {
+        match cur {
+            Option.Some(id) => {
+                if str_util.vec_contains_str(&seen, id.as_str()) {
+                    walking = false;
+                    cur = Option.None;
+                } else {
+                    seen.push(str_util.clone_string(&id));
+                    match find_menu_lookup(lookup, id.as_str()) {
+                        Option.Some(idx) => {
+                            let label = match &lookup[idx].name {
+                                &Option.Some(ref n) => str_util.clone_string(n),
+                                &Option.None => str_util.clone_string(&id),
+                            };
+                            rev_parts.push(label);
+                            cur = str_util.clone_opt_string(&lookup[idx].parent);
+                        }
+                        Option.None => {
+                            walking = false;
+                            cur = Option.None;
+                        }
+                    }
+                }
+            }
+            Option.None => { walking = false; }
+        }
+    }
+    let mut out: Vec<String> = Vec.new();
+    let mut i = rev_parts.len();
+    while i > 0 {
+        i -= 1;
+        out.push(str_util.clone_string(&rev_parts[i]));
+    }
+    out
+}
+
+fn cmp_mfl(g: &graph.ModuleGraph, ma: &str, fa: &str, la: usize, mb: &str, fb: &str, lb: usize) -> i32 {
+    let ra = graph.order_index_of(g, ma);
+    let rb = graph.order_index_of(g, mb);
+    if ra < rb { return -1; }
+    if ra > rb { return 1; }
+    let fc = str_util.cmp_str(fa, fb);
+    if fc != 0 { return fc; }
+    if la < lb { return -1; }
+    if la > lb { return 1; }
+    0
+}
+
+fn clone_act_window(a: &ActWindowInfo) -> ActWindowInfo {
+    ActWindowInfo {
+        xmlid: str_util.clone_string(&a.xmlid),
+        mod_name: str_util.clone_string(&a.mod_name),
+        is_local: a.is_local,
+        path: str_util.clone_string(&a.path),
+        file: str_util.clone_string(&a.file),
+        line: a.line,
+        name: str_util.clone_opt_string(&a.name),
+        res_model: str_util.clone_opt_string(&a.res_model),
+        binding_model: str_util.clone_opt_string(&a.binding_model),
+        view_mode: str_util.clone_opt_string(&a.view_mode),
+        view_id: str_util.clone_opt_string(&a.view_id),
+        domain: str_util.clone_opt_string(&a.domain),
+        context: str_util.clone_opt_string(&a.context),
+        target: str_util.clone_opt_string(&a.target),
+        groups: str_util.clone_opt_string(&a.groups),
+    }
+}
+
+fn clone_report_act(a: &ReportActionInfo) -> ReportActionInfo {
+    ReportActionInfo {
+        xmlid: str_util.clone_string(&a.xmlid),
+        mod_name: str_util.clone_string(&a.mod_name),
+        is_local: a.is_local,
+        path: str_util.clone_string(&a.path),
+        file: str_util.clone_string(&a.file),
+        line: a.line,
+        name: str_util.clone_opt_string(&a.name),
+        model: str_util.clone_opt_string(&a.model),
+        binding_model: str_util.clone_opt_string(&a.binding_model),
+        report_type: str_util.clone_opt_string(&a.report_type),
+        report_name: str_util.clone_opt_string(&a.report_name),
+        report_file: str_util.clone_opt_string(&a.report_file),
+        print_report_name: str_util.clone_opt_string(&a.print_report_name),
+    }
+}
+
+fn clone_server_act(a: &ServerActionInfo) -> ServerActionInfo {
+    ServerActionInfo {
+        xmlid: str_util.clone_string(&a.xmlid),
+        mod_name: str_util.clone_string(&a.mod_name),
+        is_local: a.is_local,
+        path: str_util.clone_string(&a.path),
+        file: str_util.clone_string(&a.file),
+        line: a.line,
+        name: str_util.clone_opt_string(&a.name),
+        model_ref: str_util.clone_opt_string(&a.model_ref),
+        binding_model: str_util.clone_opt_string(&a.binding_model),
+        state: str_util.clone_opt_string(&a.state),
+        code_snippet: str_util.clone_opt_string(&a.code_snippet),
+    }
+}
+
+fn clone_client_act(a: &ClientActionInfo) -> ClientActionInfo {
+    ClientActionInfo {
+        xmlid: str_util.clone_string(&a.xmlid),
+        mod_name: str_util.clone_string(&a.mod_name),
+        is_local: a.is_local,
+        path: str_util.clone_string(&a.path),
+        file: str_util.clone_string(&a.file),
+        line: a.line,
+        name: str_util.clone_opt_string(&a.name),
+        tag: str_util.clone_opt_string(&a.tag),
+        target: str_util.clone_opt_string(&a.target),
+        context: str_util.clone_opt_string(&a.context),
+    }
+}
+
+fn clone_menu(m: &MenuEntryInfo) -> MenuEntryInfo {
+    MenuEntryInfo {
+        xmlid: str_util.clone_string(&m.xmlid),
+        mod_name: str_util.clone_string(&m.mod_name),
+        is_local: m.is_local,
+        path: str_util.clone_string(&m.path),
+        file: str_util.clone_string(&m.file),
+        line: m.line,
+        name: str_util.clone_opt_string(&m.name),
+        parent: str_util.clone_opt_string(&m.parent),
+        action: str_util.clone_opt_string(&m.action),
+        sequence: m.sequence,
+        groups: str_util.clone_opt_string(&m.groups),
+        breadcrumb: str_util.clone_vec_string(&m.breadcrumb),
+    }
+}
+
+pub fn inspect_actions(
+    g: &graph.ModuleGraph,
+    model: &str,
+    scope_module: &Option<String>,
+    only_local: bool,
+) -> Result<ActionsReport, String> / {effects.ReadOnlyAudit} {
+    let module_names = match graph.scope_module_names(g, scope_module) {
+        Result.Ok(ns) => ns,
+        Result.Err(e) => return Result.Err(e),
+    };
+
+    let mut model_xml_suffix = str_util.make_string("model_");
+    let u = str_util.replace_byte(model, 46, 95);
+    model_xml_suffix.push_str(u.as_str());
+
+    let mut act_windows: Vec<ActWindowInfo> = Vec.new();
+    let mut reports: Vec<ReportActionInfo> = Vec.new();
+    let mut server_actions: Vec<ServerActionInfo> = Vec.new();
+    let mut client_actions: Vec<ClientActionInfo> = Vec.new();
+    let mut all_menus: Vec<MenuEntryInfo> = Vec.new();
+
+    for i in 0usize..module_names.len() {
+        scan_module_actions(
+            g,
+            module_names[i].as_str(),
+            model,
+            model_xml_suffix.as_str(),
+            &mut act_windows,
+            &mut reports,
+            &mut server_actions,
+            &mut client_actions,
+            &mut all_menus,
+        );
+    }
+
+    let mut menu_lookup: Vec<MenuNodeLookup> = Vec.new();
+    for i in 0usize..all_menus.len() {
+        menu_lookup.push(MenuNodeLookup {
+            xmlid: str_util.clone_string(&all_menus[i].xmlid),
+            name: str_util.clone_opt_string(&all_menus[i].name),
+            parent: str_util.clone_opt_string(&all_menus[i].parent),
+        });
+    }
+
+    let mut action_ids: Vec<String> = Vec.new();
+    for i in 0usize..act_windows.len() { str_util.vec_push_unique(&mut action_ids, str_util.clone_string(&act_windows[i].xmlid)); }
+    for i in 0usize..reports.len() { str_util.vec_push_unique(&mut action_ids, str_util.clone_string(&reports[i].xmlid)); }
+    for i in 0usize..server_actions.len() { str_util.vec_push_unique(&mut action_ids, str_util.clone_string(&server_actions[i].xmlid)); }
+    for i in 0usize..client_actions.len() { str_util.vec_push_unique(&mut action_ids, str_util.clone_string(&client_actions[i].xmlid)); }
+
+    let mut menus: Vec<MenuEntryInfo> = Vec.new();
+    for i in 0usize..all_menus.len() {
+        let matches = match &all_menus[i].action {
+            &Option.Some(ref act) => str_util.vec_contains_str(&action_ids, act.as_str()),
+            &Option.None => false,
+        };
+        if matches {
+            let mut m = clone_menu(&all_menus[i]);
+            m.breadcrumb = build_breadcrumb(m.xmlid.as_str(), &menu_lookup);
+            menus.push(m);
+        }
+    }
+
+    if only_local {
+        let mut kept_menus: Vec<MenuEntryInfo> = Vec.new();
+        let mut kept_menu_actions: Vec<String> = Vec.new();
+        for i in 0usize..menus.len() {
+            if menus[i].is_local {
+                match &menus[i].action {
+                    &Option.Some(ref a) => str_util.vec_push_unique(&mut kept_menu_actions, str_util.clone_string(a)),
+                    &Option.None => {}
+                }
+                kept_menus.push(clone_menu(&menus[i]));
+            }
+        }
+        menus = kept_menus;
+
+        let mut kw: Vec<ActWindowInfo> = Vec.new();
+        for i in 0usize..act_windows.len() {
+            if act_windows[i].is_local || str_util.vec_contains_str(&kept_menu_actions, act_windows[i].xmlid.as_str()) {
+                kw.push(clone_act_window(&act_windows[i]));
+            }
+        }
+        act_windows = kw;
+
+        let mut kr: Vec<ReportActionInfo> = Vec.new();
+        for i in 0usize..reports.len() {
+            if reports[i].is_local || str_util.vec_contains_str(&kept_menu_actions, reports[i].xmlid.as_str()) {
+                kr.push(clone_report_act(&reports[i]));
+            }
+        }
+        reports = kr;
+
+        let mut ks: Vec<ServerActionInfo> = Vec.new();
+        for i in 0usize..server_actions.len() {
+            if server_actions[i].is_local || str_util.vec_contains_str(&kept_menu_actions, server_actions[i].xmlid.as_str()) {
+                ks.push(clone_server_act(&server_actions[i]));
+            }
+        }
+        server_actions = ks;
+
+        let mut kc: Vec<ClientActionInfo> = Vec.new();
+        for i in 0usize..client_actions.len() {
+            if client_actions[i].is_local || str_util.vec_contains_str(&kept_menu_actions, client_actions[i].xmlid.as_str()) {
+                kc.push(clone_client_act(&client_actions[i]));
+            }
+        }
+        client_actions = kc;
+    }
+
+    // Deterministic sorts
+    sort_act_windows(g, &mut act_windows);
+    sort_report_acts(g, &mut reports);
+    sort_server_acts(g, &mut server_actions);
+    sort_client_acts(g, &mut client_actions);
+    sort_menus(g, &mut menus);
+
+    Result.Ok(ActionsReport {
+        model: str_util.make_string(model),
+        scope_module: str_util.clone_opt_string(scope_module),
+        only_local,
+        modules_scanned: module_names.len(),
+        act_windows,
+        reports,
+        server_actions,
+        client_actions,
+        menus,
+    })
+}
+
+fn sort_act_windows(g: &graph.ModuleGraph, items: &mut Vec<ActWindowInfo>) {
+    let n = items.len();
+    if n <= 1 { return; }
+    let mut gap = n / 2;
+    while gap > 0 {
+        let mut i = gap;
+        while i < n {
+            let temp = clone_act_window(&items[i]);
+            let mut j = i;
+            while j >= gap && cmp_mfl(g, items[j - gap].mod_name.as_str(), items[j - gap].file.as_str(), items[j - gap].line, temp.mod_name.as_str(), temp.file.as_str(), temp.line) > 0 {
+                items[j] = clone_act_window(&items[j - gap]);
+                j -= gap;
+            }
+            items[j] = temp;
+            i += 1;
+        }
+        gap /= 2;
+    }
+}
+
+fn sort_report_acts(g: &graph.ModuleGraph, items: &mut Vec<ReportActionInfo>) {
+    let n = items.len();
+    if n <= 1 { return; }
+    let mut gap = n / 2;
+    while gap > 0 {
+        let mut i = gap;
+        while i < n {
+            let temp = clone_report_act(&items[i]);
+            let mut j = i;
+            while j >= gap && cmp_mfl(g, items[j - gap].mod_name.as_str(), items[j - gap].file.as_str(), items[j - gap].line, temp.mod_name.as_str(), temp.file.as_str(), temp.line) > 0 {
+                items[j] = clone_report_act(&items[j - gap]);
+                j -= gap;
+            }
+            items[j] = temp;
+            i += 1;
+        }
+        gap /= 2;
+    }
+}
+
+fn sort_server_acts(g: &graph.ModuleGraph, items: &mut Vec<ServerActionInfo>) {
+    let n = items.len();
+    if n <= 1 { return; }
+    let mut gap = n / 2;
+    while gap > 0 {
+        let mut i = gap;
+        while i < n {
+            let temp = clone_server_act(&items[i]);
+            let mut j = i;
+            while j >= gap && cmp_mfl(g, items[j - gap].mod_name.as_str(), items[j - gap].file.as_str(), items[j - gap].line, temp.mod_name.as_str(), temp.file.as_str(), temp.line) > 0 {
+                items[j] = clone_server_act(&items[j - gap]);
+                j -= gap;
+            }
+            items[j] = temp;
+            i += 1;
+        }
+        gap /= 2;
+    }
+}
+
+fn sort_client_acts(g: &graph.ModuleGraph, items: &mut Vec<ClientActionInfo>) {
+    let n = items.len();
+    if n <= 1 { return; }
+    let mut gap = n / 2;
+    while gap > 0 {
+        let mut i = gap;
+        while i < n {
+            let temp = clone_client_act(&items[i]);
+            let mut j = i;
+            while j >= gap && cmp_mfl(g, items[j - gap].mod_name.as_str(), items[j - gap].file.as_str(), items[j - gap].line, temp.mod_name.as_str(), temp.file.as_str(), temp.line) > 0 {
+                items[j] = clone_client_act(&items[j - gap]);
+                j -= gap;
+            }
+            items[j] = temp;
+            i += 1;
+        }
+        gap /= 2;
+    }
+}
+
+fn cmp_menu(g: &graph.ModuleGraph, a: &MenuEntryInfo, b: &MenuEntryInfo) -> i32 {
+    let sa = match a.sequence { Option.Some(v) => v, Option.None => 10 };
+    let sb = match b.sequence { Option.Some(v) => v, Option.None => 10 };
+    if sa < sb { return -1; }
+    if sa > sb { return 1; }
+    cmp_mfl(g, a.mod_name.as_str(), a.file.as_str(), a.line, b.mod_name.as_str(), b.file.as_str(), b.line)
+}
+
+fn sort_menus(g: &graph.ModuleGraph, items: &mut Vec<MenuEntryInfo>) {
+    let n = items.len();
+    if n <= 1 { return; }
+    let mut gap = n / 2;
+    while gap > 0 {
+        let mut i = gap;
+        while i < n {
+            let temp = clone_menu(&items[i]);
+            let mut j = i;
+            while j >= gap && cmp_menu(g, &items[j - gap], &temp) > 0 {
+                items[j] = clone_menu(&items[j - gap]);
+                j -= gap;
+            }
+            items[j] = temp;
+            i += 1;
+        }
+        gap /= 2;
+    }
+}
+
+// --- JSON & Text Renderers ---
+
+pub fn render_actions_json(r: &ActionsReport, pretty: bool) -> String {
+    let mut w = json.JsonWriter.new(pretty);
+    w.begin_object();
+    w.field_str("model", r.model.as_str());
+    w.field_opt_str("scope_module", &r.scope_module);
+    w.field_bool("only_local", r.only_local);
+    w.field_usize("modules_scanned", r.modules_scanned);
+
+    if r.act_windows.len() > 0 {
+        w.key("act_windows");
+        w.begin_array();
+        for i in 0usize..r.act_windows.len() {
+            let a = &r.act_windows[i];
+            w.array_begin_object();
+            w.field_str("xmlid", a.xmlid.as_str());
+            w.field_str("module", a.mod_name.as_str());
+            w.field_bool("is_local", a.is_local);
+            w.field_str("path", a.path.as_str());
+            w.field_str("file", a.file.as_str());
+            w.field_usize("line", a.line);
+            w.field_opt_str("name", &a.name);
+            w.field_opt_str("res_model", &a.res_model);
+            w.field_opt_str("binding_model", &a.binding_model);
+            w.field_opt_str("view_mode", &a.view_mode);
+            w.field_opt_str("view_id", &a.view_id);
+            w.field_opt_str("domain", &a.domain);
+            w.field_opt_str("context", &a.context);
+            w.field_opt_str("target", &a.target);
+            w.field_opt_str("groups", &a.groups);
+            w.end_object();
+        }
+        w.end_array();
+    }
+
+    if r.reports.len() > 0 {
+        w.key("reports");
+        w.begin_array();
+        for i in 0usize..r.reports.len() {
+            let a = &r.reports[i];
+            w.array_begin_object();
+            w.field_str("xmlid", a.xmlid.as_str());
+            w.field_str("module", a.mod_name.as_str());
+            w.field_bool("is_local", a.is_local);
+            w.field_str("path", a.path.as_str());
+            w.field_str("file", a.file.as_str());
+            w.field_usize("line", a.line);
+            w.field_opt_str("name", &a.name);
+            w.field_opt_str("model", &a.model);
+            w.field_opt_str("binding_model", &a.binding_model);
+            w.field_opt_str("report_type", &a.report_type);
+            w.field_opt_str("report_name", &a.report_name);
+            w.field_opt_str("report_file", &a.report_file);
+            w.field_opt_str("print_report_name", &a.print_report_name);
+            w.end_object();
+        }
+        w.end_array();
+    }
+
+    if r.server_actions.len() > 0 {
+        w.key("server_actions");
+        w.begin_array();
+        for i in 0usize..r.server_actions.len() {
+            let a = &r.server_actions[i];
+            w.array_begin_object();
+            w.field_str("xmlid", a.xmlid.as_str());
+            w.field_str("module", a.mod_name.as_str());
+            w.field_bool("is_local", a.is_local);
+            w.field_str("path", a.path.as_str());
+            w.field_str("file", a.file.as_str());
+            w.field_usize("line", a.line);
+            w.field_opt_str("name", &a.name);
+            w.field_opt_str("model_ref", &a.model_ref);
+            w.field_opt_str("binding_model", &a.binding_model);
+            w.field_opt_str("state", &a.state);
+            w.field_opt_str("code_snippet", &a.code_snippet);
+            w.end_object();
+        }
+        w.end_array();
+    }
+
+    if r.client_actions.len() > 0 {
+        w.key("client_actions");
+        w.begin_array();
+        for i in 0usize..r.client_actions.len() {
+            let a = &r.client_actions[i];
+            w.array_begin_object();
+            w.field_str("xmlid", a.xmlid.as_str());
+            w.field_str("module", a.mod_name.as_str());
+            w.field_bool("is_local", a.is_local);
+            w.field_str("path", a.path.as_str());
+            w.field_str("file", a.file.as_str());
+            w.field_usize("line", a.line);
+            w.field_opt_str("name", &a.name);
+            w.field_opt_str("tag", &a.tag);
+            w.field_opt_str("target", &a.target);
+            w.field_opt_str("context", &a.context);
+            w.end_object();
+        }
+        w.end_array();
+    }
+
+    if r.menus.len() > 0 {
+        w.key("menus");
+        w.begin_array();
+        for i in 0usize..r.menus.len() {
+            let m = &r.menus[i];
+            w.array_begin_object();
+            w.field_str("xmlid", m.xmlid.as_str());
+            w.field_str("module", m.mod_name.as_str());
+            w.field_bool("is_local", m.is_local);
+            w.field_str("path", m.path.as_str());
+            w.field_str("file", m.file.as_str());
+            w.field_usize("line", m.line);
+            w.field_opt_str("name", &m.name);
+            w.field_opt_str("parent", &m.parent);
+            w.field_opt_str("action", &m.action);
+            w.field_opt_i32("sequence", &m.sequence);
+            w.field_opt_str("groups", &m.groups);
+            w.field_str_vec_nonempty("breadcrumb", &m.breadcrumb);
+            w.end_object();
+        }
+        w.end_array();
+    }
+
+    w.end_object();
+    w.buf
+}
+
+pub fn render_actions_text(r: &ActionsReport) -> String {
+    let mut lines: Vec<String> = Vec.new();
+    let mut hdr = str_util.make_string("Actions for ");
+    hdr.push_str(r.model.as_str());
+    match &r.scope_module {
+        &Option.Some(ref s) => { hdr.push_str(" (scope: "); hdr.push_str(s.as_str()); hdr.push(')'); }
+        &Option.None => {}
+    }
+    if r.only_local { hdr.push_str(" [only-local]"); }
+    hdr.push_str(" | scanned ");
+    let s1 = str_util.usize_to_string(r.modules_scanned); hdr.push_str(s1.as_str());
+    hdr.push_str(" modules | ");
+    let s2 = str_util.usize_to_string(r.act_windows.len()); hdr.push_str(s2.as_str());
+    hdr.push_str(" window | ");
+    let s3 = str_util.usize_to_string(r.reports.len()); hdr.push_str(s3.as_str());
+    hdr.push_str(" report | ");
+    let s4 = str_util.usize_to_string(r.server_actions.len()); hdr.push_str(s4.as_str());
+    hdr.push_str(" server | ");
+    let s5 = str_util.usize_to_string(r.client_actions.len()); hdr.push_str(s5.as_str());
+    hdr.push_str(" client | ");
+    let s6 = str_util.usize_to_string(r.menus.len()); hdr.push_str(s6.as_str());
+    hdr.push_str(" menu");
+    lines.push(hdr);
+
+    if r.menus.len() > 0 {
+        lines.push(str_util.make_string("\nMenus:"));
+        for i in 0usize..r.menus.len() {
+            let m = &r.menus[i];
+            let mut l = str_util.make_string("  - [");
+            l.push_str(m.mod_name.as_str());
+            l.push(']');
+            if m.is_local { l.push_str(" [local]"); }
+            l.push(' ');
+            let bc = str_util.join_strings(&m.breadcrumb, " > ");
+            l.push_str(bc.as_str());
+            l.push_str(" -> ");
+            match &m.action { &Option.Some(ref a) => l.push_str(a.as_str()), &Option.None => l.push('?') }
+            l.push_str(" [");
+            l.push_str(m.xmlid.as_str());
+            l.push(']');
+            match &m.groups { &Option.Some(ref g) => { l.push_str(" groups="); l.push_str(g.as_str()); } &Option.None => {} }
+            l.push_str(" (");
+            l.push_str(m.path.as_str());
+            l.push(':');
+            let ls = str_util.usize_to_string(m.line); l.push_str(ls.as_str());
+            l.push(')');
+            lines.push(l);
+        }
+    }
+
+    if r.act_windows.len() > 0 {
+        lines.push(str_util.make_string("\nWindow actions (ir.actions.act_window):"));
+        for i in 0usize..r.act_windows.len() {
+            let a = &r.act_windows[i];
+            let mut l = str_util.make_string("  - [");
+            l.push_str(a.mod_name.as_str());
+            l.push(']');
+            if a.is_local { l.push_str(" [local]"); }
+            l.push(' ');
+            l.push_str(a.xmlid.as_str());
+            l.push_str(" mode=");
+            match &a.view_mode { &Option.Some(ref vm) => l.push_str(vm.as_str()), &Option.None => l.push('?') }
+            l.push_str(" (");
+            l.push_str(a.path.as_str());
+            l.push(':');
+            let ls = str_util.usize_to_string(a.line); l.push_str(ls.as_str());
+            l.push(')');
+            lines.push(l);
+            match &a.view_id { &Option.Some(ref v) => { let mut s = str_util.make_string("      view_id: "); s.push_str(v.as_str()); lines.push(s); } &Option.None => {} }
+            match &a.domain { &Option.Some(ref v) => { let mut s = str_util.make_string("      domain: "); s.push_str(v.as_str()); lines.push(s); } &Option.None => {} }
+            match &a.context { &Option.Some(ref v) => { let mut s = str_util.make_string("      context: "); s.push_str(v.as_str()); lines.push(s); } &Option.None => {} }
+        }
+    }
+
+    if r.reports.len() > 0 {
+        lines.push(str_util.make_string("\nReports (ir.actions.report):"));
+        for i in 0usize..r.reports.len() {
+            let rep = &r.reports[i];
+            let mut l = str_util.make_string("  - [");
+            l.push_str(rep.mod_name.as_str());
+            l.push(']');
+            if rep.is_local { l.push_str(" [local]"); }
+            l.push(' ');
+            l.push_str(rep.xmlid.as_str());
+            l.push_str(" [");
+            match &rep.report_type { &Option.Some(ref v) => l.push_str(v.as_str()), &Option.None => l.push('?') }
+            l.push_str("] -> ");
+            match &rep.report_name { &Option.Some(ref v) => l.push_str(v.as_str()), &Option.None => l.push('?') }
+            l.push_str(" (");
+            l.push_str(rep.path.as_str());
+            l.push(':');
+            let ls = str_util.usize_to_string(rep.line); l.push_str(ls.as_str());
+            l.push(')');
+            lines.push(l);
+        }
+    }
+
+    if r.server_actions.len() > 0 {
+        lines.push(str_util.make_string("\nServer actions (ir.actions.server):"));
+        for i in 0usize..r.server_actions.len() {
+            let s = &r.server_actions[i];
+            let mut l = str_util.make_string("  - [");
+            l.push_str(s.mod_name.as_str());
+            l.push(']');
+            if s.is_local { l.push_str(" [local]"); }
+            l.push(' ');
+            l.push_str(s.xmlid.as_str());
+            l.push_str(" state=");
+            match &s.state { &Option.Some(ref v) => l.push_str(v.as_str()), &Option.None => l.push('?') }
+            l.push_str(" (");
+            l.push_str(s.path.as_str());
+            l.push(':');
+            let ls = str_util.usize_to_string(s.line); l.push_str(ls.as_str());
+            l.push(')');
+            lines.push(l);
+            match &s.code_snippet { &Option.Some(ref v) => { let mut cl = str_util.make_string("      code: "); cl.push_str(v.as_str()); lines.push(cl); } &Option.None => {} }
+        }
+    }
+
+    if r.client_actions.len() > 0 {
+        lines.push(str_util.make_string("\nClient actions (ir.actions.client):"));
+        for i in 0usize..r.client_actions.len() {
+            let c = &r.client_actions[i];
+            let mut l = str_util.make_string("  - [");
+            l.push_str(c.mod_name.as_str());
+            l.push(']');
+            if c.is_local { l.push_str(" [local]"); }
+            l.push(' ');
+            l.push_str(c.xmlid.as_str());
+            l.push_str(" tag=");
+            match &c.tag { &Option.Some(ref v) => l.push_str(v.as_str()), &Option.None => l.push('?') }
+            l.push_str(" (");
+            l.push_str(c.path.as_str());
+            l.push(':');
+            let ls = str_util.usize_to_string(c.line); l.push_str(ls.as_str());
+            l.push(')');
+            lines.push(l);
+        }
+    }
+
+    str_util.join_strings(&lines, "\n")
+}

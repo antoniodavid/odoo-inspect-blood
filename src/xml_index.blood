@@ -1,0 +1,2161 @@
+// `xml`, `views`, and `verify-refs` subcommands (Slices 4, 8, 10, 12).
+//
+// Mirrors Rust `src/xml_index.rs`:
+// - Scans manifest `data` + `demo` XML and CSV files using `xml_parser.blood`
+// - `xml <mod.xmlid>`: ancestor chain + descendant tree ordered by load order
+//   & priority, `<xpath>`/`position=`, and `<t t-call>` out/in
+// - `views <model>`: base views grouped by view type (`by_type` sorted by key)
+//   with recursive extension trees and `--only-local` parent-preserving pruning
+// - `verify-refs <module>`: 2-phase validation (fast path over `depends` closure;
+//   lazy fallback over active modules) separating `missing_ref` / `missing_model`,
+//   `undeclared_dependency`, `dynamic_ref`, and XML/QWeb `groups=` validation.
+
+mod effects;
+mod graph;
+mod json;
+mod model_cmd;
+mod posix;
+mod str_util;
+mod xml_parser;
+
+pub struct XpathOp {
+    pub expr: String,
+    pub position: String,
+    pub line: usize,
+}
+
+pub struct XmlDef {
+    pub xmlid: String,
+    pub mod_name: String,
+    pub is_local: bool,
+    pub kind: String,
+    pub model: Option<String>,
+    pub target_model: Option<String>,
+    pub view_type: Option<String>,
+    pub inherit_id: Option<String>,
+    pub priority: i32,
+    pub mode: Option<String>,
+    pub path: String,
+    pub file: String,
+    pub line: usize,
+    pub xpaths: Vec<XpathOp>,
+    pub t_calls: Vec<String>,
+}
+
+pub struct XmlTreeNode {
+    pub xmlid: String,
+    pub mod_name: String,
+    pub is_local: bool,
+    pub kind: String,
+    pub priority: i32,
+    pub mode: Option<String>,
+    pub path: String,
+    pub file: String,
+    pub line: usize,
+    pub xpaths: Vec<XpathOp>,
+    pub children: Vec<XmlTreeNode>,
+}
+
+pub struct ModelViewEntry {
+    pub xmlid: String,
+    pub mod_name: String,
+    pub is_local: bool,
+    pub priority: i32,
+    pub mode: Option<String>,
+    pub path: String,
+    pub file: String,
+    pub line: usize,
+    pub extensions: Vec<XmlTreeNode>,
+}
+
+pub struct ModelViewTypeGroup {
+    pub view_type: String,
+    pub entries: Vec<ModelViewEntry>,
+}
+
+pub struct ModelViewsReport {
+    pub model: String,
+    pub scope_module: Option<String>,
+    pub only_local: bool,
+    pub modules_scanned: usize,
+    pub base_views_count: usize,
+    pub by_type: Vec<ModelViewTypeGroup>,
+    pub orphan_extensions: Vec<XmlDef>,
+}
+
+pub struct XmlChainReport {
+    pub query: String,
+    pub found: bool,
+    pub scope_module: Option<String>,
+    pub modules_scanned: usize,
+    pub ancestors: Vec<XmlDef>,
+    pub target: Option<XmlDef>,
+    pub descendants: Vec<XmlTreeNode>,
+    pub t_calls_out: Vec<String>,
+    pub t_calls_in: Vec<String>,
+}
+
+pub struct RefFinding {
+    pub ref_value: String,
+    pub kind: String,
+    pub path: String,
+    pub file: String,
+    pub line: usize,
+    pub detail: String,
+}
+
+pub struct VerifyRefsReport {
+    pub mod_name: String,
+    pub ok: bool,
+    pub phase2_scanned: bool,
+    pub modules_scanned: usize,
+    pub refs_checked: usize,
+    pub models_checked: usize,
+    pub missing_refs: Vec<RefFinding>,
+    pub undeclared_dependencies: Vec<RefFinding>,
+    pub dynamic_refs: Vec<RefFinding>,
+    pub xml_parse_errors: Vec<String>,
+}
+
+struct ExtractedRef {
+    val: String,
+    kind: String, // "xmlid" | "model" | "dynamic"
+    file: String,
+    line: usize,
+}
+
+struct ModuleXmlScan {
+    defs: Vec<XmlDef>,
+    extra_xmlids: Vec<String>,
+    refs: Vec<ExtractedRef>,
+    parse_errors: Vec<String>,
+}
+
+struct XmlidOwner {
+    xmlid: String,
+    owner: String,
+}
+
+struct ChildrenBucket {
+    parent_id: String,
+    kids: Vec<XmlDef>,
+}
+
+struct TCallInBucket {
+    target_id: String,
+    callers: Vec<String>,
+}
+
+pub fn qualify_id(mod_name: &str, id_val: &str) -> String {
+    if str_util.contains_str(id_val, ".") {
+        str_util.make_string(id_val)
+    } else {
+        let mut out = str_util.make_string(mod_name);
+        out.push('.');
+        out.push_str(id_val);
+        out
+    }
+}
+
+fn is_dynamic_qweb_ref(val: &str) -> bool {
+    str_util.contains_str(val, "{")
+        || str_util.contains_str(val, "(")
+        || str_util.contains_str(val, " ")
+        || str_util.contains_str(val, "'")
+        || str_util.contains_str(val, "\"")
+        || str_util.contains_str(val, "+")
+}
+
+fn is_valid_group_ident(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    if bytes.len() == 0 {
+        return false;
+    }
+    for i in 0usize..bytes.len() {
+        let b = bytes[i];
+        let ok = (b >= 65 && b <= 90)
+            || (b >= 97 && b <= 122)
+            || (b >= 48 && b <= 57)
+            || b == 95
+            || b == 46
+            || b == 45;
+        if !ok {
+            return false;
+        }
+    }
+    true
+}
+
+fn strip_leading_neg(s: &str) -> String {
+    let bytes = s.as_bytes();
+    let mut i: usize = 0;
+    while i < bytes.len() && (bytes[i] == 33 || bytes[i] == 45) {
+        i += 1;
+    }
+    str_util.slice_str(s, i, bytes.len())
+}
+
+fn extract_group_refs(raw_val: &str, rel: &str, line: usize, refs: &mut Vec<ExtractedRef>) {
+    let parts = str_util.split_byte(raw_val, 44);
+    for i in 0usize..parts.len() {
+        let t = str_util.trim_str(parts[i].as_str());
+        let g = strip_leading_neg(t.as_str());
+        let gs = g.as_str();
+        if g.len() == 0 || is_dynamic_qweb_ref(gs) || !is_valid_group_ident(gs) {
+            continue;
+        }
+        refs.push(ExtractedRef {
+            val: g,
+            kind: str_util.make_string("xmlid"),
+            file: str_util.make_string(rel),
+            line,
+        });
+    }
+}
+
+fn manifest_xml_files(mod_path: &str, data: &Vec<String>, demo: &Vec<String>) -> Vec<String> / {effects.ReadOnlyAudit} {
+    let mut files: Vec<String> = Vec.new();
+    for i in 0usize..data.len() {
+        if str_util.ends_with_str(data[i].as_str(), ".xml") {
+            let full = str_util.path_join(mod_path, data[i].as_str());
+            if posix.is_file(full.as_str()) {
+                str_util.vec_push_unique(&mut files, full);
+            }
+        }
+    }
+    for i in 0usize..demo.len() {
+        if str_util.ends_with_str(demo[i].as_str(), ".xml") {
+            let full = str_util.path_join(mod_path, demo[i].as_str());
+            if posix.is_file(full.as_str()) {
+                str_util.vec_push_unique(&mut files, full);
+            }
+        }
+    }
+    files
+}
+
+fn collect_xpaths_and_tcalls(
+    doc: &xml_parser.XmlDoc,
+    root_id: usize,
+    mod_name: &str,
+    xpaths: &mut Vec<XpathOp>,
+    t_calls: &mut Vec<String>,
+) {
+    let elems = xml_parser.descendant_elements(doc, root_id);
+    for i in 0usize..elems.len() {
+        let nid = elems[i];
+        if nid == root_id {
+            continue;
+        }
+        let tag = doc.nodes[nid].tag.as_str();
+        let line = doc.nodes[nid].line;
+        if str_eq(tag, "xpath") {
+            let expr = match xml_parser.attr(doc, nid, "expr") {
+                Option.Some(v) => v,
+                Option.None => String.new(),
+            };
+            let position = match xml_parser.attr(doc, nid, "position") {
+                Option.Some(v) => v,
+                Option.None => str_util.make_string("inside"),
+            };
+            xpaths.push(XpathOp { expr, position, line });
+        } else {
+            match xml_parser.attr(doc, nid, "position") {
+                Option.Some(pos_val) => {
+                    let mut expr = str_util.make_string("<");
+                    expr.push_str(tag);
+                    expr.push(' ');
+                    match xml_parser.attr(doc, nid, "name") {
+                        Option.Some(nm) => {
+                            expr.push('@');
+                            expr.push_str(nm.as_str());
+                        }
+                        Option.None => {}
+                    }
+                    expr.push('>');
+                    xpaths.push(XpathOp { expr, position: pos_val, line });
+                }
+                Option.None => {}
+            }
+        }
+        if str_eq(tag, "t") {
+            match xml_parser.attr(doc, nid, "t-call") {
+                Option.Some(tc_raw) => {
+                    let tc = str_util.trim_str(tc_raw.as_str());
+                    if tc.len() > 0 {
+                        if is_dynamic_qweb_ref(tc.as_str()) {
+                            let mut dyn_s = str_util.make_string("<dynamic:");
+                            dyn_s.push_str(tc.as_str());
+                            dyn_s.push('>');
+                            t_calls.push(dyn_s);
+                        } else {
+                            t_calls.push(qualify_id(mod_name, tc.as_str()));
+                        }
+                    }
+                }
+                Option.None => {}
+            }
+        }
+    }
+}
+
+fn find_csv_col(headers: &Vec<String>, a: &str, b: &str) -> Option<usize> {
+    for i in 0usize..headers.len() {
+        let hs = headers[i].as_str();
+        if str_eq(hs, a) || (b.as_bytes().len() > 0 && str_eq(hs, b)) {
+            return Option.Some(i);
+        }
+    }
+    Option.None
+}
+
+fn scan_module_xml(
+    mod_name: &str,
+    mod_path: &str,
+    data: &Vec<String>,
+    demo: &Vec<String>,
+) -> ModuleXmlScan / {effects.ReadOnlyAudit} {
+    let mut defs: Vec<XmlDef> = Vec.new();
+    let mut extra_xmlids: Vec<String> = Vec.new();
+    let mut refs: Vec<ExtractedRef> = Vec.new();
+    let mut parse_errors: Vec<String> = Vec.new();
+
+    // 1. CSV definitions & security CSV refs
+    for i in 0usize..data.len() {
+        let rel = data[i].as_str();
+        if !str_util.ends_with_str(rel, ".csv") {
+            continue;
+        }
+        let full = str_util.path_join(mod_path, rel);
+        let text = match posix.read_file_to_string(full.as_str()) {
+            Option.Some(t) => t,
+            Option.None => continue,
+        };
+        let lines = str_util.split_lines(text.as_str());
+        if lines.len() == 0 {
+            continue;
+        }
+        let raw_h = str_util.split_byte(lines[0].as_str(), 44);
+        let mut headers: Vec<String> = Vec.new();
+        for h in 0usize..raw_h.len() {
+            headers.push(str_util.trim_str(raw_h[h].as_str()));
+        }
+        let id_i = find_csv_col(&headers, "id", "");
+        let model_i = find_csv_col(&headers, "model_id:id", "model_id/id");
+        let group_i = find_csv_col(&headers, "group_id:id", "group_id/id");
+
+        for lidx in 1usize..lines.len() {
+            let trimmed = str_util.trim_str(lines[lidx].as_str());
+            if trimmed.len() == 0 {
+                continue;
+            }
+            let cols = str_util.parse_csv_line(trimmed.as_str());
+            match &id_i {
+                &Option.Some(ci) => {
+                    if ci < cols.len() {
+                        let id_v = str_util.trim_str(cols[ci].as_str());
+                        if id_v.len() > 0 {
+                            extra_xmlids.push(qualify_id(mod_name, id_v.as_str()));
+                        }
+                    }
+                }
+                &Option.None => {}
+            }
+            match &model_i {
+                &Option.Some(ci) => {
+                    if ci < cols.len() {
+                        let mv = str_util.trim_str(cols[ci].as_str());
+                        if mv.len() > 0 {
+                            refs.push(ExtractedRef {
+                                val: mv,
+                                kind: str_util.make_string("xmlid"),
+                                file: str_util.make_string(rel),
+                                line: lidx + 1,
+                            });
+                        }
+                    }
+                }
+                &Option.None => {}
+            }
+            match &group_i {
+                &Option.Some(ci) => {
+                    if ci < cols.len() {
+                        let gv = str_util.trim_str(cols[ci].as_str());
+                        if gv.len() > 0 {
+                            let parts = str_util.split_byte(gv.as_str(), 44);
+                            for pi in 0usize..parts.len() {
+                                let g = strip_leading_neg(str_util.trim_str(parts[pi].as_str()).as_str());
+                                if g.len() > 0 {
+                                    refs.push(ExtractedRef {
+                                        val: g,
+                                        kind: str_util.make_string("xmlid"),
+                                        file: str_util.make_string(rel),
+                                        line: lidx + 1,
+                                    });
+                                }
+                            }
+                        }
+                    }
+                }
+                &Option.None => {}
+            }
+        }
+    }
+
+    // 2. XML files listed in manifest data + demo
+    let xml_files = manifest_xml_files(mod_path, data, demo);
+    for fi in 0usize..xml_files.len() {
+        let rel = str_util.strip_path_prefix(xml_files[fi].as_str(), mod_path);
+        let text = match posix.read_file_to_string(xml_files[fi].as_str()) {
+            Option.Some(t) => t,
+            Option.None => continue,
+        };
+        let doc = match xml_parser.parse_xml(text.as_str()) {
+            Result.Ok(d) => d,
+            Result.Err(e) => {
+                let mut err = str_util.make_string(mod_name);
+                err.push('/');
+                err.push_str(rel.as_str());
+                err.push_str(": ");
+                err.push_str(e.as_str());
+                parse_errors.push(err);
+                continue;
+            }
+        };
+
+        let elems = xml_parser.all_elements(&doc);
+        for ei in 0usize..elems.len() {
+            let nid = elems[ei];
+            let tag = doc.nodes[nid].tag.as_str();
+            let line = doc.nodes[nid].line;
+
+            match xml_parser.attr(&doc, nid, "groups") {
+                Option.Some(grps) => extract_group_refs(grps.as_str(), rel.as_str(), line, &mut refs),
+                Option.None => {}
+            }
+            match xml_parser.attr(&doc, nid, "t-groups") {
+                Option.Some(grps) => extract_group_refs(grps.as_str(), rel.as_str(), line, &mut refs),
+                Option.None => {}
+            }
+            if str_eq(tag, "attribute") {
+                let is_groups_attr = match xml_parser.attr(&doc, nid, "name") {
+                    Option.Some(nm) => str_eq(nm.as_str(), "groups"),
+                    Option.None => false,
+                };
+                if is_groups_attr {
+                    match xml_parser.attr(&doc, nid, "add") {
+                        Option.Some(grps) => extract_group_refs(grps.as_str(), rel.as_str(), line, &mut refs),
+                        Option.None => {}
+                    }
+                    match xml_parser.attr(&doc, nid, "remove") {
+                        Option.Some(grps) => extract_group_refs(grps.as_str(), rel.as_str(), line, &mut refs),
+                        Option.None => {}
+                    }
+                    match xml_parser.node_text(&doc, nid) {
+                        Option.Some(txt) => {
+                            let t = str_util.trim_str(txt.as_str());
+                            if t.len() > 0 {
+                                extract_group_refs(txt.as_str(), rel.as_str(), line, &mut refs);
+                            }
+                        }
+                        Option.None => {}
+                    }
+                }
+            }
+
+            if str_eq(tag, "record") {
+                let id_str = match xml_parser.attr(&doc, nid, "id") {
+                    Option.Some(v) => str_util.trim_str(v.as_str()),
+                    Option.None => String.new(),
+                };
+                let rec_model = match xml_parser.attr(&doc, nid, "model") {
+                    Option.Some(v) => str_util.trim_str(v.as_str()),
+                    Option.None => String.new(),
+                };
+                if rec_model.len() > 0 {
+                    refs.push(ExtractedRef {
+                        val: str_util.clone_string(&rec_model),
+                        kind: str_util.make_string("model"),
+                        file: str_util.clone_string(&rel),
+                        line,
+                    });
+                }
+                if id_str.len() > 0 {
+                    let xmlid = qualify_id(mod_name, id_str.as_str());
+                    let mut inherit_id: Option<String> = Option.None;
+                    let mut priority: i32 = 16;
+                    let mut target_model: Option<String> = Option.None;
+                    let mut view_type: Option<String> = Option.None;
+                    let mut mode: Option<String> = Option.None;
+                    let mut xpaths: Vec<XpathOp> = Vec.new();
+                    let mut t_calls: Vec<String> = Vec.new();
+
+                    let children = &doc.nodes[nid].children;
+                    for ci in 0usize..children.len() {
+                        let cid = children[ci];
+                        if !doc.nodes[cid].is_elem {
+                            continue;
+                        }
+                        if !str_eq(doc.nodes[cid].tag.as_str(), "field") {
+                            continue;
+                        }
+                        let fname = match xml_parser.attr(&doc, cid, "name") {
+                            Option.Some(v) => v,
+                            Option.None => String.new(),
+                        };
+                        let fs = fname.as_str();
+                        if str_eq(fs, "inherit_id") {
+                            match xml_parser.attr(&doc, cid, "ref") {
+                                Option.Some(r) => {
+                                    let rt = str_util.trim_str(r.as_str());
+                                    inherit_id = Option.Some(qualify_id(mod_name, rt.as_str()));
+                                }
+                                Option.None => {}
+                            }
+                        } else if str_eq(fs, "priority") {
+                            let mut parsed_p = false;
+                            match xml_parser.attr(&doc, cid, "eval") {
+                                Option.Some(ev) => {
+                                    match str_util.parse_i32(ev.as_str()) {
+                                        Option.Some(p) => { priority = p; parsed_p = true; }
+                                        Option.None => {}
+                                    }
+                                }
+                                Option.None => {}
+                            }
+                            if !parsed_p {
+                                match xml_parser.node_text(&doc, cid) {
+                                    Option.Some(txt) => {
+                                        match str_util.parse_i32(txt.as_str()) {
+                                            Option.Some(p) => { priority = p; }
+                                            Option.None => {}
+                                        }
+                                    }
+                                    Option.None => {}
+                                }
+                            }
+                        } else if str_eq(fs, "model")
+                            && (str_eq(rec_model.as_str(), "ir.ui.view")
+                                || str_eq(rec_model.as_str(), "ir.actions.act_window"))
+                        {
+                            match xml_parser.node_text(&doc, cid) {
+                                Option.Some(txt) => {
+                                    let t = str_util.trim_str(txt.as_str());
+                                    if t.len() > 0 {
+                                        target_model = Option.Some(str_util.clone_string(&t));
+                                        refs.push(ExtractedRef {
+                                            val: t,
+                                            kind: str_util.make_string("model"),
+                                            file: str_util.clone_string(&rel),
+                                            line: doc.nodes[cid].line,
+                                        });
+                                    }
+                                }
+                                Option.None => {}
+                            }
+                        } else if str_eq(fs, "mode") && str_eq(rec_model.as_str(), "ir.ui.view") {
+                            match xml_parser.node_text(&doc, cid) {
+                                Option.Some(txt) => {
+                                    let t = str_util.trim_str(txt.as_str());
+                                    if t.len() > 0 {
+                                        mode = Option.Some(t);
+                                    }
+                                }
+                                Option.None => {}
+                            }
+                        } else if str_eq(fs, "arch") {
+                            if str_eq(rec_model.as_str(), "ir.ui.view") {
+                                let arch_children = &doc.nodes[cid].children;
+                                for ai in 0usize..arch_children.len() {
+                                    let aid = arch_children[ai];
+                                    if doc.nodes[aid].is_elem {
+                                        view_type = Option.Some(str_util.clone_string(&doc.nodes[aid].tag));
+                                        break;
+                                    }
+                                }
+                            }
+                            collect_xpaths_and_tcalls(&doc, cid, mod_name, &mut xpaths, &mut t_calls);
+                        }
+                    }
+
+                    let kind = if str_eq(rec_model.as_str(), "ir.ui.view") {
+                        str_util.make_string("view")
+                    } else {
+                        str_util.make_string("record")
+                    };
+                    let model_opt = if rec_model.len() == 0 {
+                        Option.None
+                    } else {
+                        Option.Some(rec_model)
+                    };
+                    defs.push(XmlDef {
+                        xmlid,
+                        mod_name: str_util.make_string(mod_name),
+                        is_local: false,
+                        kind,
+                        model: model_opt,
+                        target_model,
+                        view_type,
+                        inherit_id,
+                        priority,
+                        mode,
+                        path: String.new(),
+                        file: str_util.clone_string(&rel),
+                        line,
+                        xpaths,
+                        t_calls,
+                    });
+                }
+            } else if str_eq(tag, "template") {
+                match xml_parser.attr(&doc, nid, "id") {
+                    Option.Some(id_raw) => {
+                        let id_s = str_util.trim_str(id_raw.as_str());
+                        if id_s.len() > 0 {
+                            let xmlid = qualify_id(mod_name, id_s.as_str());
+                            let mut inherit_id: Option<String> = Option.None;
+                            match xml_parser.attr(&doc, nid, "inherit_id") {
+                                Option.Some(inh_raw) => {
+                                    let inh = str_util.trim_str(inh_raw.as_str());
+                                    if inh.len() > 0 {
+                                        refs.push(ExtractedRef {
+                                            val: str_util.clone_string(&inh),
+                                            kind: str_util.make_string("xmlid"),
+                                            file: str_util.clone_string(&rel),
+                                            line,
+                                        });
+                                        inherit_id = Option.Some(qualify_id(mod_name, inh.as_str()));
+                                    }
+                                }
+                                Option.None => {}
+                            }
+                            let mut priority: i32 = 16;
+                            match xml_parser.attr(&doc, nid, "priority") {
+                                Option.Some(ps) => {
+                                    match str_util.parse_i32(ps.as_str()) {
+                                        Option.Some(p) => { priority = p; }
+                                        Option.None => {}
+                                    }
+                                }
+                                Option.None => {}
+                            }
+                            let mut xpaths: Vec<XpathOp> = Vec.new();
+                            let mut t_calls: Vec<String> = Vec.new();
+                            collect_xpaths_and_tcalls(&doc, nid, mod_name, &mut xpaths, &mut t_calls);
+                            defs.push(XmlDef {
+                                xmlid,
+                                mod_name: str_util.make_string(mod_name),
+                                is_local: false,
+                                kind: str_util.make_string("template"),
+                                model: Option.Some(str_util.make_string("ir.ui.view")),
+                                target_model: Option.None,
+                                view_type: Option.Some(str_util.make_string("qweb")),
+                                inherit_id,
+                                priority,
+                                mode: xml_parser.attr(&doc, nid, "mode"),
+                                path: String.new(),
+                                file: str_util.clone_string(&rel),
+                                line,
+                                xpaths,
+                                t_calls,
+                            });
+                        }
+                    }
+                    Option.None => {}
+                }
+            } else if str_eq(tag, "menuitem") {
+                match xml_parser.attr(&doc, nid, "id") {
+                    Option.Some(v) => {
+                        let t = str_util.trim_str(v.as_str());
+                        if t.len() > 0 {
+                            extra_xmlids.push(qualify_id(mod_name, t.as_str()));
+                        }
+                    }
+                    Option.None => {}
+                }
+                match xml_parser.attr(&doc, nid, "parent") {
+                    Option.Some(v) => {
+                        let t = str_util.trim_str(v.as_str());
+                        if t.len() > 0 {
+                            refs.push(ExtractedRef { val: t, kind: str_util.make_string("xmlid"), file: str_util.clone_string(&rel), line });
+                        }
+                    }
+                    Option.None => {}
+                }
+                match xml_parser.attr(&doc, nid, "action") {
+                    Option.Some(v) => {
+                        let t = str_util.trim_str(v.as_str());
+                        if t.len() > 0 {
+                            refs.push(ExtractedRef { val: t, kind: str_util.make_string("xmlid"), file: str_util.clone_string(&rel), line });
+                        }
+                    }
+                    Option.None => {}
+                }
+            } else if str_eq(tag, "report") || str_eq(tag, "act_window") || str_eq(tag, "function") || str_eq(tag, "delete") {
+                match xml_parser.attr(&doc, nid, "id") {
+                    Option.Some(v) => {
+                        let t = str_util.trim_str(v.as_str());
+                        if t.len() > 0 {
+                            extra_xmlids.push(qualify_id(mod_name, t.as_str()));
+                        }
+                    }
+                    Option.None => {}
+                }
+                match xml_parser.attr(&doc, nid, "model") {
+                    Option.Some(v) => {
+                        let t = str_util.trim_str(v.as_str());
+                        if t.len() > 0 {
+                            refs.push(ExtractedRef { val: t, kind: str_util.make_string("model"), file: str_util.clone_string(&rel), line });
+                        }
+                    }
+                    Option.None => {}
+                }
+            } else if str_eq(tag, "field") {
+                match xml_parser.attr(&doc, nid, "ref") {
+                    Option.Some(v) => {
+                        let t = str_util.trim_str(v.as_str());
+                        if t.len() > 0 {
+                            refs.push(ExtractedRef { val: t, kind: str_util.make_string("xmlid"), file: str_util.clone_string(&rel), line });
+                        }
+                    }
+                    Option.None => {}
+                }
+            } else if str_eq(tag, "t") {
+                match xml_parser.attr(&doc, nid, "t-call") {
+                    Option.Some(v) => {
+                        let t = str_util.trim_str(v.as_str());
+                        if t.len() > 0 {
+                            let kind = if is_dynamic_qweb_ref(t.as_str()) {
+                                str_util.make_string("dynamic")
+                            } else {
+                                str_util.make_string("xmlid")
+                            };
+                            refs.push(ExtractedRef { val: t, kind, file: str_util.clone_string(&rel), line });
+                        }
+                    }
+                    Option.None => {}
+                }
+            }
+        }
+    }
+
+    ModuleXmlScan { defs, extra_xmlids, refs, parse_errors }
+}
+
+// --- Cloning / Sorting / Map Helpers ---
+
+fn clone_xpath(x: &XpathOp) -> XpathOp {
+    XpathOp {
+        expr: str_util.clone_string(&x.expr),
+        position: str_util.clone_string(&x.position),
+        line: x.line,
+    }
+}
+
+fn clone_xpaths(xs: &Vec<XpathOp>) -> Vec<XpathOp> {
+    let mut out: Vec<XpathOp> = Vec.new();
+    for i in 0usize..xs.len() { out.push(clone_xpath(&xs[i])); }
+    out
+}
+
+fn clone_xmldef(d: &XmlDef) -> XmlDef {
+    XmlDef {
+        xmlid: str_util.clone_string(&d.xmlid),
+        mod_name: str_util.clone_string(&d.mod_name),
+        is_local: d.is_local,
+        kind: str_util.clone_string(&d.kind),
+        model: str_util.clone_opt_string(&d.model),
+        target_model: str_util.clone_opt_string(&d.target_model),
+        view_type: str_util.clone_opt_string(&d.view_type),
+        inherit_id: str_util.clone_opt_string(&d.inherit_id),
+        priority: d.priority,
+        mode: str_util.clone_opt_string(&d.mode),
+        path: str_util.clone_string(&d.path),
+        file: str_util.clone_string(&d.file),
+        line: d.line,
+        xpaths: clone_xpaths(&d.xpaths),
+        t_calls: str_util.clone_vec_string(&d.t_calls),
+    }
+}
+
+fn clone_tree_node(n: &XmlTreeNode) -> XmlTreeNode {
+    let mut kids: Vec<XmlTreeNode> = Vec.new();
+    for i in 0usize..n.children.len() { kids.push(clone_tree_node(&n.children[i])); }
+    XmlTreeNode {
+        xmlid: str_util.clone_string(&n.xmlid),
+        mod_name: str_util.clone_string(&n.mod_name),
+        is_local: n.is_local,
+        kind: str_util.clone_string(&n.kind),
+        priority: n.priority,
+        mode: str_util.clone_opt_string(&n.mode),
+        path: str_util.clone_string(&n.path),
+        file: str_util.clone_string(&n.file),
+        line: n.line,
+        xpaths: clone_xpaths(&n.xpaths),
+        children: kids,
+    }
+}
+
+fn cmp_xmldef(g: &graph.ModuleGraph, a: &XmlDef, b: &XmlDef) -> i32 {
+    let ra = graph.order_index_of(g, a.mod_name.as_str());
+    let rb = graph.order_index_of(g, b.mod_name.as_str());
+    if ra < rb { return -1; }
+    if ra > rb { return 1; }
+    if a.priority < b.priority { return -1; }
+    if a.priority > b.priority { return 1; }
+    let fc = str_util.cmp_str(a.file.as_str(), b.file.as_str());
+    if fc != 0 { return fc; }
+    if a.line < b.line { return -1; }
+    if a.line > b.line { return 1; }
+    0
+}
+
+fn sort_xmldefs(g: &graph.ModuleGraph, items: &mut Vec<XmlDef>) {
+    let n = items.len();
+    if n <= 1 { return; }
+    let mut gap = n / 2;
+    while gap > 0 {
+        let mut i = gap;
+        while i < n {
+            let temp = clone_xmldef(&items[i]);
+            let mut j = i;
+            while j >= gap && cmp_xmldef(g, &items[j - gap], &temp) > 0 {
+                let shifted = clone_xmldef(&items[j - gap]);
+                items[j] = shifted;
+                j -= gap;
+            }
+            items[j] = temp;
+            i += 1;
+        }
+        gap /= 2;
+    }
+}
+
+fn find_def_idx(defs: &Vec<XmlDef>, xmlid: &str) -> Option<usize> {
+    for i in 0usize..defs.len() {
+        if str_eq(defs[i].xmlid.as_str(), xmlid) {
+            return Option.Some(i);
+        }
+    }
+    Option.None
+}
+
+fn add_child_def(map: &mut Vec<ChildrenBucket>, parent_id: &str, def: XmlDef) {
+    for i in 0usize..map.len() {
+        if str_eq(map[i].parent_id.as_str(), parent_id) {
+            map[i].kids.push(def);
+            return;
+        }
+    }
+    let mut kids: Vec<XmlDef> = Vec.new();
+    kids.push(def);
+    map.push(ChildrenBucket {
+        parent_id: str_util.make_string(parent_id),
+        kids,
+    });
+}
+
+fn find_children_idx(map: &Vec<ChildrenBucket>, parent_id: &str) -> Option<usize> {
+    for i in 0usize..map.len() {
+        if str_eq(map[i].parent_id.as_str(), parent_id) {
+            return Option.Some(i);
+        }
+    }
+    Option.None
+}
+
+fn add_tcall_in(map: &mut Vec<TCallInBucket>, target_id: &str, caller: &str) {
+    for i in 0usize..map.len() {
+        if str_eq(map[i].target_id.as_str(), target_id) {
+            str_util.vec_push_unique(&mut map[i].callers, str_util.make_string(caller));
+            return;
+        }
+    }
+    let mut callers: Vec<String> = Vec.new();
+    callers.push(str_util.make_string(caller));
+    map.push(TCallInBucket {
+        target_id: str_util.make_string(target_id),
+        callers,
+    });
+}
+
+fn build_descendant_tree(
+    parent_id: &str,
+    children_map: &Vec<ChildrenBucket>,
+    g: &graph.ModuleGraph,
+    seen: &mut Vec<String>,
+) -> Vec<XmlTreeNode> {
+    let bidx = match find_children_idx(children_map, parent_id) {
+        Option.Some(idx) => idx,
+        Option.None => return Vec.new(),
+    };
+    let mut kids: Vec<XmlDef> = Vec.new();
+    for i in 0usize..children_map[bidx].kids.len() {
+        kids.push(clone_xmldef(&children_map[bidx].kids[i]));
+    }
+    sort_xmldefs(g, &mut kids);
+
+    let mut out: Vec<XmlTreeNode> = Vec.new();
+    for i in 0usize..kids.len() {
+        let kid = &kids[i];
+        let mut already_seen = false;
+        for si in 0usize..seen.len() {
+            if str_eq(seen[si].as_str(), kid.xmlid.as_str()) {
+                already_seen = true;
+            }
+        }
+        if already_seen {
+            continue;
+        }
+        seen.push(str_util.clone_string(&kid.xmlid));
+        let sub = build_descendant_tree(kid.xmlid.as_str(), children_map, g, seen);
+        out.push(XmlTreeNode {
+            xmlid: str_util.clone_string(&kid.xmlid),
+            mod_name: str_util.clone_string(&kid.mod_name),
+            is_local: kid.is_local,
+            kind: str_util.clone_string(&kid.kind),
+            priority: kid.priority,
+            mode: str_util.clone_opt_string(&kid.mode),
+            path: str_util.clone_string(&kid.path),
+            file: str_util.clone_string(&kid.file),
+            line: kid.line,
+            xpaths: clone_xpaths(&kid.xpaths),
+            children: sub,
+        });
+    }
+    out
+}
+
+// --- `xml` subcommand ---
+
+pub fn inspect_xml_chain(
+    g: &graph.ModuleGraph,
+    xmlid_input: &str,
+    scope_module: &Option<String>,
+) -> Result<XmlChainReport, String> / {effects.ReadOnlyAudit} {
+    let qualified_query = if str_util.contains_str(xmlid_input, ".") {
+        str_util.make_string(xmlid_input)
+    } else {
+        match scope_module {
+            &Option.Some(ref m) => qualify_id(m.as_str(), xmlid_input),
+            &Option.None => {
+                let mut msg = str_util.make_string("xmlid '");
+                msg.push_str(xmlid_input);
+                msg.push_str("' must be qualified as module.xmlid (or pass --module)");
+                return Result.Err(msg);
+            }
+        }
+    };
+
+    let module_names = match scope_module {
+        &Option.Some(_) => match graph.scope_module_names(g, scope_module) {
+            Result.Ok(ns) => ns,
+            Result.Err(e) => return Result.Err(e),
+        },
+        &Option.None => {
+            match str_util.find_byte(qualified_query.as_str(), 46) {
+                Option.Some(dot) => {
+                    let owner = str_util.slice_str(qualified_query.as_str(), 0, dot);
+                    match graph.find_module_idx(&g.modules, owner.as_str()) {
+                        Option.Some(_) => {
+                            let owner_opt = Option.Some(owner);
+                            match graph.scope_module_names(g, &owner_opt) {
+                                Result.Ok(ns) => ns,
+                                Result.Err(e) => return Result.Err(e),
+                            }
+                        }
+                        Option.None => str_util.clone_vec_string(&g.load_order),
+                    }
+                }
+                Option.None => str_util.clone_vec_string(&g.load_order),
+            }
+        }
+    };
+
+    let mut by_xmlid: Vec<XmlDef> = Vec.new();
+    let mut children_map: Vec<ChildrenBucket> = Vec.new();
+    let mut t_calls_in_map: Vec<TCallInBucket> = Vec.new();
+
+    for i in 0usize..module_names.len() {
+        let midx = match graph.find_module_idx(&g.modules, module_names[i].as_str()) {
+            Option.Some(idx) => idx,
+            Option.None => continue,
+        };
+        let m = &g.modules[midx];
+        let scan = scan_module_xml(m.name.as_str(), m.path.as_str(), &m.manifest.data, &m.manifest.demo);
+        for d in 0usize..scan.defs.len() {
+            let mut def = clone_xmldef(&scan.defs[d]);
+            def.is_local = m.is_local;
+            def.path = graph.resolve_file_path(g, def.mod_name.as_str(), def.file.as_str());
+            match &def.inherit_id {
+                &Option.Some(ref parent) => add_child_def(&mut children_map, parent.as_str(), clone_xmldef(&def)),
+                &Option.None => {}
+            }
+            for tc in 0usize..def.t_calls.len() {
+                if !str_util.starts_with_str(def.t_calls[tc].as_str(), "<dynamic:") {
+                    add_tcall_in(&mut t_calls_in_map, def.t_calls[tc].as_str(), def.xmlid.as_str());
+                }
+            }
+            match find_def_idx(&by_xmlid, def.xmlid.as_str()) {
+                Option.None => by_xmlid.push(def),
+                Option.Some(_) => {}
+            }
+        }
+    }
+
+    let tidx = match find_def_idx(&by_xmlid, qualified_query.as_str()) {
+        Option.Some(idx) => idx,
+        Option.None => {
+            return Result.Ok(XmlChainReport {
+                query: qualified_query,
+                found: false,
+                scope_module: str_util.clone_opt_string(scope_module),
+                modules_scanned: module_names.len(),
+                ancestors: Vec.new(),
+                target: Option.None,
+                descendants: Vec.new(),
+                t_calls_out: Vec.new(),
+                t_calls_in: Vec.new(),
+            });
+        }
+    };
+    let target = clone_xmldef(&by_xmlid[tidx]);
+
+    // Walk ancestors upward (cycle-safe)
+    let mut anc_rev: Vec<XmlDef> = Vec.new();
+    let mut seen_anc: Vec<String> = Vec.new();
+    seen_anc.push(str_util.clone_string(&target.xmlid));
+    let mut cur_parent = str_util.clone_opt_string(&target.inherit_id);
+    let mut walking = true;
+    while walking {
+        match cur_parent {
+            Option.Some(pid) => {
+                if str_util.vec_contains_str(&seen_anc, pid.as_str()) {
+                    walking = false;
+                    cur_parent = Option.None;
+                } else {
+                    seen_anc.push(str_util.clone_string(&pid));
+                    match find_def_idx(&by_xmlid, pid.as_str()) {
+                        Option.Some(pidx) => {
+                            let pdef = clone_xmldef(&by_xmlid[pidx]);
+                            cur_parent = str_util.clone_opt_string(&pdef.inherit_id);
+                            anc_rev.push(pdef);
+                        }
+                        Option.None => {
+                            walking = false;
+                            cur_parent = Option.None;
+                        }
+                    }
+                }
+            }
+            Option.None => {
+                walking = false;
+            }
+        }
+    }
+    let mut ancestors: Vec<XmlDef> = Vec.new();
+    let mut ai = anc_rev.len();
+    while ai > 0 {
+        ai -= 1;
+        ancestors.push(clone_xmldef(&anc_rev[ai]));
+    }
+
+    let mut seen_desc: Vec<String> = Vec.new();
+    seen_desc.push(str_util.clone_string(&target.xmlid));
+    let descendants = build_descendant_tree(target.xmlid.as_str(), &children_map, g, &mut seen_desc);
+
+    let mut t_calls_out = str_util.clone_vec_string(&target.t_calls);
+    str_util.sort_strings(&mut t_calls_out);
+    str_util.dedup_sorted_strings(&mut t_calls_out);
+
+    let mut t_calls_in: Vec<String> = Vec.new();
+    for i in 0usize..t_calls_in_map.len() {
+        if str_eq(t_calls_in_map[i].target_id.as_str(), target.xmlid.as_str()) {
+            t_calls_in = str_util.clone_vec_string(&t_calls_in_map[i].callers);
+            str_util.sort_strings(&mut t_calls_in);
+            break;
+        }
+    }
+
+    Result.Ok(XmlChainReport {
+        query: qualified_query,
+        found: true,
+        scope_module: str_util.clone_opt_string(scope_module),
+        modules_scanned: module_names.len(),
+        ancestors,
+        target: Option.Some(target),
+        descendants,
+        t_calls_out,
+        t_calls_in,
+    })
+}
+
+// --- `views` subcommand ---
+
+fn prune_tree_to_local(nodes: &Vec<XmlTreeNode>) -> Vec<XmlTreeNode> {
+    let mut out: Vec<XmlTreeNode> = Vec.new();
+    for i in 0usize..nodes.len() {
+        let mut node = clone_tree_node(&nodes[i]);
+        node.children = prune_tree_to_local(&node.children);
+        if node.is_local || node.children.len() > 0 {
+            out.push(node);
+        }
+    }
+    out
+}
+
+fn add_view_to_type_group(groups: &mut Vec<ModelViewTypeGroup>, vtype: &str, entry: ModelViewEntry) {
+    for i in 0usize..groups.len() {
+        if str_eq(groups[i].view_type.as_str(), vtype) {
+            groups[i].entries.push(entry);
+            return;
+        }
+    }
+    let mut entries: Vec<ModelViewEntry> = Vec.new();
+    entries.push(entry);
+    groups.push(ModelViewTypeGroup {
+        view_type: str_util.make_string(vtype),
+        entries,
+    });
+}
+
+fn sort_view_type_groups(groups: &mut Vec<ModelViewTypeGroup>) {
+    let n = groups.len();
+    if n <= 1 { return; }
+    // Sort by view_type ascending using index selection
+    let mut keys: Vec<String> = Vec.new();
+    for i in 0usize..n {
+        keys.push(str_util.clone_string(&groups[i].view_type));
+    }
+    str_util.sort_strings(&mut keys);
+    let mut sorted: Vec<ModelViewTypeGroup> = Vec.new();
+    for ki in 0usize..keys.len() {
+        for gi in 0usize..groups.len() {
+            if str_eq(groups[gi].view_type.as_str(), keys[ki].as_str()) {
+                let mut entries_copy: Vec<ModelViewEntry> = Vec.new();
+                for ei in 0usize..groups[gi].entries.len() {
+                    let e = &groups[gi].entries[ei];
+                    let mut exts: Vec<XmlTreeNode> = Vec.new();
+                    for xi in 0usize..e.extensions.len() { exts.push(clone_tree_node(&e.extensions[xi])); }
+                    entries_copy.push(ModelViewEntry {
+                        xmlid: str_util.clone_string(&e.xmlid),
+                        mod_name: str_util.clone_string(&e.mod_name),
+                        is_local: e.is_local,
+                        priority: e.priority,
+                        mode: str_util.clone_opt_string(&e.mode),
+                        path: str_util.clone_string(&e.path),
+                        file: str_util.clone_string(&e.file),
+                        line: e.line,
+                        extensions: exts,
+                    });
+                }
+                sorted.push(ModelViewTypeGroup {
+                    view_type: str_util.clone_string(&groups[gi].view_type),
+                    entries: entries_copy,
+                });
+                break;
+            }
+        }
+    }
+    *groups = sorted;
+}
+
+pub fn inspect_model_views(
+    g: &graph.ModuleGraph,
+    model: &str,
+    scope_module: &Option<String>,
+    only_local: bool,
+) -> Result<ModelViewsReport, String> / {effects.ReadOnlyAudit} {
+    let module_names = match graph.scope_module_names(g, scope_module) {
+        Result.Ok(ns) => ns,
+        Result.Err(e) => return Result.Err(e),
+    };
+
+    let mut by_xmlid: Vec<XmlDef> = Vec.new();
+    let mut children_map: Vec<ChildrenBucket> = Vec.new();
+
+    for i in 0usize..module_names.len() {
+        let midx = match graph.find_module_idx(&g.modules, module_names[i].as_str()) {
+            Option.Some(idx) => idx,
+            Option.None => continue,
+        };
+        let m = &g.modules[midx];
+        let scan = scan_module_xml(m.name.as_str(), m.path.as_str(), &m.manifest.data, &m.manifest.demo);
+        for d in 0usize..scan.defs.len() {
+            let mut def = clone_xmldef(&scan.defs[d]);
+            def.is_local = m.is_local;
+            def.path = graph.resolve_file_path(g, def.mod_name.as_str(), def.file.as_str());
+            match &def.inherit_id {
+                &Option.Some(ref parent) => add_child_def(&mut children_map, parent.as_str(), clone_xmldef(&def)),
+                &Option.None => {}
+            }
+            match find_def_idx(&by_xmlid, def.xmlid.as_str()) {
+                Option.None => by_xmlid.push(def),
+                Option.Some(_) => {}
+            }
+        }
+    }
+
+    let mut base_views: Vec<XmlDef> = Vec.new();
+    for i in 0usize..by_xmlid.len() {
+        let d = &by_xmlid[i];
+        let is_target = match &d.target_model {
+            &Option.Some(ref tm) => str_eq(tm.as_str(), model),
+            &Option.None => false,
+        };
+        let is_base = match &d.inherit_id {
+            &Option.None => true,
+            &Option.Some(_) => match &d.mode {
+                &Option.Some(ref md) => str_eq(md.as_str(), "primary"),
+                &Option.None => false,
+            },
+        };
+        if str_eq(d.kind.as_str(), "view") && is_target && is_base {
+            base_views.push(clone_xmldef(d));
+        }
+    }
+    sort_xmldefs(g, &mut base_views);
+
+    let mut by_type: Vec<ModelViewTypeGroup> = Vec.new();
+    let mut covered_ids: Vec<String> = Vec.new();
+
+    for i in 0usize..base_views.len() {
+        let bv = &base_views[i];
+        str_util.vec_push_unique(&mut covered_ids, str_util.clone_string(&bv.xmlid));
+        let mut seen: Vec<String> = Vec.new();
+        seen.push(str_util.clone_string(&bv.xmlid));
+        let extensions = build_descendant_tree(bv.xmlid.as_str(), &children_map, g, &mut seen);
+        for si in 0usize..seen.len() {
+            str_util.vec_push_unique(&mut covered_ids, str_util.clone_string(&seen[si]));
+        }
+        let vtype = match &bv.view_type {
+            &Option.Some(ref vt) => str_util.clone_string(vt),
+            &Option.None => str_util.make_string("unknown"),
+        };
+        add_view_to_type_group(
+            &mut by_type,
+            vtype.as_str(),
+            ModelViewEntry {
+                xmlid: str_util.clone_string(&bv.xmlid),
+                mod_name: str_util.clone_string(&bv.mod_name),
+                is_local: bv.is_local,
+                priority: bv.priority,
+                mode: str_util.clone_opt_string(&bv.mode),
+                path: str_util.clone_string(&bv.path),
+                file: str_util.clone_string(&bv.file),
+                line: bv.line,
+                extensions,
+            },
+        );
+    }
+
+    let mut orphan_extensions: Vec<XmlDef> = Vec.new();
+    for i in 0usize..by_xmlid.len() {
+        let d = &by_xmlid[i];
+        let is_target = match &d.target_model {
+            &Option.Some(ref tm) => str_eq(tm.as_str(), model),
+            &Option.None => false,
+        };
+        if str_eq(d.kind.as_str(), "view")
+            && is_target
+            && !str_util.vec_contains_str(&covered_ids, d.xmlid.as_str())
+        {
+            orphan_extensions.push(clone_xmldef(d));
+        }
+    }
+    sort_xmldefs(g, &mut orphan_extensions);
+
+    if only_local {
+        let mut kept_groups: Vec<ModelViewTypeGroup> = Vec.new();
+        for gi in 0usize..by_type.len() {
+            let mut kept_entries: Vec<ModelViewEntry> = Vec.new();
+            for ei in 0usize..by_type[gi].entries.len() {
+                let e = &by_type[gi].entries[ei];
+                let pruned = prune_tree_to_local(&e.extensions);
+                if e.is_local || pruned.len() > 0 {
+                    kept_entries.push(ModelViewEntry {
+                        xmlid: str_util.clone_string(&e.xmlid),
+                        mod_name: str_util.clone_string(&e.mod_name),
+                        is_local: e.is_local,
+                        priority: e.priority,
+                        mode: str_util.clone_opt_string(&e.mode),
+                        path: str_util.clone_string(&e.path),
+                        file: str_util.clone_string(&e.file),
+                        line: e.line,
+                        extensions: pruned,
+                    });
+                }
+            }
+            if kept_entries.len() > 0 {
+                kept_groups.push(ModelViewTypeGroup {
+                    view_type: str_util.clone_string(&by_type[gi].view_type),
+                    entries: kept_entries,
+                });
+            }
+        }
+        by_type = kept_groups;
+
+        let mut kept_orphans: Vec<XmlDef> = Vec.new();
+        for i in 0usize..orphan_extensions.len() {
+            if orphan_extensions[i].is_local {
+                kept_orphans.push(clone_xmldef(&orphan_extensions[i]));
+            }
+        }
+        orphan_extensions = kept_orphans;
+    }
+
+    sort_view_type_groups(&mut by_type);
+    let mut base_views_count: usize = 0;
+    for i in 0usize..by_type.len() {
+        base_views_count += by_type[i].entries.len();
+    }
+
+    Result.Ok(ModelViewsReport {
+        model: str_util.make_string(model),
+        scope_module: str_util.clone_opt_string(scope_module),
+        only_local,
+        modules_scanned: module_names.len(),
+        base_views_count,
+        by_type,
+        orphan_extensions,
+    })
+}
+
+// --- `verify-refs` subcommand ---
+
+fn find_owner(owners: &Vec<XmlidOwner>, xmlid: &str) -> Option<String> {
+    // Sorted by xmlid -> binary search O(log N)
+    let mut lo: usize = 0;
+    let mut hi: usize = owners.len();
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2;
+        let c = str_util.cmp_str(owners[mid].xmlid.as_str(), xmlid);
+        if c == 0 {
+            return Option.Some(str_util.clone_string(&owners[mid].owner));
+        } else if c < 0 {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    Option.None
+}
+
+fn sort_owners(owners: &mut Vec<XmlidOwner>) {
+    let n = owners.len();
+    if n <= 1 { return; }
+    let mut gap = n / 2;
+    while gap > 0 {
+        let mut i = gap;
+        while i < n {
+            let tk = str_util.clone_string(&owners[i].xmlid);
+            let tv = str_util.clone_string(&owners[i].owner);
+            let mut j = i;
+            while j >= gap && str_util.cmp_str(owners[j - gap].xmlid.as_str(), tk.as_str()) > 0 {
+                let sk = str_util.clone_string(&owners[j - gap].xmlid);
+                let sv = str_util.clone_string(&owners[j - gap].owner);
+                owners[j].xmlid = sk;
+                owners[j].owner = sv;
+                j -= gap;
+            }
+            owners[j].xmlid = tk;
+            owners[j].owner = tv;
+            i += 1;
+        }
+        gap /= 2;
+    }
+}
+
+fn index_xmlids_for_modules(g: &graph.ModuleGraph, module_names: &Vec<String>) -> Vec<XmlidOwner> / {effects.ReadOnlyAudit} {
+    let mut owners: Vec<XmlidOwner> = Vec.new();
+    for i in 0usize..module_names.len() {
+        let midx = match graph.find_module_idx(&g.modules, module_names[i].as_str()) {
+            Option.Some(idx) => idx,
+            Option.None => continue,
+        };
+        let m = &g.modules[midx];
+        let scan = scan_module_xml(m.name.as_str(), m.path.as_str(), &m.manifest.data, &m.manifest.demo);
+        for d in 0usize..scan.defs.len() {
+            owners.push(XmlidOwner {
+                xmlid: str_util.clone_string(&scan.defs[d].xmlid),
+                owner: str_util.clone_string(&m.name),
+            });
+        }
+        for x in 0usize..scan.extra_xmlids.len() {
+            owners.push(XmlidOwner {
+                xmlid: str_util.clone_string(&scan.extra_xmlids[x]),
+                owner: str_util.clone_string(&m.name),
+            });
+        }
+    }
+    sort_owners(&mut owners);
+    // Keep first occurrence per xmlid
+    let mut deduped: Vec<XmlidOwner> = Vec.new();
+    for i in 0usize..owners.len() {
+        if deduped.len() == 0 || !str_eq(owners[i].xmlid.as_str(), deduped[deduped.len() - 1].xmlid.as_str()) {
+            deduped.push(XmlidOwner {
+                xmlid: str_util.clone_string(&owners[i].xmlid),
+                owner: str_util.clone_string(&owners[i].owner),
+            });
+        }
+    }
+    deduped
+}
+
+fn sorted_vec_contains(sorted: &Vec<String>, needle: &str) -> bool {
+    let mut lo: usize = 0;
+    let mut hi: usize = sorted.len();
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2;
+        let c = str_util.cmp_str(sorted[mid].as_str(), needle);
+        if c == 0 {
+            return true;
+        } else if c < 0 {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    false
+}
+
+pub fn verify_refs(g: &graph.ModuleGraph, mod_name: &str) -> Result<VerifyRefsReport, String> / {effects.ReadOnlyAudit} {
+    let none_models: Option<Vec<String>> = Option.None;
+    verify_refs_with_models(g, mod_name, &none_models)
+}
+
+pub fn verify_refs_with_models(
+    g: &graph.ModuleGraph,
+    mod_name: &str,
+    precomputed_models: &Option<Vec<String>>,
+) -> Result<VerifyRefsReport, String> / {effects.ReadOnlyAudit} {
+    let midx = match graph.find_module_idx(&g.modules, mod_name) {
+        Option.Some(idx) => idx,
+        Option.None => {
+            let mut msg = str_util.make_string("module '");
+            msg.push_str(mod_name);
+            msg.push_str("' not found in resolved addons_path");
+            return Result.Err(msg);
+        }
+    };
+    let info = &g.modules[midx];
+    let target_scan = scan_module_xml(info.name.as_str(), info.path.as_str(), &info.manifest.data, &info.manifest.demo);
+
+    let deps_closure = graph.transitive_depends_vec(g, mod_name);
+    let mut xmlid_owners = index_xmlids_for_modules(g, &deps_closure);
+
+    let mut known_models = match precomputed_models {
+        &Option.Some(ref ms) => str_util.clone_vec_string(ms),
+        &Option.None => model_cmd.collect_all_model_names(g, &deps_closure),
+    };
+    str_util.sort_strings(&mut known_models);
+
+    let mut models_by_xml_suffix: Vec<String> = Vec.new();
+    for i in 0usize..known_models.len() {
+        let mut suf = str_util.make_string("model_");
+        let u = str_util.replace_byte(known_models[i].as_str(), 46, 95);
+        suf.push_str(u.as_str());
+        models_by_xml_suffix.push(suf);
+    }
+    str_util.sort_strings(&mut models_by_xml_suffix);
+
+    let mut refs_checked: usize = 0;
+    let mut models_checked: usize = 0;
+    let mut dynamic_refs: Vec<RefFinding> = Vec.new();
+    let mut unresolved_xmlids: Vec<ExtractedRef> = Vec.new();
+    let mut unresolved_models: Vec<ExtractedRef> = Vec.new();
+
+    for i in 0usize..target_scan.refs.len() {
+        let r = &target_scan.refs[i];
+        let rk = r.kind.as_str();
+        if str_eq(rk, "dynamic") {
+            let p = graph.resolve_file_path(g, mod_name, r.file.as_str());
+            dynamic_refs.push(RefFinding {
+                ref_value: str_util.clone_string(&r.val),
+                kind: str_util.make_string("dynamic_ref"),
+                path: p,
+                file: str_util.clone_string(&r.file),
+                line: r.line,
+                detail: str_util.make_string("non-static QWeb expression (skipped)"),
+            });
+        } else if str_eq(rk, "model") {
+            models_checked += 1;
+            if !sorted_vec_contains(&known_models, r.val.as_str()) {
+                unresolved_models.push(ExtractedRef {
+                    val: str_util.clone_string(&r.val),
+                    kind: str_util.clone_string(&r.kind),
+                    file: str_util.clone_string(&r.file),
+                    line: r.line,
+                });
+            }
+        } else if str_eq(rk, "xmlid") {
+            refs_checked += 1;
+            let qualified = qualify_id(mod_name, r.val.as_str());
+            let short_id = match str_util.find_byte(qualified.as_str(), 46) {
+                Option.Some(dot) => str_util.slice_str(qualified.as_str(), dot + 1, qualified.as_bytes().len()),
+                Option.None => str_util.clone_string(&qualified),
+            };
+            let is_model_ref_ok = str_util.starts_with_str(short_id.as_str(), "model_")
+                && sorted_vec_contains(&models_by_xml_suffix, short_id.as_str());
+            let is_owned = match find_owner(&xmlid_owners, qualified.as_str()) {
+                Option.Some(_) => true,
+                Option.None => false,
+            };
+            if is_model_ref_ok || is_owned {
+                continue;
+            }
+            unresolved_xmlids.push(ExtractedRef {
+                val: str_util.clone_string(&r.val),
+                kind: str_util.clone_string(&r.kind),
+                file: str_util.clone_string(&r.file),
+                line: r.line,
+            });
+        }
+    }
+
+    let mut missing_refs: Vec<RefFinding> = Vec.new();
+    let mut undeclared_dependencies: Vec<RefFinding> = Vec.new();
+    let mut phase2_scanned = false;
+    let mut modules_scanned = deps_closure.len();
+
+    if unresolved_xmlids.len() > 0 || unresolved_models.len() > 0 {
+        let mut rest_modules: Vec<String> = Vec.new();
+        for i in 0usize..g.load_order.len() {
+            if !str_util.vec_contains_str(&deps_closure, g.load_order[i].as_str()) {
+                rest_modules.push(str_util.clone_string(&g.load_order[i]));
+            }
+        }
+        if rest_modules.len() > 0 {
+            phase2_scanned = true;
+            modules_scanned += rest_modules.len();
+            if unresolved_xmlids.len() > 0 {
+                let extra_owners = index_xmlids_for_modules(g, &rest_modules);
+                for oi in 0usize..extra_owners.len() {
+                    match find_owner(&xmlid_owners, extra_owners[oi].xmlid.as_str()) {
+                        Option.None => xmlid_owners.push(XmlidOwner {
+                            xmlid: str_util.clone_string(&extra_owners[oi].xmlid),
+                            owner: str_util.clone_string(&extra_owners[oi].owner),
+                        }),
+                        Option.Some(_) => {}
+                    }
+                }
+                sort_owners(&mut xmlid_owners);
+            }
+            let mut has_model_xmlid = false;
+            for ui in 0usize..unresolved_xmlids.len() {
+                if str_util.contains_str(unresolved_xmlids[ui].val.as_str(), "model_") {
+                    has_model_xmlid = true;
+                }
+            }
+            if unresolved_models.len() > 0 || has_model_xmlid {
+                let extra_models = model_cmd.collect_all_model_names(g, &rest_modules);
+                for mi in 0usize..extra_models.len() {
+                    let mut suf = str_util.make_string("model_");
+                    let u = str_util.replace_byte(extra_models[mi].as_str(), 46, 95);
+                    suf.push_str(u.as_str());
+                    models_by_xml_suffix.push(suf);
+                    known_models.push(str_util.clone_string(&extra_models[mi]));
+                }
+                str_util.sort_strings(&mut known_models);
+                str_util.sort_strings(&mut models_by_xml_suffix);
+            }
+        }
+
+        for i in 0usize..unresolved_models.len() {
+            let r = &unresolved_models[i];
+            if !sorted_vec_contains(&known_models, r.val.as_str()) {
+                let p = graph.resolve_file_path(g, mod_name, r.file.as_str());
+                missing_refs.push(RefFinding {
+                    ref_value: str_util.clone_string(&r.val),
+                    kind: str_util.make_string("missing_model"),
+                    path: p,
+                    file: str_util.clone_string(&r.file),
+                    line: r.line,
+                    detail: str_util.make_string("model not found in active addons_path"),
+                });
+            }
+        }
+
+        for i in 0usize..unresolved_xmlids.len() {
+            let r = &unresolved_xmlids[i];
+            let qualified = qualify_id(mod_name, r.val.as_str());
+            let (owner_mod, short_id) = match str_util.find_byte(qualified.as_str(), 46) {
+                Option.Some(dot) => (
+                    str_util.slice_str(qualified.as_str(), 0, dot),
+                    str_util.slice_str(qualified.as_str(), dot + 1, qualified.as_bytes().len()),
+                ),
+                Option.None => (str_util.make_string(mod_name), str_util.clone_string(&qualified)),
+            };
+
+            if str_util.starts_with_str(short_id.as_str(), "model_")
+                && sorted_vec_contains(&models_by_xml_suffix, short_id.as_str())
+            {
+                if !str_eq(owner_mod.as_str(), mod_name)
+                    && !str_util.vec_contains_str(&deps_closure, owner_mod.as_str())
+                    && !str_eq(owner_mod.as_str(), "base")
+                {
+                    let p = graph.resolve_file_path(g, mod_name, r.file.as_str());
+                    let mut det = str_util.make_string("target module '");
+                    det.push_str(owner_mod.as_str());
+                    det.push_str("' is not in depends closure of '");
+                    det.push_str(mod_name);
+                    det.push('\'');
+                    undeclared_dependencies.push(RefFinding {
+                        ref_value: str_util.clone_string(&r.val),
+                        kind: str_util.make_string("undeclared_dependency"),
+                        path: p,
+                        file: str_util.clone_string(&r.file),
+                        line: r.line,
+                        detail: det,
+                    });
+                }
+                continue;
+            }
+
+            match find_owner(&xmlid_owners, qualified.as_str()) {
+                Option.Some(found_owner) => {
+                    if !str_eq(found_owner.as_str(), mod_name)
+                        && !str_util.vec_contains_str(&deps_closure, found_owner.as_str())
+                        && !str_eq(found_owner.as_str(), "base")
+                    {
+                        let p = graph.resolve_file_path(g, mod_name, r.file.as_str());
+                        let mut det = str_util.make_string("XML ID exists in '");
+                        det.push_str(found_owner.as_str());
+                        det.push_str("', which is not in depends closure of '");
+                        det.push_str(mod_name);
+                        det.push('\'');
+                        undeclared_dependencies.push(RefFinding {
+                            ref_value: str_util.clone_string(&r.val),
+                            kind: str_util.make_string("undeclared_dependency"),
+                            path: p,
+                            file: str_util.clone_string(&r.file),
+                            line: r.line,
+                            detail: det,
+                        });
+                    }
+                }
+                Option.None => {
+                    let p = graph.resolve_file_path(g, mod_name, r.file.as_str());
+                    let mut det = str_util.make_string("XML ID '");
+                    det.push_str(qualified.as_str());
+                    det.push_str("' not found in active addons_path");
+                    missing_refs.push(RefFinding {
+                        ref_value: str_util.clone_string(&r.val),
+                        kind: str_util.make_string("missing_ref"),
+                        path: p,
+                        file: str_util.clone_string(&r.file),
+                        line: r.line,
+                        detail: det,
+                    });
+                }
+            }
+        }
+    }
+
+    let ok = missing_refs.len() == 0 && undeclared_dependencies.len() == 0;
+    Result.Ok(VerifyRefsReport {
+        mod_name: str_util.make_string(mod_name),
+        ok,
+        phase2_scanned,
+        modules_scanned,
+        refs_checked,
+        models_checked,
+        missing_refs,
+        undeclared_dependencies,
+        dynamic_refs,
+        xml_parse_errors: target_scan.parse_errors,
+    })
+}
+
+// --- JSON & Text Renderers ---
+
+fn write_xpaths_json(w: &mut json.JsonWriter, xpaths: &Vec<XpathOp>) {
+    if xpaths.len() == 0 { return; }
+    w.key("xpaths");
+    w.begin_array();
+    for i in 0usize..xpaths.len() {
+        w.array_begin_object();
+        w.field_str("expr", xpaths[i].expr.as_str());
+        w.field_str("position", xpaths[i].position.as_str());
+        w.field_usize("line", xpaths[i].line);
+        w.end_object();
+    }
+    w.end_array();
+}
+
+fn write_xmldef_json(w: &mut json.JsonWriter, d: &XmlDef) {
+    w.begin_object();
+    w.field_str("xmlid", d.xmlid.as_str());
+    w.field_str("module", d.mod_name.as_str());
+    w.field_bool("is_local", d.is_local);
+    w.field_str("kind", d.kind.as_str());
+    w.field_opt_str("model", &d.model);
+    w.field_opt_str("target_model", &d.target_model);
+    w.field_opt_str("view_type", &d.view_type);
+    w.field_opt_str("inherit_id", &d.inherit_id);
+    w.field_i32("priority", d.priority);
+    w.field_opt_str("mode", &d.mode);
+    w.field_str("path", d.path.as_str());
+    w.field_str("file", d.file.as_str());
+    w.field_usize("line", d.line);
+    write_xpaths_json(w, &d.xpaths);
+    w.field_str_vec_nonempty("t_calls", &d.t_calls);
+    w.end_object();
+}
+
+fn write_tree_node_json(w: &mut json.JsonWriter, n: &XmlTreeNode) {
+    w.array_begin_object();
+    w.field_str("xmlid", n.xmlid.as_str());
+    w.field_str("module", n.mod_name.as_str());
+    w.field_bool("is_local", n.is_local);
+    w.field_str("kind", n.kind.as_str());
+    w.field_i32("priority", n.priority);
+    w.field_opt_str("mode", &n.mode);
+    w.field_str("path", n.path.as_str());
+    w.field_str("file", n.file.as_str());
+    w.field_usize("line", n.line);
+    write_xpaths_json(w, &n.xpaths);
+    if n.children.len() > 0 {
+        w.key("children");
+        w.begin_array();
+        for i in 0usize..n.children.len() {
+            write_tree_node_json(w, &n.children[i]);
+        }
+        w.end_array();
+    }
+    w.end_object();
+}
+
+pub fn render_xml_json(r: &XmlChainReport, pretty: bool) -> String {
+    let mut w = json.JsonWriter.new(pretty);
+    w.begin_object();
+    w.field_str("query", r.query.as_str());
+    w.field_bool("found", r.found);
+    w.field_opt_str("scope_module", &r.scope_module);
+    w.field_usize("modules_scanned", r.modules_scanned);
+    if r.ancestors.len() > 0 {
+        w.key("ancestors");
+        w.begin_array();
+        for i in 0usize..r.ancestors.len() {
+            w.before_entry();
+            write_xmldef_json(&mut w, &r.ancestors[i]);
+        }
+        w.end_array();
+    }
+    match &r.target {
+        &Option.Some(ref t) => {
+            w.key("target");
+            write_xmldef_json(&mut w, t);
+        }
+        &Option.None => {}
+    }
+    if r.descendants.len() > 0 {
+        w.key("descendants");
+        w.begin_array();
+        for i in 0usize..r.descendants.len() {
+            write_tree_node_json(&mut w, &r.descendants[i]);
+        }
+        w.end_array();
+    }
+    w.field_str_vec_nonempty("t_calls_out", &r.t_calls_out);
+    w.field_str_vec_nonempty("t_calls_in", &r.t_calls_in);
+    w.end_object();
+    w.buf
+}
+
+pub fn render_views_json(r: &ModelViewsReport, pretty: bool) -> String {
+    let mut w = json.JsonWriter.new(pretty);
+    w.begin_object();
+    w.field_str("model", r.model.as_str());
+    w.field_opt_str("scope_module", &r.scope_module);
+    w.field_bool("only_local", r.only_local);
+    w.field_usize("modules_scanned", r.modules_scanned);
+    w.field_usize("base_views_count", r.base_views_count);
+    if r.by_type.len() > 0 {
+        w.key("by_type");
+        w.begin_object();
+        for gi in 0usize..r.by_type.len() {
+            w.key(r.by_type[gi].view_type.as_str());
+            w.begin_array();
+            for ei in 0usize..r.by_type[gi].entries.len() {
+                let e = &r.by_type[gi].entries[ei];
+                w.array_begin_object();
+                w.field_str("xmlid", e.xmlid.as_str());
+                w.field_str("module", e.mod_name.as_str());
+                w.field_bool("is_local", e.is_local);
+                w.field_i32("priority", e.priority);
+                w.field_opt_str("mode", &e.mode);
+                w.field_str("path", e.path.as_str());
+                w.field_str("file", e.file.as_str());
+                w.field_usize("line", e.line);
+                if e.extensions.len() > 0 {
+                    w.key("extensions");
+                    w.begin_array();
+                    for xi in 0usize..e.extensions.len() {
+                        write_tree_node_json(&mut w, &e.extensions[xi]);
+                    }
+                    w.end_array();
+                }
+                w.end_object();
+            }
+            w.end_array();
+        }
+        w.end_object();
+    }
+    if r.orphan_extensions.len() > 0 {
+        w.key("orphan_extensions");
+        w.begin_array();
+        for i in 0usize..r.orphan_extensions.len() {
+            w.before_entry();
+            write_xmldef_json(&mut w, &r.orphan_extensions[i]);
+        }
+        w.end_array();
+    }
+    w.end_object();
+    w.buf
+}
+
+fn write_ref_findings_json(w: &mut json.JsonWriter, key: &str, items: &Vec<RefFinding>) {
+    if items.len() == 0 { return; }
+    w.key(key);
+    w.begin_array();
+    for i in 0usize..items.len() {
+        let f = &items[i];
+        w.array_begin_object();
+        w.field_str("ref_value", f.ref_value.as_str());
+        w.field_str("kind", f.kind.as_str());
+        w.field_str("path", f.path.as_str());
+        w.field_str("file", f.file.as_str());
+        w.field_usize("line", f.line);
+        w.field_str("detail", f.detail.as_str());
+        w.end_object();
+    }
+    w.end_array();
+}
+
+pub fn write_verify_refs_fields(w: &mut json.JsonWriter, r: &VerifyRefsReport) {
+    w.field_str("module", r.mod_name.as_str());
+    w.field_bool("ok", r.ok);
+    w.field_bool("phase2_scanned", r.phase2_scanned);
+    w.field_usize("modules_scanned", r.modules_scanned);
+    w.field_usize("refs_checked", r.refs_checked);
+    w.field_usize("models_checked", r.models_checked);
+    write_ref_findings_json(w, "missing_refs", &r.missing_refs);
+    write_ref_findings_json(w, "undeclared_dependencies", &r.undeclared_dependencies);
+    write_ref_findings_json(w, "dynamic_refs", &r.dynamic_refs);
+    w.field_str_vec_nonempty("xml_parse_errors", &r.xml_parse_errors);
+}
+
+pub fn render_verify_refs_json(r: &VerifyRefsReport, pretty: bool) -> String {
+    let mut w = json.JsonWriter.new(pretty);
+    w.begin_object();
+    write_verify_refs_fields(&mut w, r);
+    w.end_object();
+    w.buf
+}
+
+fn push_indent_spaces(buf: &mut String, depth: usize) {
+    for step in 0usize..depth {
+        buf.push_str("  ");
+    }
+}
+
+fn render_tree_node_text(node: &XmlTreeNode, depth: usize, lines: &mut Vec<String>) {
+    let mut l = String.new();
+    push_indent_spaces(&mut l, depth);
+    l.push_str("v ");
+    l.push_str(node.xmlid.as_str());
+    l.push_str(" [");
+    l.push_str(node.kind.as_str());
+    l.push_str(" p=");
+    let ps = str_util.i32_to_string(node.priority);
+    l.push_str(ps.as_str());
+    l.push(']');
+    if node.is_local {
+        l.push_str(" [local]");
+    }
+    l.push_str(" (");
+    l.push_str(node.path.as_str());
+    l.push(':');
+    let ls = str_util.usize_to_string(node.line);
+    l.push_str(ls.as_str());
+    l.push(')');
+    lines.push(l);
+
+    for i in 0usize..node.xpaths.len() {
+        let mut xl = String.new();
+        push_indent_spaces(&mut xl, depth);
+        xl.push_str("  - xpath [");
+        xl.push_str(node.xpaths[i].position.as_str());
+        xl.push_str("] ");
+        xl.push_str(node.xpaths[i].expr.as_str());
+        xl.push_str(" (L");
+        let xls = str_util.usize_to_string(node.xpaths[i].line);
+        xl.push_str(xls.as_str());
+        xl.push(')');
+        lines.push(xl);
+    }
+
+    for i in 0usize..node.children.len() {
+        render_tree_node_text(&node.children[i], depth + 1, lines);
+    }
+}
+
+pub fn render_xml_text(r: &XmlChainReport) -> String {
+    let mut lines: Vec<String> = Vec.new();
+    if !r.found {
+        let mut l = str_util.make_string("XML ID '");
+        l.push_str(r.query.as_str());
+        l.push_str("' not found (scanned ");
+        let ms = str_util.usize_to_string(r.modules_scanned);
+        l.push_str(ms.as_str());
+        l.push_str(" modules)");
+        lines.push(l);
+        return str_util.join_strings(&lines, "\n");
+    }
+
+    let mut hdr = str_util.make_string("XML Chain: ");
+    hdr.push_str(r.query.as_str());
+    hdr.push_str(" (scanned ");
+    let ms = str_util.usize_to_string(r.modules_scanned);
+    hdr.push_str(ms.as_str());
+    hdr.push_str(" modules)");
+    lines.push(hdr);
+
+    if r.ancestors.len() > 0 {
+        lines.push(str_util.make_string("Ancestors:"));
+        for i in 0usize..r.ancestors.len() {
+            let a = &r.ancestors[i];
+            let mut l = str_util.make_string("  ^ ");
+            l.push_str(a.xmlid.as_str());
+            l.push_str(" [");
+            l.push_str(a.kind.as_str());
+            l.push_str(" p=");
+            let ps = str_util.i32_to_string(a.priority);
+            l.push_str(ps.as_str());
+            l.push(']');
+            if a.is_local { l.push_str(" [local]"); }
+            l.push_str(" (");
+            l.push_str(a.path.as_str());
+            l.push(':');
+            let ls = str_util.usize_to_string(a.line);
+            l.push_str(ls.as_str());
+            l.push(')');
+            lines.push(l);
+        }
+    }
+
+    match &r.target {
+        &Option.Some(ref t) => {
+            let mut l = str_util.make_string("Target: ");
+            l.push_str(t.xmlid.as_str());
+            l.push_str(" [");
+            l.push_str(t.kind.as_str());
+            l.push_str(" p=");
+            let ps = str_util.i32_to_string(t.priority);
+            l.push_str(ps.as_str());
+            l.push(']');
+            if t.is_local { l.push_str(" [local]"); }
+            l.push_str(" (");
+            l.push_str(t.path.as_str());
+            l.push(':');
+            let ls = str_util.usize_to_string(t.line);
+            l.push_str(ls.as_str());
+            l.push(')');
+            lines.push(l);
+            for i in 0usize..t.xpaths.len() {
+                let mut xl = str_util.make_string("  - xpath [");
+                xl.push_str(t.xpaths[i].position.as_str());
+                xl.push_str("] ");
+                xl.push_str(t.xpaths[i].expr.as_str());
+                xl.push_str(" (L");
+                let xls = str_util.usize_to_string(t.xpaths[i].line);
+                xl.push_str(xls.as_str());
+                xl.push(')');
+                lines.push(xl);
+            }
+        }
+        &Option.None => {}
+    }
+
+    if r.descendants.len() > 0 {
+        lines.push(str_util.make_string("Descendants:"));
+        for i in 0usize..r.descendants.len() {
+            render_tree_node_text(&r.descendants[i], 1, &mut lines);
+        }
+    }
+    if r.t_calls_out.len() > 0 {
+        let mut l = str_util.make_string("t-call out: ");
+        let j = str_util.join_strings(&r.t_calls_out, ", ");
+        l.push_str(j.as_str());
+        lines.push(l);
+    }
+    if r.t_calls_in.len() > 0 {
+        let mut l = str_util.make_string("t-call in: ");
+        let j = str_util.join_strings(&r.t_calls_in, ", ");
+        l.push_str(j.as_str());
+        lines.push(l);
+    }
+    str_util.join_strings(&lines, "\n")
+}
+
+pub fn render_views_text(r: &ModelViewsReport) -> String {
+    let mut lines: Vec<String> = Vec.new();
+    let mut hdr = str_util.make_string("Views for ");
+    hdr.push_str(r.model.as_str());
+    match &r.scope_module {
+        &Option.Some(ref s) => {
+            hdr.push_str(" (scope: ");
+            hdr.push_str(s.as_str());
+            hdr.push(')');
+        }
+        &Option.None => {}
+    }
+    if r.only_local {
+        hdr.push_str(" [only-local]");
+    }
+    hdr.push_str(" | scanned ");
+    let ms = str_util.usize_to_string(r.modules_scanned);
+    hdr.push_str(ms.as_str());
+    hdr.push_str(" modules | ");
+    let bc = str_util.usize_to_string(r.base_views_count);
+    hdr.push_str(bc.as_str());
+    hdr.push_str(" base view(s)");
+    lines.push(hdr);
+
+    for gi in 0usize..r.by_type.len() {
+        let grp = &r.by_type[gi];
+        let mut gh = str_util.make_string("\n[");
+        gh.push_str(grp.view_type.as_str());
+        gh.push_str("] (");
+        let en = str_util.usize_to_string(grp.entries.len());
+        gh.push_str(en.as_str());
+        gh.push(')');
+        lines.push(gh);
+
+        for ei in 0usize..grp.entries.len() {
+            let e = &grp.entries[ei];
+            let mut l = str_util.make_string("  * ");
+            l.push_str(e.xmlid.as_str());
+            l.push_str(" [p=");
+            let ps = str_util.i32_to_string(e.priority);
+            l.push_str(ps.as_str());
+            l.push(']');
+            if e.is_local { l.push_str(" [local]"); }
+            l.push_str(" (");
+            l.push_str(e.path.as_str());
+            l.push(':');
+            let ls = str_util.usize_to_string(e.line);
+            l.push_str(ls.as_str());
+            l.push(')');
+            lines.push(l);
+            for xi in 0usize..e.extensions.len() {
+                render_tree_node_text(&e.extensions[xi], 2, &mut lines);
+            }
+        }
+    }
+
+    if r.orphan_extensions.len() > 0 {
+        let mut oh = str_util.make_string("\nOrphan extensions (");
+        let on = str_util.usize_to_string(r.orphan_extensions.len());
+        oh.push_str(on.as_str());
+        oh.push_str("):");
+        lines.push(oh);
+        for i in 0usize..r.orphan_extensions.len() {
+            let o = &r.orphan_extensions[i];
+            let mut l = str_util.make_string("  - ");
+            l.push_str(o.xmlid.as_str());
+            if o.is_local { l.push_str(" [local]"); }
+            l.push_str(" -> ");
+            match &o.inherit_id {
+                &Option.Some(ref inh) => l.push_str(inh.as_str()),
+                &Option.None => l.push('?'),
+            }
+            l.push_str(" (");
+            l.push_str(o.path.as_str());
+            l.push(':');
+            let ls = str_util.usize_to_string(o.line);
+            l.push_str(ls.as_str());
+            l.push(')');
+            lines.push(l);
+        }
+    }
+
+    str_util.join_strings(&lines, "\n")
+}
+
+pub fn render_verify_refs_text(r: &VerifyRefsReport) -> String {
+    let mut lines: Vec<String> = Vec.new();
+    let mut hdr = str_util.make_string("verify-refs ");
+    hdr.push_str(r.mod_name.as_str());
+    hdr.push_str(": ");
+    hdr.push_str(if r.ok { "OK" } else { "FAILED" });
+    hdr.push_str(" (scanned=");
+    let s1 = str_util.usize_to_string(r.modules_scanned);
+    hdr.push_str(s1.as_str());
+    hdr.push_str(", phase2=");
+    hdr.push_str(if r.phase2_scanned { "true" } else { "false" });
+    hdr.push_str(", refs=");
+    let s2 = str_util.usize_to_string(r.refs_checked);
+    hdr.push_str(s2.as_str());
+    hdr.push_str(", models=");
+    let s3 = str_util.usize_to_string(r.models_checked);
+    hdr.push_str(s3.as_str());
+    hdr.push_str(", missing=");
+    let s4 = str_util.usize_to_string(r.missing_refs.len());
+    hdr.push_str(s4.as_str());
+    hdr.push_str(", undeclared_deps=");
+    let s5 = str_util.usize_to_string(r.undeclared_dependencies.len());
+    hdr.push_str(s5.as_str());
+    hdr.push_str(", dynamic=");
+    let s6 = str_util.usize_to_string(r.dynamic_refs.len());
+    hdr.push_str(s6.as_str());
+    hdr.push(')');
+    lines.push(hdr);
+
+    if r.missing_refs.len() > 0 {
+        lines.push(str_util.make_string("Missing references:"));
+        for i in 0usize..r.missing_refs.len() {
+            let f = &r.missing_refs[i];
+            let mut l = str_util.make_string("  - [");
+            l.push_str(f.kind.as_str());
+            l.push_str("] ");
+            l.push_str(f.ref_value.as_str());
+            l.push_str(" (");
+            l.push_str(f.path.as_str());
+            l.push(':');
+            let ls = str_util.usize_to_string(f.line);
+            l.push_str(ls.as_str());
+            l.push_str(") — ");
+            l.push_str(f.detail.as_str());
+            lines.push(l);
+        }
+    }
+
+    if r.undeclared_dependencies.len() > 0 {
+        lines.push(str_util.make_string("Undeclared dependencies:"));
+        for i in 0usize..r.undeclared_dependencies.len() {
+            let f = &r.undeclared_dependencies[i];
+            let mut l = str_util.make_string("  - ");
+            l.push_str(f.ref_value.as_str());
+            l.push_str(" (");
+            l.push_str(f.path.as_str());
+            l.push(':');
+            let ls = str_util.usize_to_string(f.line);
+            l.push_str(ls.as_str());
+            l.push_str(") — ");
+            l.push_str(f.detail.as_str());
+            lines.push(l);
+        }
+    }
+
+    if r.xml_parse_errors.len() > 0 {
+        lines.push(str_util.make_string("XML parse errors:"));
+        for i in 0usize..r.xml_parse_errors.len() {
+            let mut l = str_util.make_string("  - ");
+            l.push_str(r.xml_parse_errors[i].as_str());
+            lines.push(l);
+        }
+    }
+
+    str_util.join_strings(&lines, "\n")
+}
