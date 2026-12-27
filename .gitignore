@@ -2,5 +2,6 @@
 /*.o
 /*.ll
 /*.out
+.blood/
 .blood-cache/
 __pycache__/

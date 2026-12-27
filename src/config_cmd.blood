@@ -1,533 +1,312 @@
-// `config` subcommand (Slice 20).
-//
-// Mirrors Rust `src/config_cmd.rs`:
-// Inventories `ir.config_parameter` XML records (with automatic secret value
-// redaction), `res.config.settings` fields (`config_parameter=`), and
-// `get_param`/`set_param` Python calls.
-
-mod effects;
-mod graph;
-mod json;
-mod model_cmd;
-mod posix;
-mod py_ast;
-mod str_util;
-mod xml_parser;
+namespace odoo_inspect.config_cmd
 
 pub struct ConfigParamOccurrence {
-    pub key: String,
-    pub kind: String,
-    pub mod_name: String,
-    pub is_local: bool,
-    pub path: String,
-    pub file: String,
-    pub line: usize,
-    pub detail: Option<String>,
+    pub key: str
+    pub kind: str
+    pub mod_name: str
+    pub is_local: bool
+    pub path: str
+    pub file: str
+    pub line: u64
+    pub detail: Option<str>
 }
 
 pub struct ConfigReport {
-    pub scope_module: Option<String>,
-    pub key_filter: Option<String>,
-    pub only_local: bool,
-    pub modules_scanned: usize,
-    pub unique_keys_count: usize,
-    pub occurrences_count: usize,
-    pub keys: Vec<String>,
-    pub occurrences: Vec<ConfigParamOccurrence>,
+    pub scope_module: Option<str>
+    pub key_filter: Option<str>
+    pub only_local: bool
+    pub modules_scanned: u64
+    pub unique_keys_count: u64
+    pub occurrences_count: u64
+    pub keys: Vec<str>
+    pub occurrences: Vec<ConfigParamOccurrence>
 }
 
 pub struct ConfigQuery {
-    pub scope_module: Option<String>,
-    pub key_filter: Option<String>,
-    pub only_local: bool,
+    pub scope_module: Option<str>
+    pub key_filter: Option<str>
+    pub only_local: bool
 }
 
-fn is_secret_key(key: &str) -> bool {
-    let lower = str_util.to_ascii_lowercase(key);
-    let ls = lower.as_str();
-    str_util.contains_str(ls, "secret")
-        || str_util.contains_str(ls, "token")
-        || str_util.contains_str(ls, "password")
-        || str_util.contains_str(ls, "passwd")
-        || str_util.contains_str(ls, "api_key")
-        || str_util.contains_str(ls, "apikey")
-        || str_util.contains_str(ls, "private_key")
-        || str_util.contains_str(ls, "credential")
+priv fn is_secret_key(key: str) -> bool {
+    let low = odoo_inspect.util.to_ascii_lower(key)
+    low.contains("secret") || low.contains("token") || low.contains("password") || low.contains("passwd")
+        || low.contains("api_key") || low.contains("apikey") || low.contains("private_key") || low.contains("credential")
 }
 
-fn scan_py_config(
-    src: &str,
-    mod_name: &str,
+priv fn scan_py_config(
+    src: str,
+    mod_name: str,
     is_local: bool,
-    canon: &str,
-    rel: &str,
-    out: &mut Vec<ConfigParamOccurrence>,
+    canon: str,
+    rel: str,
+    mut out: Vec<ConfigParamOccurrence>,
 ) {
-    let toks = py_ast.tokenize_python(src);
-    let len = toks.len();
-    let mut pos: usize = 0;
+    let toks = odoo_inspect.py_ast.tokenize_python(src)
+    let len = toks.len()
+    let pos: u64 = 0
+    let last_assign_ident: Option<str> = .None
+    let last_assign_line: u64 = 0
 
     while pos < len {
-        let is_ident = match &toks[pos].kind { &py_ast.PyTokKind.Ident => true, _ => false };
-        if !is_ident {
-            pos += 1;
-            continue;
+        // Track enclosing `ident = ...` or `ident: Type = ...` for settings_field detail
+        if toks[pos].kind is .Ident && pos + 1 < len && (toks[pos + 1].kind is .Eq || toks[pos + 1].kind is .Colon) {
+            let is_assign = if toks[pos + 1].kind is .Eq {
+                true
+            } else {
+                let sc = pos + 2
+                let d: i64 = 0
+                let found_eq = false
+                while sc < len && !(d == 0 && (toks[sc].kind is .Newline || toks[sc].kind is .Eof)) {
+                    if d == 0 && toks[sc].kind is .Eq { found_eq = true; break }
+                    let tk = toks[sc].kind
+                    if tk is .LParen || tk is .LBracket || tk is .LBrace { d += 1 }
+                    else if tk is .RParen || tk is .RBracket || tk is .RBrace { if d > 0 { d -= 1 } }
+                    sc += 1
+                }
+                found_eq
+            }
+            if is_assign {
+                last_assign_ident = .Some(toks[pos].text.clone())
+                last_assign_line = toks[pos].line
+            }
         }
 
-        // 1. Check `get_param(...)` / `set_param(...)` preceded by `.`
-        let name = toks[pos].text.as_str();
-        if (str_eq(name, "get_param") || str_eq(name, "set_param"))
-            && pos > 0
-            && pos + 1 < len
+        // 1. `.get_param(...)` / `.set_param(...)`
+        if toks[pos].kind is .Ident && (toks[pos].text == "get_param" || toks[pos].text == "set_param")
+            && pos > 0 && toks[pos - 1].kind is .Dot && pos + 1 < len && toks[pos + 1].kind is .LParen
         {
-            let prev_dot = match &toks[pos - 1].kind { &py_ast.PyTokKind.Dot => true, _ => false };
-            let next_lp = match &toks[pos + 1].kind { &py_ast.PyTokKind.LParen => true, _ => false };
-            if prev_dot && next_lp {
-                // Find the call's starting line (matching tree-sitter `node.start_position().row + 1`
-                // of the call expression: walk back over dotted receiver chain if on same expression,
-                // wait: usually `self.env[...].get_param(...)` starts on the same line as `get_param`
-                // or earlier on multiline chains. Let's walk back to the start of the call on the same statement!)
-                let call_line = call_start_line(&toks, pos);
-                let ar = py_ast.parse_call_args(&toks, pos + 1, len);
-                let mut key_opt: Option<String> = Option.None;
-                let mut p_idx: usize = 0;
-                for ai in 0usize..ar.args.len() {
-                    match &ar.args[ai].keyword {
-                        &Option.Some(ref kw) => {
-                            if str_eq(kw.as_str(), "key") {
-                                key_opt = py_ast.expr_as_str(&ar.args[ai].val);
+            let kind = toks[pos].text.clone()
+            // Match Rust line: start of call node (receiver start line, usually same line as `.get_param`)
+            let call_line = toks[pos].line
+            let (pa, ka, _) = odoo_inspect.py_ast.parse_call_args(toks, pos + 1, len)
+            let key: Option<str> = match odoo_inspect.py_ast.find_kw_str(ka, "key") {
+                .Some(k) => .Some(k),
+                .None => if !pa.is_empty() { odoo_inspect.py_ast.expr_as_str(pa[0]) } else { .None },
+            }
+            if key is .Some(k) {
+                out.push(ConfigParamOccurrence {
+                    key: k,
+                    kind,
+                    mod_name: mod_name.clone(),
+                    is_local,
+                    path: canon.clone(),
+                    file: rel.clone(),
+                    line: call_line,
+                    detail: .None,
+                })
+            }
+            pos += 1
+            continue
+        }
+
+        // 2. `fields.<Type>(..., config_parameter="...", ...)`
+        if toks[pos].kind is .Ident && toks[pos].text == "fields"
+            && pos + 3 < len && toks[pos + 1].kind is .Dot && toks[pos + 2].kind is .Ident && toks[pos + 3].kind is .LParen
+        {
+            let p = pos + 4
+            let d: i64 = 1
+            while p < len && d > 0 {
+                let tk = toks[p].kind
+                if tk is .LParen || tk is .LBracket || tk is .LBrace { d += 1 }
+                else if tk is .RParen || tk is .RBracket || tk is .RBrace { d -= 1; if d == 0 { break } }
+                if d == 1 && tk is .Ident && toks[p].text == "config_parameter" && p + 1 < len && toks[p + 1].kind is .Eq {
+                    let arg_line = toks[p].line
+                    let (val, nx) = odoo_inspect.py_ast.parse_expr(toks, p + 2, len)
+                    if odoo_inspect.py_ast.expr_as_str(val) is .Some(k) {
+                        let detail: Option<str> = if last_assign_line <= toks[pos].line && toks[pos].line - last_assign_line <= 3 {
+                            match last_assign_ident {
+                                .Some(fnm) => .Some("field $fnm"),
+                                .None => .None,
                             }
+                        } else {
+                            .None
                         }
-                        &Option.None => {
-                            let k_none = match &key_opt { &Option.None => true, &Option.Some(_) => false };
-                            if p_idx == 0 && k_none {
-                                key_opt = py_ast.expr_as_str(&ar.args[ai].val);
-                            }
-                            p_idx += 1;
-                        }
-                    }
-                }
-                match key_opt {
-                    Option.Some(k) => {
                         out.push(ConfigParamOccurrence {
                             key: k,
-                            kind: str_util.make_string(name),
-                            mod_name: str_util.make_string(mod_name),
+                            kind: "settings_field",
+                            mod_name: mod_name.clone(),
                             is_local,
-                            path: str_util.make_string(canon),
-                            file: str_util.make_string(rel),
-                            line: call_line,
-                            detail: Option.None,
-                        });
+                            path: canon.clone(),
+                            file: rel.clone(),
+                            line: arg_line,
+                            detail,
+                        })
                     }
-                    Option.None => {}
+                    p = nx
+                    continue
                 }
+                p += 1
             }
         }
 
-        // 2. Check `fields.X(..., config_parameter="...")`
-        if str_eq(name, "fields") && pos + 3 < len {
-            let is_dot = match &toks[pos + 1].kind { &py_ast.PyTokKind.Dot => true, _ => false };
-            let is_ft = match &toks[pos + 2].kind { &py_ast.PyTokKind.Ident => true, _ => false };
-            let is_lp = match &toks[pos + 3].kind { &py_ast.PyTokKind.LParen => true, _ => false };
-            if is_dot && is_ft && is_lp {
-                // Check enclosing field assignment `field_name = fields.X(`
-                let enclosing: Option<String> = if pos >= 2 {
-                    let prev_eq = match &toks[pos - 1].kind { &py_ast.PyTokKind.Eq => true, _ => false };
-                    let prev_id = match &toks[pos - 2].kind { &py_ast.PyTokKind.Ident => true, _ => false };
-                    if prev_eq && prev_id {
-                        Option.Some(str_util.clone_string(&toks[pos - 2].text))
-                    } else {
-                        Option.None
-                    }
-                } else {
-                    Option.None
-                };
-
-                // Scan inside the call's parentheses for `config_parameter = "..."`
-                let mut scan = pos + 4;
-                let mut depth: i32 = 1;
-                while scan < len && depth > 0 {
-                    match &toks[scan].kind {
-                        &py_ast.PyTokKind.LParen => { depth += 1; scan += 1; }
-                        &py_ast.PyTokKind.RParen => { depth -= 1; scan += 1; }
-                        &py_ast.PyTokKind.Ident => {
-                            if depth == 1 && str_eq(toks[scan].text.as_str(), "config_parameter") && scan + 2 < len {
-                                let is_eq = match &toks[scan + 1].kind { &py_ast.PyTokKind.Eq => true, _ => false };
-                                if is_eq {
-                                    let kw_line = toks[scan].line;
-                                    let er = py_ast.parse_expr(&toks, scan + 2, len);
-                                    match py_ast.expr_as_str(&er.expr) {
-                                        Option.Some(k) => {
-                                            let detail = match &enclosing {
-                                                &Option.Some(ref ef) => {
-                                                    let mut d = str_util.make_string("field ");
-                                                    d.push_str(ef.as_str());
-                                                    Option.Some(d)
-                                                }
-                                                &Option.None => Option.None,
-                                            };
-                                            out.push(ConfigParamOccurrence {
-                                                key: k,
-                                                kind: str_util.make_string("settings_field"),
-                                                mod_name: str_util.make_string(mod_name),
-                                                is_local,
-                                                path: str_util.make_string(canon),
-                                                file: str_util.make_string(rel),
-                                                line: kw_line,
-                                                detail,
-                                            });
-                                        }
-                                        Option.None => {}
-                                    }
-                                    scan = er.next_pos;
-                                    continue;
-                                }
-                            }
-                            scan += 1;
-                        }
-                        _ => { scan += 1; }
-                    }
-                }
-            }
-        }
-
-        pos += 1;
+        pos += 1
     }
 }
 
-fn call_start_line(toks: &Vec<py_ast.PyToken>, method_pos: usize) -> usize {
-    // Walk backwards over the receiver chain (`a.b[c].d().get_param`) to find the start line of the call expression
-    let mut cur = method_pos;
-    let mut keep = true;
-    while keep && cur >= 2 {
-        let is_dot = match &toks[cur - 1].kind { &py_ast.PyTokKind.Dot => true, _ => false };
-        if !is_dot {
-            keep = false;
-        } else {
-            let prev = cur - 2;
-            match &toks[prev].kind {
-                &py_ast.PyTokKind.Ident => { cur = prev; }
-                &py_ast.PyTokKind.RParen => {
-                    let mut d: i32 = 1;
-                    let mut k = prev;
-                    while k > 0 && d > 0 {
-                        k -= 1;
-                        match &toks[k].kind {
-                            &py_ast.PyTokKind.RParen => { d += 1; }
-                            &py_ast.PyTokKind.LParen => { d -= 1; }
-                            _ => {}
-                        }
-                    }
-                    if k > 0 {
-                        match &toks[k - 1].kind {
-                            &py_ast.PyTokKind.Ident => { cur = k - 1; }
-                            _ => { cur = k; keep = false; }
-                        }
-                    } else {
-                        cur = k; keep = false;
-                    }
+pub fn inspect_config(g: odoo_inspect.graph.ModuleGraph, query: ConfigQuery) -> ConfigReport needs { std.sys.Fs } fails { odoo_inspect.util.AppError } {
+    let module_names: Vec<str> = match query.scope_module {
+        .Some(scope) => odoo_inspect.graph.scope_module_names(g, .Some(scope.clone()))?,
+        .None => {
+            if query.only_local {
+                let lm: Vec<str> = []
+                for m in g.load_order {
+                    if odoo_inspect.graph.is_local_module(g, m) { lm.push(m.clone()) }
                 }
-                &py_ast.PyTokKind.RBracket => {
-                    let mut d: i32 = 1;
-                    let mut k = prev;
-                    while k > 0 && d > 0 {
-                        k -= 1;
-                        match &toks[k].kind {
-                            &py_ast.PyTokKind.RBracket => { d += 1; }
-                            &py_ast.PyTokKind.LBracket => { d -= 1; }
-                            _ => {}
-                        }
-                    }
-                    if k > 0 {
-                        match &toks[k - 1].kind {
-                            &py_ast.PyTokKind.Ident => { cur = k - 1; }
-                            _ => { cur = k; keep = false; }
-                        }
-                    } else {
-                        cur = k; keep = false;
-                    }
-                }
-                _ => { keep = false; }
+                lm
+            } else {
+                g.load_order.clone()
             }
-        }
+        },
     }
-    toks[cur].line
-}
 
-fn scan_module_config(g: &graph.ModuleGraph, mod_name: &str, out: &mut Vec<ConfigParamOccurrence>) / {effects.ReadOnlyAudit} {
-    let midx = match graph.find_module_idx(&g.modules, mod_name) {
-        Option.Some(idx) => idx,
-        Option.None => { return; }
-    };
-    let info = &g.modules[midx];
-    let is_local = info.is_local;
+    let occurrences: Vec<ConfigParamOccurrence> = []
+    for mod_name in module_names {
+        let idx = match g.name_to_idx.lookup(mod_name) { .Some(i) => i, .None => continue }
+        let m = g.modules[idx]
+        let is_local = m.is_local
 
-    let mut rels: Vec<String> = Vec.new();
-    for i in 0usize..info.manifest.data.len() { rels.push(str_util.clone_string(&info.manifest.data[i])); }
-    for i in 0usize..info.manifest.demo.len() { rels.push(str_util.clone_string(&info.manifest.demo[i])); }
+        for full in odoo_inspect.xml_index.manifest_xml_files(m.path, m.manifest.data, m.manifest.demo) {
+            let text = match odoo_inspect.util.read_file_lossy(full) { .Some(t) => t, .None => continue }
+            if !text.contains("ir.config_parameter") { continue }
+            let doc = match odoo_inspect.xml_dom.parse_xml(text) { .Ok(d) => d, .Err(_) => continue }
+            let rel = odoo_inspect.util.rel_path(full, m.path)
+            let canon = odoo_inspect.graph.resolve_file_path(g, mod_name, rel)
 
-    for ri in 0usize..rels.len() {
-        let rel = rels[ri].as_str();
-        if !str_util.ends_with_str(rel, ".xml") { continue; }
-        let full = str_util.path_join(info.path.as_str(), rel);
-        let text = match posix.read_file_to_string(full.as_str()) { Option.Some(t) => t, Option.None => continue };
-        if !str_util.contains_str(text.as_str(), "ir.config_parameter") { continue; }
-        let doc = match xml_parser.parse_xml(text.as_str()) { Result.Ok(d) => d, Result.Err(_) => continue };
-        let canon = graph.resolve_file_path(g, mod_name, rel);
-        let elems = xml_parser.all_elements(&doc);
-
-        for ei in 0usize..elems.len() {
-            let nid = elems[ei];
-            if !str_eq(doc.nodes[nid].tag.as_str(), "record") { continue; }
-            let is_cp = match xml_parser.attr(&doc, nid, "model") {
-                Option.Some(m) => str_eq(m.as_str(), "ir.config_parameter"),
-                Option.None => false,
-            };
-            if !is_cp { continue; }
-            let mut key: Option<String> = Option.None;
-            let mut value: Option<String> = Option.None;
-            let children = &doc.nodes[nid].children;
-            for ci in 0usize..children.len() {
-                let cid = children[ci];
-                if !doc.nodes[cid].is_elem || !str_eq(doc.nodes[cid].tag.as_str(), "field") { continue; }
-                let fname = match xml_parser.attr(&doc, cid, "name") { Option.Some(v) => v, Option.None => String.new() };
-                if str_eq(fname.as_str(), "key") {
-                    match xml_parser.node_text(&doc, cid) {
-                        Option.Some(t) => { let tt = str_util.trim_str(t.as_str()); if tt.len() > 0 { key = Option.Some(tt); } }
-                        Option.None => {}
-                    }
-                } else if str_eq(fname.as_str(), "value") {
-                    match xml_parser.node_text(&doc, cid) {
-                        Option.Some(t) => { let tt = str_util.trim_str(t.as_str()); if tt.len() > 0 { value = Option.Some(tt); } }
-                        Option.None => {}
+            for nid in 0..doc.nodes.len() {
+                if doc.nodes[nid].tag != "record" { continue }
+                if (odoo_inspect.xml_dom.attr(doc, nid, "model") ?? "") != "ir.config_parameter" { continue }
+                let key: Option<str> = .None
+                let val: Option<str> = .None
+                for cid in doc.nodes[nid].children {
+                    if doc.nodes[cid].tag != "field" { continue }
+                    let fnm = odoo_inspect.xml_dom.attr(doc, cid, "name") ?? ""
+                    if fnm == "key" {
+                        if odoo_inspect.xml_dom.node_text(doc, cid) is .Some(t) {
+                            let tt = t.trim()
+                            if !tt.is_empty() { key = .Some(tt) }
+                        }
+                    } else if fnm == "value" {
+                        if odoo_inspect.xml_dom.node_text(doc, cid) is .Some(t) {
+                            let tt = t.trim()
+                            if !tt.is_empty() { val = .Some(tt) }
+                        }
                     }
                 }
-            }
-            match key {
-                Option.Some(k) => {
-                    let detail = if is_secret_key(k.as_str()) {
-                        match value {
-                            Option.Some(_) => Option.Some(str_util.make_string("<redacted>")),
-                            Option.None => Option.None,
-                        }
+                if key is .Some(k) {
+                    let detail: Option<str> = if is_secret_key(k) {
+                        match val { .Some(_) => .Some("<redacted>"), .None => .None }
                     } else {
-                        value
-                    };
-                    out.push(ConfigParamOccurrence {
+                        val
+                    }
+                    occurrences.push(ConfigParamOccurrence {
                         key: k,
-                        kind: str_util.make_string("xml_record"),
-                        mod_name: str_util.make_string(mod_name),
+                        kind: "xml_record",
+                        mod_name: mod_name.clone(),
                         is_local,
-                        path: str_util.clone_string(&canon),
-                        file: str_util.make_string(rel),
+                        path: canon.clone(),
+                        file: rel.clone(),
                         line: doc.nodes[nid].line,
                         detail,
-                    });
+                    })
                 }
-                Option.None => {}
             }
         }
-    }
 
-    let py_files = model_cmd.walk_py_files(info.path.as_str(), false);
-    for fi in 0usize..py_files.len() {
-        let src = match posix.read_file_to_string(py_files[fi].as_str()) { Option.Some(s) => s, Option.None => continue };
-        let ss = src.as_str();
-        if !(str_util.contains_str(ss, "config_parameter")
-            || str_util.contains_str(ss, "get_param")
-            || str_util.contains_str(ss, "set_param"))
-        {
-            continue;
-        }
-        let rel = str_util.strip_path_prefix(py_files[fi].as_str(), info.path.as_str());
-        let canon = graph.resolve_file_path(g, mod_name, rel.as_str());
-        scan_py_config(ss, mod_name, is_local, canon.as_str(), rel.as_str(), out);
-    }
-}
-
-fn clone_occ(o: &ConfigParamOccurrence) -> ConfigParamOccurrence {
-    ConfigParamOccurrence {
-        key: str_util.clone_string(&o.key),
-        kind: str_util.clone_string(&o.kind),
-        mod_name: str_util.clone_string(&o.mod_name),
-        is_local: o.is_local,
-        path: str_util.clone_string(&o.path),
-        file: str_util.clone_string(&o.file),
-        line: o.line,
-        detail: str_util.clone_opt_string(&o.detail),
-    }
-}
-
-fn cmp_occ(g: &graph.ModuleGraph, a: &ConfigParamOccurrence, b: &ConfigParamOccurrence) -> i32 {
-    let kc = str_util.cmp_str(a.key.as_str(), b.key.as_str());
-    if kc != 0 { return kc; }
-    let ra = graph.order_index_of(g, a.mod_name.as_str());
-    let rb = graph.order_index_of(g, b.mod_name.as_str());
-    if ra < rb { return -1; }
-    if ra > rb { return 1; }
-    let fc = str_util.cmp_str(a.file.as_str(), b.file.as_str());
-    if fc != 0 { return fc; }
-    if a.line < b.line { return -1; }
-    if a.line > b.line { return 1; }
-    0
-}
-
-fn sort_occs(g: &graph.ModuleGraph, items: &mut Vec<ConfigParamOccurrence>) {
-    let n = items.len(); if n <= 1 { return; }
-    let mut gap = n / 2;
-    while gap > 0 {
-        let mut i = gap;
-        while i < n {
-            let temp = clone_occ(&items[i]);
-            let mut j = i;
-            while j >= gap && cmp_occ(g, &items[j - gap], &temp) > 0 {
-                items[j] = clone_occ(&items[j - gap]);
-                j -= gap;
+        for py_file in odoo_inspect.util.walk_py_files(m.path, false) {
+            let src = match odoo_inspect.util.read_file_lossy(py_file) { .Some(s) => s, .None => continue }
+            if !src.contains("config_parameter") && !src.contains("get_param") && !src.contains("set_param") {
+                continue
             }
-            items[j] = temp;
-            i += 1;
+            let rel = odoo_inspect.util.rel_path(py_file, m.path)
+            let canon = odoo_inspect.graph.resolve_file_path(g, mod_name, rel)
+            scan_py_config(src, mod_name, is_local, canon, rel, mut occurrences)
         }
-        gap /= 2;
-    }
-}
-
-pub fn inspect_config(g: &graph.ModuleGraph, query: &ConfigQuery) -> Result<ConfigReport, String> / {effects.ReadOnlyAudit} {
-    let module_names: Vec<String> = match &query.scope_module {
-        &Option.Some(_) => match graph.scope_module_names(g, &query.scope_module) {
-            Result.Ok(ns) => ns,
-            Result.Err(e) => return Result.Err(e),
-        },
-        &Option.None => {
-            if query.only_local {
-                let mut locals: Vec<String> = Vec.new();
-                for i in 0usize..g.load_order.len() {
-                    if graph.is_local_module(g, g.load_order[i].as_str()) {
-                        locals.push(str_util.clone_string(&g.load_order[i]));
-                    }
-                }
-                locals
-            } else {
-                str_util.clone_vec_string(&g.load_order)
-            }
-        }
-    };
-
-    let mut occurrences: Vec<ConfigParamOccurrence> = Vec.new();
-    for i in 0usize..module_names.len() {
-        scan_module_config(g, module_names[i].as_str(), &mut occurrences);
     }
 
     if query.only_local {
-        let mut kept: Vec<ConfigParamOccurrence> = Vec.new();
-        for i in 0usize..occurrences.len() {
-            if occurrences[i].is_local { kept.push(clone_occ(&occurrences[i])); }
+        let kept: Vec<ConfigParamOccurrence> = []
+        for o in move occurrences { if o.is_local { kept.push(move o) } }
+        occurrences = kept
+    }
+    if query.key_filter is .Some(kf) {
+        let needle = odoo_inspect.util.to_ascii_lower(kf)
+        let kept: Vec<ConfigParamOccurrence> = []
+        for o in move occurrences {
+            if odoo_inspect.util.to_ascii_lower(o.key).contains(needle) { kept.push(move o) }
         }
-        occurrences = kept;
+        occurrences = kept
     }
 
-    match &query.key_filter {
-        &Option.Some(ref kf) => {
-            let needle = str_util.to_ascii_lowercase(kf.as_str());
-            let mut kept: Vec<ConfigParamOccurrence> = Vec.new();
-            for i in 0usize..occurrences.len() {
-                let kl = str_util.to_ascii_lowercase(occurrences[i].key.as_str());
-                if str_util.contains_str(kl.as_str(), needle.as_str()) {
-                    kept.push(clone_occ(&occurrences[i]));
-                }
-            }
-            occurrences = kept;
-        }
-        &Option.None => {}
+    occurrences.sort_by { a, b =>
+        let kc = std.text.cmp(a.key, b.key)
+        if !(kc is .Equal) { return kc }
+        let oa = odoo_inspect.graph.module_order(g, a.mod_name)
+        let ob = odoo_inspect.graph.module_order(g, b.mod_name)
+        if oa < ob { return .Less }
+        if oa > ob { return .Greater }
+        let fc = std.text.cmp(a.file, b.file)
+        if !(fc is .Equal) { return fc }
+        if a.line < b.line { .Less } else if a.line > b.line { .Greater } else { .Equal }
     }
 
-    sort_occs(g, &mut occurrences);
-    let mut keys: Vec<String> = Vec.new();
-    for i in 0usize..occurrences.len() {
-        str_util.vec_push_unique(&mut keys, str_util.clone_string(&occurrences[i].key));
-    }
-    str_util.sort_strings(&mut keys);
+    let kset: Set<str> = Set.new()
+    for o in occurrences { let _ = kset.insert(o.key.clone()) }
+    let keys: Vec<str> = []
+    for k in kset.items_view() { keys.push(k.clone()) }
+    keys.sort()
 
-    Result.Ok(ConfigReport {
-        scope_module: str_util.clone_opt_string(&query.scope_module),
-        key_filter: str_util.clone_opt_string(&query.key_filter),
+    ConfigReport {
+        scope_module: query.scope_module.clone(),
+        key_filter: query.key_filter.clone(),
         only_local: query.only_local,
         modules_scanned: module_names.len(),
         unique_keys_count: keys.len(),
         occurrences_count: occurrences.len(),
         keys,
         occurrences,
-    })
+    }
 }
 
-pub fn render_config_json(r: &ConfigReport, pretty: bool) -> String {
-    let mut w = json.JsonWriter.new(pretty);
-    w.begin_object();
-    w.field_opt_str("scope_module", &r.scope_module);
-    w.field_opt_str("key_filter", &r.key_filter);
-    w.field_bool("only_local", r.only_local);
-    w.field_usize("modules_scanned", r.modules_scanned);
-    w.field_usize("unique_keys_count", r.unique_keys_count);
-    w.field_usize("occurrences_count", r.occurrences_count);
-    w.field_str_vec_nonempty("keys", &r.keys);
-
-    if r.occurrences.len() > 0 {
-        w.key("occurrences");
-        w.begin_array();
-        for i in 0usize..r.occurrences.len() {
-            let o = &r.occurrences[i];
-            w.array_begin_object();
-            w.field_str("key", o.key.as_str());
-            w.field_str("kind", o.kind.as_str());
-            w.field_str("module", o.mod_name.as_str());
-            w.field_bool("is_local", o.is_local);
-            w.field_str("path", o.path.as_str());
-            w.field_str("file", o.file.as_str());
-            w.field_usize("line", o.line);
-            w.field_opt_str("detail", &o.detail);
-            w.end_object();
+pub fn render_config_json(r: ConfigReport, pretty: bool) -> str {
+    let w = odoo_inspect.json.Writer.new(pretty)
+    w.begin_object()
+    w.field_opt_str("scope_module", r.scope_module)
+    w.field_opt_str("key_filter", r.key_filter)
+    w.field_bool("only_local", r.only_local)
+    w.field_u64("modules_scanned", r.modules_scanned)
+    w.field_u64("unique_keys_count", r.unique_keys_count)
+    w.field_u64("occurrences_count", r.occurrences_count)
+    w.field_str_vec_nonempty("keys", r.keys)
+    if !r.occurrences.is_empty() {
+        w.key("occurrences")
+        w.begin_array()
+        for o in r.occurrences {
+            w.array_begin_object()
+            w.field_str("key", o.key)
+            w.field_str("kind", o.kind)
+            w.field_str("module", o.mod_name)
+            w.field_bool("is_local", o.is_local)
+            w.field_str("path", o.path)
+            w.field_str("file", o.file)
+            w.field_u64("line", o.line)
+            w.field_opt_str("detail", o.detail)
+            w.end_object()
         }
-        w.end_array();
+        w.end_array()
     }
-
-    w.end_object();
-    w.buf
+    w.end_object()
+    w.finish()
 }
 
-pub fn render_config_text(r: &ConfigReport) -> String {
-    let mut lines: Vec<String> = Vec.new();
-    let mut hdr = str_util.make_string("Config parameters (ir.config_parameter)");
-    if r.only_local { hdr.push_str(" [only-local; pass --all for full workspace]"); }
-    hdr.push_str(" | scanned ");
-    let s1 = str_util.usize_to_string(r.modules_scanned); hdr.push_str(s1.as_str());
-    hdr.push_str(" modules | ");
-    let s2 = str_util.usize_to_string(r.unique_keys_count); hdr.push_str(s2.as_str());
-    hdr.push_str(" unique key(s) | ");
-    let s3 = str_util.usize_to_string(r.occurrences_count); hdr.push_str(s3.as_str());
-    hdr.push_str(" occurrence(s)");
-    lines.push(hdr);
-
-    for i in 0usize..r.occurrences.len() {
-        let o = &r.occurrences[i];
-        let mut l = str_util.make_string("  - [");
-        l.push_str(o.mod_name.as_str());
-        l.push(']');
-        if o.is_local { l.push_str(" [local]"); }
-        l.push_str(" [");
-        l.push_str(o.kind.as_str());
-        l.push_str("] ");
-        l.push_str(o.key.as_str());
-        match &o.detail {
-            &Option.Some(ref d) => { l.push_str(" = "); l.push_str(d.as_str()); }
-            &Option.None => {}
-        }
-        l.push_str(" (");
-        l.push_str(o.path.as_str());
-        l.push(':');
-        let ls = str_util.usize_to_string(o.line); l.push_str(ls.as_str());
-        l.push(')');
-        lines.push(l);
+pub fn render_config_text(r: ConfigReport) -> str {
+    let lines: Vec<str> = []
+    let lnote = if r.only_local { " [only-local; pass --all for full workspace]" } else { "" }
+    lines.push("Config parameters (ir.config_parameter)$lnote | scanned ${r.modules_scanned} modules | ${r.unique_keys_count} unique key(s) | ${r.occurrences_count} occurrence(s)")
+    for o in r.occurrences {
+        let tag = if o.is_local { " [local]" } else { "" }
+        let det = match o.detail { .Some(d) => " = $d", .None => "" }
+        lines.push("  - [${o.mod_name}]$tag [${o.kind}] ${o.key}$det (${o.path}:${o.line})")
     }
-
-    str_util.join_strings(&lines, "\n")
+    std.text.join(lines, "\n")
 }

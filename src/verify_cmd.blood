@@ -1,300 +1,208 @@
-// `verify` meta-command + SARIF 2.1.0 renderers (Slice 22).
-//
-// Mirrors Rust `src/verify_cmd.rs`:
-// Runs `verify-refs` + `verify-views` (sharing precomputed model schemas) and
-// optional `check-compat --target <series>`, plus byte-identical SARIF 2.1.0
-// renderers for `verify`, `verify-refs`, `verify-views`, and `check-compat`.
-
-mod compat_cmd;
-mod effects;
-mod graph;
-mod json;
-mod model_cmd;
-mod str_util;
-mod verify_views_cmd;
-mod xml_index;
+namespace odoo_inspect.verify_cmd
 
 pub struct VerifyReport {
-    pub mod_name: String,
-    pub ok: bool,
-    pub refs: xml_index.VerifyRefsReport,
-    pub views: verify_views_cmd.VerifyViewsReport,
-    pub compat: Option<compat_cmd.CompatReport>,
+    pub mod_name: str
+    pub ok: bool
+    pub refs: odoo_inspect.xml_index.VerifyRefsReport
+    pub views: odoo_inspect.verify_views_cmd.VerifyViewsReport
+    pub compat: Option<odoo_inspect.compat_cmd.CompatReport>
 }
 
-struct SarifItem {
-    rule_id: String,
-    level: String,
-    message: String,
-    uri: String,
-    line: usize,
+priv struct SarifItem {
+    rule_id: str
+    level: str
+    message: str
+    uri: str
+    line: u64
 }
 
 pub fn run_verify(
-    g: &graph.ModuleGraph,
-    mod_name: &str,
-    compat_target: &Option<String>,
-) -> Result<VerifyReport, String> / {effects.ReadOnlyAudit} {
-    match graph.find_module_idx(&g.modules, mod_name) {
-        Option.Some(_) => {}
-        Option.None => {
-            let mut msg = str_util.make_string("module '");
-            msg.push_str(mod_name);
-            msg.push_str("' not found in resolved addons_path");
-            return Result.Err(msg);
+    g: odoo_inspect.graph.ModuleGraph,
+    mod_name: str,
+    compat_target: Option<str>,
+) -> VerifyReport needs { std.sys.Fs } fails { odoo_inspect.util.AppError } {
+    if !g.name_to_idx.contains(mod_name) {
+        fail odoo_inspect.util.err("module '$mod_name' not found in resolved addons_path")
+    }
+    let deps_set = odoo_inspect.graph.transitive_depends_set(g, mod_name)
+    let deps_closure: Vec<str> = []
+    for n in deps_set.items_view() { deps_closure.push(n.clone()) }
+
+    let schemas = odoo_inspect.model_cmd.collect_model_schemas(g, deps_closure)
+    let known_models: Set<str> = Set.new()
+    for m in schemas.keys_view() {
+        let _ = known_models.insert(m.clone())
+        if schemas.get_view(m) is .Some(sc) {
+            for inh in sc.inherits.items_view() { let _ = known_models.insert(inh.clone()) }
         }
     }
 
-    let deps_closure = graph.transitive_depends_vec(g, mod_name);
-    let schemas = model_cmd.collect_model_schemas(g, &deps_closure);
-    let mut known_models: Vec<String> = Vec.new();
-    for i in 0usize..schemas.len() {
-        str_util.vec_push_unique(&mut known_models, str_util.clone_string(&schemas[i].model));
-        for j in 0usize..schemas[i].inherits.len() {
-            str_util.vec_push_unique(&mut known_models, str_util.clone_string(&schemas[i].inherits[j]));
-        }
+    let refs = odoo_inspect.xml_index.verify_refs_with_models(g, mod_name, .Some(known_models))?
+    let views = odoo_inspect.verify_views_cmd.verify_views_with_schemas(g, mod_name, .Some(schemas))?
+    let compat: Option<odoo_inspect.compat_cmd.CompatReport> = match compat_target {
+        .Some(tgt) => .Some(odoo_inspect.compat_cmd.check_compat(g, mod_name, tgt)?),
+        .None => .None,
     }
-    str_util.sort_strings(&mut known_models);
-
-    let known_opt = Option.Some(known_models);
-    let refs = match xml_index.verify_refs_with_models(g, mod_name, &known_opt) {
-        Result.Ok(r) => r,
-        Result.Err(e) => return Result.Err(e),
-    };
-    let schemas_opt = Option.Some(schemas);
-    let views = match verify_views_cmd.verify_views_with_schemas(g, mod_name, &schemas_opt) {
-        Result.Ok(v) => v,
-        Result.Err(e) => return Result.Err(e),
-    };
-    let compat = match compat_target {
-        &Option.Some(ref tgt) => match compat_cmd.check_compat(g, mod_name, tgt.as_str()) {
-            Result.Ok(c) => Option.Some(c),
-            Result.Err(e) => return Result.Err(e),
-        },
-        &Option.None => Option.None,
-    };
-
-    let compat_ok = match &compat {
-        &Option.Some(ref c) => c.ok,
-        &Option.None => true,
-    };
-    let ok = refs.ok && views.ok && compat_ok;
-
-    Result.Ok(VerifyReport {
-        mod_name: str_util.make_string(mod_name),
-        ok,
+    let compat_ok = match compat { .Some(c) => c.ok, .None => true }
+    VerifyReport {
+        mod_name: mod_name.clone(),
+        ok: refs.ok && views.ok && compat_ok,
         refs,
         views,
         compat,
-    })
-}
-
-pub fn render_verify_json(r: &VerifyReport, pretty: bool) -> String {
-    let mut w = json.JsonWriter.new(pretty);
-    w.begin_object();
-    w.field_str("module", r.mod_name.as_str());
-    w.field_bool("ok", r.ok);
-    w.key("refs");
-    w.begin_object();
-    xml_index.write_verify_refs_fields(&mut w, &r.refs);
-    w.end_object();
-    w.key("views");
-    w.begin_object();
-    verify_views_cmd.write_verify_views_fields(&mut w, &r.views);
-    w.end_object();
-    match &r.compat {
-        &Option.Some(ref c) => {
-            w.key("compat");
-            w.begin_object();
-            compat_cmd.write_compat_view_fields(&mut w, c);
-            w.end_object();
-        }
-        &Option.None => {}
-    }
-    w.end_object();
-    w.buf
-}
-
-pub fn render_verify_text(r: &VerifyReport) -> String {
-    let mut lines: Vec<String> = Vec.new();
-    let mut hdr = str_util.make_string("verify ");
-    hdr.push_str(r.mod_name.as_str());
-    hdr.push_str(": ");
-    hdr.push_str(if r.ok { "OK" } else { "FAILED" });
-    hdr.push_str(" (refs=");
-    hdr.push_str(if r.refs.ok { "OK" } else { "FAILED" });
-    hdr.push_str(", views=");
-    hdr.push_str(if r.views.ok { "OK" } else { "FAILED" });
-    match &r.compat {
-        &Option.Some(ref c) => {
-            hdr.push_str(" | compat(");
-            hdr.push_str(c.target_series.as_str());
-            hdr.push_str(")=");
-            hdr.push_str(if c.ok { "OK" } else { "FAILED" });
-        }
-        &Option.None => {}
-    }
-    hdr.push(')');
-    lines.push(hdr);
-    lines.push(String.new());
-    lines.push(xml_index.render_verify_refs_text(&r.refs));
-    lines.push(String.new());
-    lines.push(verify_views_cmd.render_verify_views_text(&r.views));
-    match &r.compat {
-        &Option.Some(ref c) => {
-            lines.push(String.new());
-            lines.push(compat_cmd.render_compat_text(c));
-        }
-        &Option.None => {}
-    }
-    str_util.join_strings(&lines, "\n")
-}
-
-// --- SARIF 2.1.0 Renderers (alphabetical object keys matching serde_json::Value) ---
-
-fn push_refs_sarif(r: &xml_index.VerifyRefsReport, out: &mut Vec<SarifItem>) {
-    for i in 0usize..r.missing_refs.len() {
-        let f = &r.missing_refs[i];
-        out.push(SarifItem {
-            rule_id: str_util.clone_string(&f.kind),
-            level: str_util.make_string("error"),
-            message: str_util.clone_string(&f.detail),
-            uri: str_util.clone_string(&f.path),
-            line: f.line,
-        });
-    }
-    for i in 0usize..r.undeclared_dependencies.len() {
-        let f = &r.undeclared_dependencies[i];
-        out.push(SarifItem {
-            rule_id: str_util.clone_string(&f.kind),
-            level: str_util.make_string("error"),
-            message: str_util.clone_string(&f.detail),
-            uri: str_util.clone_string(&f.path),
-            line: f.line,
-        });
     }
 }
 
-fn push_views_sarif(r: &verify_views_cmd.VerifyViewsReport, out: &mut Vec<SarifItem>) {
-    for i in 0usize..r.missing_fields.len() {
-        let f = &r.missing_fields[i];
-        out.push(SarifItem {
-            rule_id: str_util.clone_string(&f.kind),
-            level: str_util.make_string("error"),
-            message: str_util.clone_string(&f.detail),
-            uri: str_util.clone_string(&f.path),
-            line: f.line,
-        });
+pub fn render_verify_json(r: VerifyReport, pretty: bool) -> str {
+    let w = odoo_inspect.json.Writer.new(pretty)
+    w.begin_object()
+    w.field_str("module", r.mod_name)
+    w.field_bool("ok", r.ok)
+    w.key("refs")
+    w.begin_object()
+    odoo_inspect.xml_index.write_verify_refs_fields(mut w, r.refs)
+    w.end_object()
+    w.key("views")
+    w.begin_object()
+    odoo_inspect.verify_views_cmd.write_verify_views_fields(mut w, r.views)
+    w.end_object()
+    if r.compat is .Some(c) {
+        w.key("compat")
+        w.begin_object()
+        odoo_inspect.compat_cmd.write_compat_view_fields(mut w, c)
+        w.end_object()
     }
-    for i in 0usize..r.missing_xpath_targets.len() {
-        let f = &r.missing_xpath_targets[i];
-        out.push(SarifItem {
-            rule_id: str_util.clone_string(&f.kind),
-            level: str_util.make_string("error"),
-            message: str_util.clone_string(&f.detail),
-            uri: str_util.clone_string(&f.path),
-            line: f.line,
-        });
+    w.end_object()
+    w.finish()
+}
+
+pub fn render_verify_text(r: VerifyReport) -> str {
+    let st = if r.ok { "OK" } else { "FAILED" }
+    let rst = if r.refs.ok { "OK" } else { "FAILED" }
+    let vst = if r.views.ok { "OK" } else { "FAILED" }
+    let cpart = match r.compat {
+        .Some(c) => {
+            let cst = if c.ok { "OK" } else { "FAILED" }
+            " | compat(${c.target_series})=$cst"
+        },
+        .None => "",
+    }
+    let lines: Vec<str> = [
+        "verify ${r.mod_name}: $st (refs=$rst, views=$vst$cpart)",
+        "",
+        odoo_inspect.xml_index.render_verify_refs_text(r.refs),
+        "",
+        odoo_inspect.verify_views_cmd.render_verify_views_text(r.views),
+    ]
+    if r.compat is .Some(c) {
+        lines.push("")
+        lines.push(odoo_inspect.compat_cmd.render_compat_text(c))
+    }
+    std.text.join(lines, "\n")
+}
+
+// --- SARIF 2.1.0 Renderers (alphabetical object keys matching serde_json::json!) ---
+
+priv fn push_refs_sarif(r: odoo_inspect.xml_index.VerifyRefsReport, mut out: Vec<SarifItem>) {
+    for f in r.missing_refs {
+        out.push(SarifItem { rule_id: f.kind.clone(), level: "error", message: f.detail.clone(), uri: f.path.clone(), line: f.line })
+    }
+    for f in r.undeclared_dependencies {
+        out.push(SarifItem { rule_id: f.kind.clone(), level: "error", message: f.detail.clone(), uri: f.path.clone(), line: f.line })
     }
 }
 
-fn push_compat_sarif(r: &compat_cmd.CompatReport, out: &mut Vec<SarifItem>) {
-    for i in 0usize..r.findings.len() {
-        let f = &r.findings[i];
-        let lvl = if str_eq(f.severity.as_str(), "error") {
-            str_util.make_string("error")
-        } else {
-            str_util.make_string("warning")
-        };
-        out.push(SarifItem {
-            rule_id: str_util.clone_string(&f.rule),
-            level: lvl,
-            message: str_util.clone_string(&f.message),
-            uri: str_util.clone_string(&f.path),
-            line: f.line,
-        });
+priv fn push_views_sarif(r: odoo_inspect.verify_views_cmd.VerifyViewsReport, mut out: Vec<SarifItem>) {
+    for f in r.missing_fields {
+        out.push(SarifItem { rule_id: f.kind.clone(), level: "error", message: f.detail.clone(), uri: f.path.clone(), line: f.line })
+    }
+    for f in r.missing_xpath_targets {
+        out.push(SarifItem { rule_id: f.kind.clone(), level: "error", message: f.detail.clone(), uri: f.path.clone(), line: f.line })
     }
 }
 
-fn build_sarif_document(items: &Vec<SarifItem>) -> String {
-    let mut w = json.JsonWriter.new(true);
-    w.begin_object();
-    w.field_str("$schema", "https://json.schemastore.org/sarif-2.1.0.json");
-    w.key("runs");
-    w.begin_array();
-    w.array_begin_object();
-    w.key("results");
-    w.begin_array();
-    for i in 0usize..items.len() {
-        let it = &items[i];
-        let start_line = if it.line < 1 { 1usize } else { it.line };
-        w.array_begin_object();
-        w.field_str("level", it.level.as_str());
-        w.key("locations");
-        w.begin_array();
-        w.array_begin_object();
-        w.key("physicalLocation");
-        w.begin_object();
-        w.key("artifactLocation");
-        w.begin_object();
-        w.field_str("uri", it.uri.as_str());
-        w.end_object();
-        w.key("region");
-        w.begin_object();
-        w.field_usize("startLine", start_line);
-        w.end_object();
-        w.end_object();
-        w.end_object();
-        w.end_array();
-        w.key("message");
-        w.begin_object();
-        w.field_str("text", it.message.as_str());
-        w.end_object();
-        w.field_str("ruleId", it.rule_id.as_str());
-        w.end_object();
+priv fn push_compat_sarif(r: odoo_inspect.compat_cmd.CompatReport, mut out: Vec<SarifItem>) {
+    for f in r.findings {
+        let lvl = if f.severity == "error" { "error" } else { "warning" }
+        out.push(SarifItem { rule_id: f.rule.clone(), level: lvl, message: f.message.clone(), uri: f.path.clone(), line: f.line })
     }
-    w.end_array();
-    w.key("tool");
-    w.begin_object();
-    w.key("driver");
-    w.begin_object();
-    w.field_str("informationUri", "https://github.com/antoniodavid/odoo-inspect");
-    w.field_str("name", "odoo-inspect");
-    w.field_str("version", "0.6.1");
-    w.end_object();
-    w.end_object();
-    w.end_object();
-    w.end_array();
-    w.field_str("version", "2.1.0");
-    w.end_object();
-    w.buf
 }
 
-pub fn render_verify_refs_sarif(r: &xml_index.VerifyRefsReport) -> String {
-    let mut items: Vec<SarifItem> = Vec.new();
-    push_refs_sarif(r, &mut items);
-    build_sarif_document(&items)
-}
-
-pub fn render_verify_views_sarif(r: &verify_views_cmd.VerifyViewsReport) -> String {
-    let mut items: Vec<SarifItem> = Vec.new();
-    push_views_sarif(r, &mut items);
-    build_sarif_document(&items)
-}
-
-pub fn render_compat_sarif(r: &compat_cmd.CompatReport) -> String {
-    let mut items: Vec<SarifItem> = Vec.new();
-    push_compat_sarif(r, &mut items);
-    build_sarif_document(&items)
-}
-
-pub fn render_verify_sarif(r: &VerifyReport) -> String {
-    let mut items: Vec<SarifItem> = Vec.new();
-    push_refs_sarif(&r.refs, &mut items);
-    push_views_sarif(&r.views, &mut items);
-    match &r.compat {
-        &Option.Some(ref c) => push_compat_sarif(c, &mut items),
-        &Option.None => {}
+priv fn build_sarif_document(items: Vec<SarifItem>) -> str {
+    let w = odoo_inspect.json.Writer.new(true)
+    w.begin_object()
+    w.field_str("$$schema", "https://json.schemastore.org/sarif-2.1.0.json")
+    w.key("runs")
+    w.begin_array()
+    w.array_begin_object()
+    w.key("results")
+    w.begin_array()
+    for it in items {
+        let sl = if it.line < 1 { 1 } else { it.line }
+        w.array_begin_object()
+        w.field_str("level", it.level)
+        w.key("locations")
+        w.begin_array()
+        w.array_begin_object()
+        w.key("physicalLocation")
+        w.begin_object()
+        w.key("artifactLocation")
+        w.begin_object()
+        w.field_str("uri", it.uri)
+        w.end_object()
+        w.key("region")
+        w.begin_object()
+        w.field_u64("startLine", sl)
+        w.end_object()
+        w.end_object()
+        w.end_object()
+        w.end_array()
+        w.key("message")
+        w.begin_object()
+        w.field_str("text", it.message)
+        w.end_object()
+        w.field_str("ruleId", it.rule_id)
+        w.end_object()
     }
-    build_sarif_document(&items)
+    w.end_array()
+    w.key("tool")
+    w.begin_object()
+    w.key("driver")
+    w.begin_object()
+    w.field_str("informationUri", "https://github.com/antoniodavid/odoo-inspect")
+    w.field_str("name", "odoo-inspect")
+    w.field_str("version", "0.6.1")
+    w.end_object()
+    w.end_object()
+    w.end_object()
+    w.end_array()
+    w.field_str("version", "2.1.0")
+    w.end_object()
+    w.finish()
+}
+
+pub fn render_verify_refs_sarif(r: odoo_inspect.xml_index.VerifyRefsReport) -> str {
+    let items: Vec<SarifItem> = []
+    push_refs_sarif(r, mut items)
+    build_sarif_document(items)
+}
+
+pub fn render_verify_views_sarif(r: odoo_inspect.verify_views_cmd.VerifyViewsReport) -> str {
+    let items: Vec<SarifItem> = []
+    push_views_sarif(r, mut items)
+    build_sarif_document(items)
+}
+
+pub fn render_compat_sarif(r: odoo_inspect.compat_cmd.CompatReport) -> str {
+    let items: Vec<SarifItem> = []
+    push_compat_sarif(r, mut items)
+    build_sarif_document(items)
+}
+
+pub fn render_verify_sarif(r: VerifyReport) -> str {
+    let items: Vec<SarifItem> = []
+    push_refs_sarif(r.refs, mut items)
+    push_views_sarif(r.views, mut items)
+    if r.compat is .Some(c) { push_compat_sarif(c, mut items) }
+    build_sarif_document(items)
 }

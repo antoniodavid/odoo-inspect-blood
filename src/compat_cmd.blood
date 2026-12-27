@@ -1,565 +1,303 @@
-// `check-compat` subcommand (Slice 19 + v0.6.0 grouped findings).
-//
-// Mirrors Rust `src/compat_cmd.rs`:
-// Deterministic Odoo 16-20 compatibility rules across manifests, security CSVs,
-// XML views/actions, Python AST, client QWeb XML, and OWL 3 JS, plus `migrations/`
-// inventory. Groups repeated findings in JSON/text (`lines: [...]`) while
-// preserving per-line findings for SARIF.
-
-mod effects;
-mod graph;
-mod json;
-mod posix;
-mod py_ast;
-mod str_util;
-mod xml_parser;
+namespace odoo_inspect.compat_cmd
 
 pub struct CompatFinding {
-    pub rule: String,
-    pub severity: String,
-    pub min_series: String,
-    pub path: String,
-    pub file: String,
-    pub line: usize,
-    pub message: String,
+    pub rule: str
+    pub severity: str
+    pub min_series: str
+    pub path: str
+    pub file: str
+    pub line: u64
+    pub message: str
 }
 
 pub struct GroupedCompatFinding {
-    pub rule: String,
-    pub severity: String,
-    pub min_series: String,
-    pub path: String,
-    pub file: String,
-    pub lines: Vec<usize>,
-    pub message: String,
+    pub rule: str
+    pub severity: str
+    pub min_series: str
+    pub path: str
+    pub file: str
+    pub lines: Vec<u64>
+    pub message: str
 }
 
 pub struct MigrationScriptInfo {
-    pub version: String,
-    pub stage: String,
-    pub path: String,
-    pub file: String,
+    pub version: str
+    pub stage: str
+    pub path: str
+    pub file: str
 }
 
 pub struct CompatReport {
-    pub mod_name: String,
-    pub target_series: String,
-    pub ok: bool,
-    pub errors_count: usize,
-    pub warnings_count: usize,
-    pub findings: Vec<CompatFinding>,
-    pub migrations: Vec<MigrationScriptInfo>,
+    pub mod_name: str
+    pub target_series: str
+    pub ok: bool
+    pub errors_count: u64
+    pub warnings_count: u64
+    pub findings: Vec<CompatFinding>
+    pub migrations: Vec<MigrationScriptInfo>
 }
 
-struct SeriesVer {
-    major: u32,
-    minor: u32,
-}
-
-fn parse_series(raw_s: &str) -> Result<SeriesVer, String> {
-    let cleaned = str_util.trim_str(raw_s);
-    if cleaned.len() == 0 {
-        return Result.Err(str_util.make_string("target series cannot be empty"));
+priv fn parse_series(raw_s: str) -> (u64, u64) fails { odoo_inspect.util.AppError } {
+    let cleaned = raw_s.trim()
+    if cleaned.is_empty() {
+        fail odoo_inspect.util.err("target series cannot be empty")
     }
-    let parts = str_util.split_byte(cleaned.as_str(), 46);
+    let parts = odoo_inspect.util.split_byte(cleaned, '.')
     if parts.len() > 2 {
-        let mut msg = str_util.make_string("invalid target series '");
-        msg.push_str(raw_s);
-        msg.push('\'');
-        return Result.Err(msg);
+        fail odoo_inspect.util.err("invalid target series '$raw_s'")
     }
-    let major = match str_util.parse_u32(parts[0].as_str()) {
-        Option.Some(v) => v,
-        Option.None => {
-            let mut msg = str_util.make_string("invalid target series '");
-            msg.push_str(raw_s);
-            msg.push_str("' (expected e.g. '18.0' or '20.0')");
-            return Result.Err(msg);
-        }
-    };
-    let minor = if parts.len() == 2 {
-        match str_util.parse_u32(parts[1].as_str()) {
-            Option.Some(v) => v,
-            Option.None => {
-                let mut msg = str_util.make_string("invalid target series '");
-                msg.push_str(raw_s);
-                msg.push('\'');
-                return Result.Err(msg);
-            }
+    let major = match odoo_inspect.util.parse_u64_opt(parts[0]) {
+        .Some(v) => v,
+        .None => fail odoo_inspect.util.err("invalid target series '$raw_s' (expected e.g. '18.0' or '20.0')"),
+    }
+    let minor: u64 = if parts.len() == 2 {
+        match odoo_inspect.util.parse_u64_opt(parts[1]) {
+            .Some(v) => v,
+            .None => fail odoo_inspect.util.err("invalid target series '$raw_s'"),
         }
     } else {
-        0u32
-    };
-    Result.Ok(SeriesVer { major, minor })
-}
-
-fn walk_compat_files(dir: &str, exts: &Vec<String>) -> Vec<String> / {effects.ReadOnlyAudit} {
-    let mut skip_dirs: Vec<String> = Vec.new();
-    skip_dirs.push(str_util.make_string("__pycache__"));
-    skip_dirs.push(str_util.make_string("lib"));
-    skip_dirs.push(str_util.make_string("node_modules"));
-    skip_dirs.push(str_util.make_string("migrations"));
-    skip_dirs.push(str_util.make_string("tests"));
-    let skip_names: Vec<String> = Vec.new();
-    let files = posix.walk_files_fast(dir, &skip_dirs, exts, &skip_names);
-    let mut out: Vec<String> = Vec.new();
-    for i in 0usize..files.len() {
-        if !str_util.ends_with_str(files[i].as_str(), ".min.js") {
-            out.push(str_util.clone_string(&files[i]));
-        }
+        0
     }
-    out
+    (major, minor)
 }
 
-fn scan_py_compat(
-    src: &str,
-    major: u32,
-    canon: &str,
-    rel: &str,
-    findings: &mut Vec<CompatFinding>,
-) {
-    let toks = py_ast.tokenize_python(src);
-    let len = toks.len();
-    for i in 0usize..len {
-        let is_ident = match &toks[i].kind { &py_ast.PyTokKind.Ident => true, _ => false };
-        if !is_ident { continue; }
+pub fn group_compat_findings(findings: Vec<CompatFinding>) -> Vec<GroupedCompatFinding> {
+    let grouped: Vec<GroupedCompatFinding> = []
+    let key_to_idx: Map<str, u64> = Map.new()
 
-        if major >= 19 && str_eq(toks[i].text.as_str(), "_sql_constraints") {
-            if i + 1 < len {
-                let next_eq = match &toks[i + 1].kind { &py_ast.PyTokKind.Eq => true, _ => false };
-                if next_eq {
-                    findings.push(CompatFinding {
-                        rule: str_util.make_string("py_sql_constraints_deprecated"),
-                        severity: str_util.make_string("warning"),
-                        min_series: str_util.make_string("19.0"),
-                        path: str_util.make_string(canon),
-                        file: str_util.make_string(rel),
-                        line: toks[i].line,
-                        message: str_util.make_string("_sql_constraints is deprecated; prefer models.Constraint / models.Index"),
-                    });
+    for f in findings {
+        let sev_ord = if f.severity == "error" { "0" } else { "1" }
+        let k = "$sev_ord\u{0001}${f.rule}\u{0001}${f.min_series}\u{0001}${f.path}\u{0001}${f.file}\u{0001}${f.message}"
+        match key_to_idx.lookup(k) {
+            .Some(idx) => {
+                if !grouped[idx].lines.contains(f.line) {
+                    grouped[idx].lines.push(f.line)
                 }
-            }
-        }
-        if major >= 20 && str_eq(toks[i].text.as_str(), "groups_id") && i > 0 {
-            let prev_dot = match &toks[i - 1].kind { &py_ast.PyTokKind.Dot => true, _ => false };
-            if prev_dot {
-                findings.push(CompatFinding {
-                    rule: str_util.make_string("py_users_groups_id"),
-                    severity: str_util.make_string("warning"),
-                    min_series: str_util.make_string("20.0"),
-                    path: str_util.make_string(canon),
-                    file: str_util.make_string(rel),
-                    line: toks[i].line,
-                    message: str_util.make_string("res.users.groups_id was renamed to group_ids / all_group_ids in Odoo 20"),
-                });
-            }
-        }
-    }
-}
-
-fn collect_migrations(g: &graph.ModuleGraph, mod_name: &str, mod_path: &str) -> Vec<MigrationScriptInfo> / {effects.ReadOnlyAudit} {
-    let mig_dir = str_util.path_join(mod_path, "migrations");
-    if !posix.is_dir(mig_dir.as_str()) {
-        return Vec.new();
-    }
-    let mut out: Vec<MigrationScriptInfo> = Vec.new();
-    let versions = match posix.list_dir_names(mig_dir.as_str()) {
-        Option.Some(vs) => vs,
-        Option.None => return out,
-    };
-    for vi in 0usize..versions.len() {
-        let ver = versions[vi].as_str();
-        let vp = str_util.path_join(mig_dir.as_str(), ver);
-        if !posix.is_dir(vp.as_str()) { continue; }
-        let files = match posix.list_dir_names(vp.as_str()) {
-            Option.Some(fs) => fs,
-            Option.None => continue,
-        };
-        for fi in 0usize..files.len() {
-            let fname = files[fi].as_str();
-            let fp = str_util.path_join(vp.as_str(), fname);
-            if !posix.is_file(fp.as_str()) { continue; }
-            let is_py = match str_util.path_extension(fp.as_str()) {
-                Option.Some(e) => str_eq(e.as_str(), "py"),
-                Option.None => false,
-            };
-            if !is_py { continue; }
-            let stage = if str_util.starts_with_str(fname, "pre-") {
-                str_util.make_string("pre")
-            } else if str_util.starts_with_str(fname, "post-") {
-                str_util.make_string("post")
-            } else if str_util.starts_with_str(fname, "end-") {
-                str_util.make_string("end")
-            } else {
-                str_util.make_string("other")
-            };
-            let mut rel = str_util.make_string("migrations/");
-            rel.push_str(ver);
-            rel.push('/');
-            rel.push_str(fname);
-            let canon = graph.resolve_file_path(g, mod_name, rel.as_str());
-            out.push(MigrationScriptInfo {
-                version: str_util.make_string(ver),
-                stage,
-                path: canon,
-                file: rel,
-            });
-        }
-    }
-    sort_migrations(&mut out);
-    out
-}
-
-fn clone_mig(m: &MigrationScriptInfo) -> MigrationScriptInfo {
-    MigrationScriptInfo {
-        version: str_util.clone_string(&m.version),
-        stage: str_util.clone_string(&m.stage),
-        path: str_util.clone_string(&m.path),
-        file: str_util.clone_string(&m.file),
-    }
-}
-
-fn sort_migrations(items: &mut Vec<MigrationScriptInfo>) {
-    let n = items.len(); if n <= 1 { return; }
-    let mut gap = n / 2;
-    while gap > 0 {
-        let mut i = gap;
-        while i < n {
-            let temp = clone_mig(&items[i]);
-            let mut j = i;
-            while j >= gap {
-                let vc = str_util.cmp_str(items[j - gap].version.as_str(), temp.version.as_str());
-                let gt = if vc != 0 { vc > 0 } else { str_util.cmp_str(items[j - gap].file.as_str(), temp.file.as_str()) > 0 };
-                if gt {
-                    items[j] = clone_mig(&items[j - gap]);
-                    j -= gap;
-                } else {
-                    break;
-                }
-            }
-            items[j] = temp;
-            i += 1;
-        }
-        gap /= 2;
-    }
-}
-
-fn clone_finding(f: &CompatFinding) -> CompatFinding {
-    CompatFinding {
-        rule: str_util.clone_string(&f.rule),
-        severity: str_util.clone_string(&f.severity),
-        min_series: str_util.clone_string(&f.min_series),
-        path: str_util.clone_string(&f.path),
-        file: str_util.clone_string(&f.file),
-        line: f.line,
-        message: str_util.clone_string(&f.message),
-    }
-}
-
-fn cmp_finding(a: &CompatFinding, b: &CompatFinding) -> i32 {
-    let a_not_err = !str_eq(a.severity.as_str(), "error");
-    let b_not_err = !str_eq(b.severity.as_str(), "error");
-    if !a_not_err && b_not_err { return -1; }
-    if a_not_err && !b_not_err { return 1; }
-    let fc = str_util.cmp_str(a.file.as_str(), b.file.as_str());
-    if fc != 0 { return fc; }
-    if a.line < b.line { return -1; }
-    if a.line > b.line { return 1; }
-    str_util.cmp_str(a.rule.as_str(), b.rule.as_str())
-}
-
-fn sort_findings(items: &mut Vec<CompatFinding>) {
-    let n = items.len(); if n <= 1 { return; }
-    let mut gap = n / 2;
-    while gap > 0 {
-        let mut i = gap;
-        while i < n {
-            let temp = clone_finding(&items[i]);
-            let mut j = i;
-            while j >= gap && cmp_finding(&items[j - gap], &temp) > 0 {
-                items[j] = clone_finding(&items[j - gap]);
-                j -= gap;
-            }
-            items[j] = temp;
-            i += 1;
-        }
-        gap /= 2;
-    }
-}
-
-fn sort_dedup_usizes(v: &mut Vec<usize>) {
-    let n = v.len();
-    if n <= 1 { return; }
-    let mut gap = n / 2;
-    while gap > 0 {
-        let mut i = gap;
-        while i < n {
-            let temp = v[i];
-            let mut j = i;
-            while j >= gap && v[j - gap] > temp {
-                v[j] = v[j - gap];
-                j -= gap;
-            }
-            v[j] = temp;
-            i += 1;
-        }
-        gap /= 2;
-    }
-    let mut out: Vec<usize> = Vec.new();
-    out.push(v[0]);
-    for i in 1usize..v.len() {
-        if v[i] != out[out.len() - 1] {
-            out.push(v[i]);
-        }
-    }
-    *v = out;
-}
-
-fn clone_grouped(g: &GroupedCompatFinding) -> GroupedCompatFinding {
-    let mut ls: Vec<usize> = Vec.new();
-    for i in 0usize..g.lines.len() { ls.push(g.lines[i]); }
-    GroupedCompatFinding {
-        rule: str_util.clone_string(&g.rule),
-        severity: str_util.clone_string(&g.severity),
-        min_series: str_util.clone_string(&g.min_series),
-        path: str_util.clone_string(&g.path),
-        file: str_util.clone_string(&g.file),
-        lines: ls,
-        message: str_util.clone_string(&g.message),
-    }
-}
-
-fn cmp_grouped(a: &GroupedCompatFinding, b: &GroupedCompatFinding) -> i32 {
-    let a_ne = !str_eq(a.severity.as_str(), "error");
-    let b_ne = !str_eq(b.severity.as_str(), "error");
-    if !a_ne && b_ne { return -1; }
-    if a_ne && !b_ne { return 1; }
-    let c1 = str_util.cmp_str(a.rule.as_str(), b.rule.as_str()); if c1 != 0 { return c1; }
-    let c2 = str_util.cmp_str(a.min_series.as_str(), b.min_series.as_str()); if c2 != 0 { return c2; }
-    let c3 = str_util.cmp_str(a.path.as_str(), b.path.as_str()); if c3 != 0 { return c3; }
-    let c4 = str_util.cmp_str(a.file.as_str(), b.file.as_str()); if c4 != 0 { return c4; }
-    str_util.cmp_str(a.message.as_str(), b.message.as_str())
-}
-
-pub fn group_compat_findings(findings: &Vec<CompatFinding>) -> Vec<GroupedCompatFinding> {
-    let mut grouped: Vec<GroupedCompatFinding> = Vec.new();
-    for i in 0usize..findings.len() {
-        let f = &findings[i];
-        let mut found_idx: Option<usize> = Option.None;
-        for j in 0usize..grouped.len() {
-            if str_eq(grouped[j].severity.as_str(), f.severity.as_str())
-                && str_eq(grouped[j].rule.as_str(), f.rule.as_str())
-                && str_eq(grouped[j].min_series.as_str(), f.min_series.as_str())
-                && str_eq(grouped[j].path.as_str(), f.path.as_str())
-                && str_eq(grouped[j].file.as_str(), f.file.as_str())
-                && str_eq(grouped[j].message.as_str(), f.message.as_str())
-            {
-                found_idx = Option.Some(j);
-                break;
-            }
-        }
-        match found_idx {
-            Option.Some(idx) => grouped[idx].lines.push(f.line),
-            Option.None => {
-                let mut ls: Vec<usize> = Vec.new();
-                ls.push(f.line);
+            },
+            .None => {
+                let idx = grouped.len()
+                key_to_idx.insert(k, idx)
                 grouped.push(GroupedCompatFinding {
-                    rule: str_util.clone_string(&f.rule),
-                    severity: str_util.clone_string(&f.severity),
-                    min_series: str_util.clone_string(&f.min_series),
-                    path: str_util.clone_string(&f.path),
-                    file: str_util.clone_string(&f.file),
-                    lines: ls,
-                    message: str_util.clone_string(&f.message),
-                });
-            }
+                    rule: f.rule.clone(),
+                    severity: if f.severity == "error" { "error" } else { "warning" },
+                    min_series: f.min_series.clone(),
+                    path: f.path.clone(),
+                    file: f.file.clone(),
+                    lines: [f.line],
+                    message: f.message.clone(),
+                })
+            },
         }
     }
-    for i in 0usize..grouped.len() {
-        sort_dedup_usizes(&mut grouped[i].lines);
+
+    for i in 0..grouped.len() {
+        grouped[i].lines.sort()
     }
-    let n = grouped.len();
-    if n > 1 {
-        let mut gap = n / 2;
-        while gap > 0 {
-            let mut i = gap;
-            while i < n {
-                let temp = clone_grouped(&grouped[i]);
-                let mut j = i;
-                while j >= gap && cmp_grouped(&grouped[j - gap], &temp) > 0 {
-                    grouped[j] = clone_grouped(&grouped[j - gap]);
-                    j -= gap;
-                }
-                grouped[j] = temp;
-                i += 1;
-            }
-            gap /= 2;
-        }
+
+    grouped.sort_by { a, b =>
+        let sa: u64 = if a.severity == "error" { 0 } else { 1 }
+        let sb: u64 = if b.severity == "error" { 0 } else { 1 }
+        if sa < sb { return .Less }
+        if sa > sb { return .Greater }
+        let rc = std.text.cmp(a.rule, b.rule)
+        if !(rc is .Equal) { return rc }
+        let mc = std.text.cmp(a.min_series, b.min_series)
+        if !(mc is .Equal) { return mc }
+        let pc = std.text.cmp(a.path, b.path)
+        if !(pc is .Equal) { return pc }
+        let fc = std.text.cmp(a.file, b.file)
+        if !(fc is .Equal) { return fc }
+        std.text.cmp(a.message, b.message)
     }
     grouped
 }
 
-pub fn check_compat(
-    g: &graph.ModuleGraph,
-    mod_name: &str,
-    target_series: &str,
-) -> Result<CompatReport, String> / {effects.ReadOnlyAudit} {
-    let sv = match parse_series(target_series) {
-        Result.Ok(v) => v,
-        Result.Err(e) => return Result.Err(e),
-    };
-    let major = sv.major;
-    let minor = sv.minor;
-    let mut normalized_series = str_util.u32_to_string(major);
-    normalized_series.push('.');
-    let min_s = str_util.u32_to_string(minor);
-    normalized_series.push_str(min_s.as_str());
-
-    let midx = match graph.find_module_idx(&g.modules, mod_name) {
-        Option.Some(idx) => idx,
-        Option.None => {
-            let mut msg = str_util.make_string("module '");
-            msg.push_str(mod_name);
-            msg.push_str("' not found in resolved addons_path");
-            return Result.Err(msg);
+priv fn walk_compat_arch_rec(
+    doc: odoo_inspect.xml_dom.XmlDoc,
+    id: u64,
+    major: u64,
+    canon: str,
+    rel: str,
+    mut findings: Vec<CompatFinding>,
+) {
+    for cid in doc.nodes[id].children {
+        let line = doc.nodes[cid].line
+        if major >= 17 && (odoo_inspect.xml_dom.attr(doc, cid, "attrs").is_some() || odoo_inspect.xml_dom.attr(doc, cid, "states").is_some()) {
+            findings.push(CompatFinding {
+                rule: "xml_attrs_states_removed",
+                severity: "error",
+                min_series: "17.0",
+                path: canon.clone(),
+                file: rel.clone(),
+                line,
+                message: "attrs= and states= were removed in Odoo 17; use inline Python expressions",
+            })
         }
-    };
-    let info = &g.modules[midx];
-    let mut findings: Vec<CompatFinding> = Vec.new();
+        if major >= 18 && doc.nodes[cid].tag == "tree" {
+            findings.push(CompatFinding {
+                rule: "xml_tree_to_list",
+                severity: "error",
+                min_series: "18.0",
+                path: canon.clone(),
+                file: rel.clone(),
+                line,
+                message: "<tree> view tag was renamed to <list> in Odoo 18",
+            })
+        }
+        walk_compat_arch_rec(doc, cid, major, canon, rel, mut findings)
+    }
+}
 
-    // 1. Manifest version series
-    match &info.manifest.version {
-        &Option.Some(ref ver) => {
-            let mut prefix = str_util.clone_string(&normalized_series);
-            prefix.push('.');
-            if !str_util.starts_with_str(ver.as_str(), prefix.as_str()) {
-                let mut msg = str_util.make_string("manifest version '");
-                msg.push_str(ver.as_str());
-                msg.push_str("' does not start with '");
-                msg.push_str(prefix.as_str());
-                msg.push('\'');
-                findings.push(CompatFinding {
-                    rule: str_util.make_string("manifest_version_series"),
-                    severity: str_util.make_string("warning"),
-                    min_series: str_util.clone_string(&normalized_series),
-                    path: graph.resolve_file_path(g, mod_name, "__manifest__.py"),
-                    file: str_util.make_string("__manifest__.py"),
-                    line: 1,
-                    message: msg,
-                });
+priv fn scan_py_compat(src: str, major: u64, canon: str, rel: str, mut findings: Vec<CompatFinding>) {
+    let toks = odoo_inspect.py_ast.tokenize_python(src)
+    let len = toks.len()
+    for i in 0..len {
+        if major >= 19 && toks[i].kind is .Ident && toks[i].text == "_sql_constraints"
+            && i + 1 < len && toks[i + 1].kind is .Eq
+        {
+            findings.push(CompatFinding {
+                rule: "py_sql_constraints_deprecated",
+                severity: "warning",
+                min_series: "19.0",
+                path: canon.clone(),
+                file: rel.clone(),
+                line: toks[i].line,
+                message: "_sql_constraints is deprecated; prefer models.Constraint / models.Index",
+            })
+        }
+        if major >= 20 && toks[i].kind is .Ident && toks[i].text == "groups_id"
+            && i > 0 && toks[i - 1].kind is .Dot
+        {
+            findings.push(CompatFinding {
+                rule: "py_users_groups_id",
+                severity: "warning",
+                min_series: "20.0",
+                path: canon.clone(),
+                file: rel.clone(),
+                line: toks[i].line,
+                message: "res.users.groups_id was renamed to group_ids / all_group_ids in Odoo 20",
+            })
+        }
+    }
+}
+
+priv fn collect_migrations(g: odoo_inspect.graph.ModuleGraph, mod_name: str, mod_path: str) -> Vec<MigrationScriptInfo> needs { std.sys.Fs } {
+    let mig_dir = std.path.join(mod_path, "migrations")
+    if !odoo_inspect.util.is_dir_follow(mig_dir) { return [] }
+    let out: Vec<MigrationScriptInfo> = []
+    if odoo_inspect.util.list_dir_opt(mig_dir) is .Some(v_entries) {
+        for ve in v_entries {
+            let vp = std.path.join(mig_dir, ve.name)
+            if !odoo_inspect.util.is_dir_follow(vp) { continue }
+            if odoo_inspect.util.list_dir_opt(vp) is .Some(f_entries) {
+                for fe in f_entries {
+                    let fp = std.path.join(vp, fe.name)
+                    if !odoo_inspect.util.is_file_follow(fp) || !fe.name.ends_with(".py") { continue }
+                    let stage = if fe.name.starts_with("pre-") { "pre" }
+                        else if fe.name.starts_with("post-") { "post" }
+                        else if fe.name.starts_with("end-") { "end" }
+                        else { "other" }
+                    let rel = "migrations/${ve.name}/${fe.name}"
+                    let canon = odoo_inspect.graph.resolve_file_path(g, mod_name, rel)
+                    out.push(MigrationScriptInfo { version: ve.name.clone(), stage, path: canon, file: rel })
+                }
             }
         }
-        &Option.None => {}
+    }
+    out.sort_by { a, b =>
+        let vc = std.text.cmp(a.version, b.version)
+        if !(vc is .Equal) { return vc }
+        std.text.cmp(a.file, b.file)
+    }
+    out
+}
+
+pub fn check_compat(
+    g: odoo_inspect.graph.ModuleGraph,
+    mod_name: str,
+    target_series: str,
+) -> CompatReport needs { std.sys.Fs } fails { odoo_inspect.util.AppError } {
+    let (major, minor) = parse_series(target_series)?
+    let normalized_series = "$major.$minor"
+    let info_idx = match g.name_to_idx.lookup(mod_name) {
+        .Some(i) => i,
+        .None => fail odoo_inspect.util.err("module '$mod_name' not found in resolved addons_path"),
+    }
+    let m = g.modules[info_idx]
+    let findings: Vec<CompatFinding> = []
+
+    // 1. Manifest version series
+    if m.manifest.version is .Some(ver) {
+        let prefix = "$major.$minor."
+        if !ver.starts_with(prefix) {
+            findings.push(CompatFinding {
+                rule: "manifest_version_series",
+                severity: "warning",
+                min_series: normalized_series.clone(),
+                path: odoo_inspect.graph.resolve_file_path(g, mod_name, "__manifest__.py"),
+                file: "__manifest__.py",
+                line: 1,
+                message: "manifest version '$ver' does not start with '$prefix'",
+            })
+        }
     }
 
-    // 2. Security CSV check (Odoo 20)
+    // 2. Security CSV (Odoo 20)
     if major >= 20 {
-        let legacy_csv = str_util.path_join(info.path.as_str(), "security/ir.model.access.csv");
-        let unified_csv = str_util.path_join(info.path.as_str(), "security/ir.access.csv");
-        if posix.is_file(legacy_csv.as_str()) && !posix.is_file(unified_csv.as_str()) {
+        let legacy = std.path.join(m.path, "security/ir.model.access.csv")
+        let unified = std.path.join(m.path, "security/ir.access.csv")
+        if odoo_inspect.util.is_file_follow(legacy) && !odoo_inspect.util.is_file_follow(unified) {
             findings.push(CompatFinding {
-                rule: str_util.make_string("security_legacy_access_csv"),
-                severity: str_util.make_string("warning"),
-                min_series: str_util.make_string("20.0"),
-                path: graph.resolve_file_path(g, mod_name, "security/ir.model.access.csv"),
-                file: str_util.make_string("security/ir.model.access.csv"),
+                rule: "security_legacy_access_csv",
+                severity: "warning",
+                min_series: "20.0",
+                path: odoo_inspect.graph.resolve_file_path(g, mod_name, "security/ir.model.access.csv"),
+                file: "security/ir.model.access.csv",
                 line: 1,
-                message: str_util.make_string("Odoo 20 uses unified security/ir.access.csv (model_id, group_id/id, operation, domain)"),
-            });
+                message: "Odoo 20 uses unified security/ir.access.csv (model_id, group_id/id, operation, domain)",
+            })
         }
     }
 
     // 3. Data/Demo XML rules
-    let mut rels: Vec<String> = Vec.new();
-    for i in 0usize..info.manifest.data.len() { rels.push(str_util.clone_string(&info.manifest.data[i])); }
-    for i in 0usize..info.manifest.demo.len() { rels.push(str_util.clone_string(&info.manifest.demo[i])); }
+    let xml_files: Vec<str> = []
+    for rel in m.manifest.data { if rel.ends_with(".xml") { xml_files.push(rel.clone()) } }
+    for rel in m.manifest.demo { if rel.ends_with(".xml") { xml_files.push(rel.clone()) } }
+    for rel in xml_files {
+        let full = std.path.join(m.path, rel)
+        let text = match odoo_inspect.util.read_file_lossy(full) { .Some(t) => t, .None => continue }
+        let doc = match odoo_inspect.xml_dom.parse_xml(text) { .Ok(d) => d, .Err(_) => continue }
+        let canon = odoo_inspect.graph.resolve_file_path(g, mod_name, rel)
 
-    for ri in 0usize..rels.len() {
-        let rel = rels[ri].as_str();
-        if !str_util.ends_with_str(rel, ".xml") { continue; }
-        let full = str_util.path_join(info.path.as_str(), rel);
-        let text = match posix.read_file_to_string(full.as_str()) {
-            Option.Some(t) => t,
-            Option.None => continue,
-        };
-        let doc = match xml_parser.parse_xml(text.as_str()) {
-            Result.Ok(d) => d,
-            Result.Err(_) => continue,
-        };
-        let canon = graph.resolve_file_path(g, mod_name, rel);
-        let elems = xml_parser.all_elements(&doc);
-
-        for ei in 0usize..elems.len() {
-            let nid = elems[ei];
-            if !str_eq(doc.nodes[nid].tag.as_str(), "record") { continue; }
-            let rm = match xml_parser.attr(&doc, nid, "model") { Option.Some(v) => v, Option.None => String.new() };
-            if str_eq(rm.as_str(), "ir.ui.view") {
-                let children = &doc.nodes[nid].children;
-                for ci in 0usize..children.len() {
-                    let cid = children[ci];
-                    if !doc.nodes[cid].is_elem || !str_eq(doc.nodes[cid].tag.as_str(), "field") { continue; }
-                    let is_arch = match xml_parser.attr(&doc, cid, "name") { Option.Some(v) => str_eq(v.as_str(), "arch"), Option.None => false };
-                    if !is_arch { continue; }
-                    let desc = xml_parser.descendant_elements(&doc, cid);
-                    for di in 0usize..desc.len() {
-                        let did = desc[di];
-                        if did == cid { continue; }
-                        let line = doc.nodes[did].line;
-                        let has_attrs = match xml_parser.attr(&doc, did, "attrs") { Option.Some(_) => true, Option.None => false };
-                        let has_states = match xml_parser.attr(&doc, did, "states") { Option.Some(_) => true, Option.None => false };
-                        if major >= 17 && (has_attrs || has_states) {
-                            findings.push(CompatFinding {
-                                rule: str_util.make_string("xml_attrs_states_removed"),
-                                severity: str_util.make_string("error"),
-                                min_series: str_util.make_string("17.0"),
-                                path: str_util.clone_string(&canon),
-                                file: str_util.make_string(rel),
-                                line,
-                                message: str_util.make_string("attrs= and states= were removed in Odoo 17; use inline Python expressions"),
-                            });
-                        }
-                        if major >= 18 && str_eq(doc.nodes[did].tag.as_str(), "tree") {
-                            findings.push(CompatFinding {
-                                rule: str_util.make_string("xml_tree_to_list"),
-                                severity: str_util.make_string("error"),
-                                min_series: str_util.make_string("18.0"),
-                                path: str_util.clone_string(&canon),
-                                file: str_util.make_string(rel),
-                                line,
-                                message: str_util.make_string("<tree> view tag was renamed to <list> in Odoo 18"),
-                            });
-                        }
+        for nid in 0..doc.nodes.len() {
+            if doc.nodes[nid].tag != "record" { continue }
+            let rm = odoo_inspect.xml_dom.attr(doc, nid, "model") ?? ""
+            if rm == "ir.ui.view" {
+                for cid in doc.nodes[nid].children {
+                    if doc.nodes[cid].tag == "field" && (odoo_inspect.xml_dom.attr(doc, cid, "name") ?? "") == "arch" {
+                        walk_compat_arch_rec(doc, cid, major, canon, rel, mut findings)
                     }
                 }
-            } else if str_eq(rm.as_str(), "ir.actions.act_window") && major >= 18 {
-                let children = &doc.nodes[nid].children;
-                for ci in 0usize..children.len() {
-                    let cid = children[ci];
-                    if !doc.nodes[cid].is_elem || !str_eq(doc.nodes[cid].tag.as_str(), "field") { continue; }
-                    let is_vm = match xml_parser.attr(&doc, cid, "name") { Option.Some(v) => str_eq(v.as_str(), "view_mode"), Option.None => false };
-                    if !is_vm { continue; }
-                    match xml_parser.node_text(&doc, cid) {
-                        Option.Some(txt) => {
-                            let parts = str_util.split_byte(txt.as_str(), 44);
-                            let mut has_tree = false;
-                            for pi in 0usize..parts.len() {
-                                if str_eq(str_util.trim_str(parts[pi].as_str()).as_str(), "tree") {
-                                    has_tree = true;
-                                }
+            } else if rm == "ir.actions.act_window" && major >= 18 {
+                for cid in doc.nodes[nid].children {
+                    if doc.nodes[cid].tag == "field" && (odoo_inspect.xml_dom.attr(doc, cid, "name") ?? "") == "view_mode" {
+                        if odoo_inspect.xml_dom.node_text(doc, cid) is .Some(txt) {
+                            let has_tree = false
+                            for part in odoo_inspect.util.split_byte(txt, ',') {
+                                if part.trim() == "tree" { has_tree = true; break }
                             }
                             if has_tree {
                                 findings.push(CompatFinding {
-                                    rule: str_util.make_string("xml_tree_to_list"),
-                                    severity: str_util.make_string("error"),
-                                    min_series: str_util.make_string("18.0"),
-                                    path: str_util.clone_string(&canon),
-                                    file: str_util.make_string(rel),
+                                    rule: "xml_tree_to_list",
+                                    severity: "error",
+                                    min_series: "18.0",
+                                    path: canon.clone(),
+                                    file: rel.clone(),
                                     line: doc.nodes[cid].line,
-                                    message: str_util.make_string("view_mode 'tree' was renamed to 'list' in Odoo 18"),
-                                });
+                                    message: "view_mode 'tree' was renamed to 'list' in Odoo 18",
+                                })
                             }
                         }
-                        Option.None => {}
                     }
                 }
             }
@@ -567,241 +305,188 @@ pub fn check_compat(
     }
 
     // 4. Python AST rules
-    let mut py_exts: Vec<String> = Vec.new();
-    py_exts.push(str_util.make_string("py"));
-    let py_files = walk_compat_files(info.path.as_str(), &py_exts);
-    for fi in 0usize..py_files.len() {
-        let fname = match str_util.path_file_name(py_files[fi].as_str()) { Option.Some(n) => n, Option.None => String.new() };
-        if str_eq(fname.as_str(), "__manifest__.py") || str_eq(fname.as_str(), "__init__.py") { continue; }
-        let src = match posix.read_file_to_string(py_files[fi].as_str()) { Option.Some(s) => s, Option.None => continue };
-        if !str_util.contains_str(src.as_str(), "_sql_constraints") && !str_util.contains_str(src.as_str(), "groups_id") { continue; }
-        let rel = str_util.strip_path_prefix(py_files[fi].as_str(), info.path.as_str());
-        let canon = graph.resolve_file_path(g, mod_name, rel.as_str());
-        scan_py_compat(src.as_str(), major, canon.as_str(), rel.as_str(), &mut findings);
+    let py_files = odoo_inspect.util.walk_files_fast(m.path, ["__pycache__", "lib", "node_modules", "migrations", "tests"], ["py"], ["__manifest__.py", "__init__.py"])
+    for py_file in py_files {
+        let src = match odoo_inspect.util.read_file_lossy(py_file) { .Some(s) => s, .None => continue }
+        if !src.contains("_sql_constraints") && !src.contains("groups_id") { continue }
+        let rel = odoo_inspect.util.rel_path(py_file, m.path)
+        let canon = odoo_inspect.graph.resolve_file_path(g, mod_name, rel)
+        scan_py_compat(src, major, canon, rel, mut findings)
     }
 
     // 5. Client XML & OWL JS rules
-    let static_src = str_util.path_join(info.path.as_str(), "static/src");
-    if major >= 18 {
-        let mut xml_exts: Vec<String> = Vec.new();
-        xml_exts.push(str_util.make_string("xml"));
-        let xml_files = walk_compat_files(static_src.as_str(), &xml_exts);
-        for fi in 0usize..xml_files.len() {
-            let text = match posix.read_file_to_string(xml_files[fi].as_str()) { Option.Some(t) => t, Option.None => continue };
-            if !str_util.contains_str(text.as_str(), "owl=\"1\"") && !str_util.contains_str(text.as_str(), "owl='1'") { continue; }
-            let doc = match xml_parser.parse_xml(text.as_str()) { Result.Ok(d) => d, Result.Err(_) => continue };
-            let rel = str_util.strip_path_prefix(xml_files[fi].as_str(), info.path.as_str());
-            let canon = graph.resolve_file_path(g, mod_name, rel.as_str());
-            let elems = xml_parser.all_elements(&doc);
-            for ei in 0usize..elems.len() {
-                let nid = elems[ei];
-                if !str_eq(doc.nodes[nid].tag.as_str(), "templates") { continue; }
-                let is_owl1 = match xml_parser.attr(&doc, nid, "owl") { Option.Some(v) => str_eq(v.as_str(), "1"), Option.None => false };
-                if is_owl1 {
-                    findings.push(CompatFinding {
-                        rule: str_util.make_string("qweb_owl1_attr"),
-                        severity: str_util.make_string("warning"),
-                        min_series: str_util.make_string("18.0"),
-                        path: str_util.clone_string(&canon),
-                        file: str_util.clone_string(&rel),
-                        line: doc.nodes[nid].line,
-                        message: str_util.make_string("owl=\"1\" attribute on <templates> is obsolete"),
-                    });
+    let static_src = std.path.join(m.path, "static/src")
+    if odoo_inspect.util.is_dir_follow(static_src) {
+        if major >= 18 {
+            for xf in odoo_inspect.util.walk_files_fast(static_src, ["__pycache__", "lib", "node_modules", "migrations", "tests"], ["xml"], []) {
+                let text = match odoo_inspect.util.read_file_lossy(xf) { .Some(t) => t, .None => continue }
+                if !text.contains("owl=\"1\"") && !text.contains("owl='1'") { continue }
+                let doc = match odoo_inspect.xml_dom.parse_xml(text) { .Ok(d) => d, .Err(_) => continue }
+                let rel = odoo_inspect.util.rel_path(xf, m.path)
+                let canon = odoo_inspect.graph.resolve_file_path(g, mod_name, rel)
+                for nid in 0..doc.nodes.len() {
+                    if doc.nodes[nid].tag == "templates" && (odoo_inspect.xml_dom.attr(doc, nid, "owl") ?? "") == "1" {
+                        findings.push(CompatFinding {
+                            rule: "qweb_owl1_attr",
+                            severity: "warning",
+                            min_series: "18.0",
+                            path: canon.clone(),
+                            file: rel.clone(),
+                            line: doc.nodes[nid].line,
+                            message: "owl=\"1\" attribute on <templates> is obsolete",
+                        })
+                    }
+                }
+            }
+        }
+        if major >= 20 {
+            for jf in odoo_inspect.util.walk_files_fast(static_src, ["__pycache__", "lib", "node_modules", "migrations", "tests"], ["js", "ts", "mjs"], []) {
+                if jf.ends_with(".min.js") { continue }
+                let text = match odoo_inspect.util.read_file_lossy(jf) { .Some(t) => t, .None => continue }
+                let rel = odoo_inspect.util.rel_path(jf, m.path)
+                let canon = odoo_inspect.graph.resolve_file_path(g, mod_name, rel)
+                let has_use_props = text.contains("useProps")
+                let has_comp = text.contains("extends Component")
+                let lines = text.lines()
+                for idx in 0..lines.len() {
+                    let tr = lines[idx].trim()
+                    if tr.starts_with("//") || tr.starts_with("*") { continue }
+                    if tr.contains("useState(") || tr.contains("@web/owl2") {
+                        findings.push(CompatFinding {
+                            rule: "owl3_usestate_removed",
+                            severity: "error",
+                            min_series: "20.0",
+                            path: canon.clone(),
+                            file: rel.clone(),
+                            line: idx + 1,
+                            message: "useState / @web/owl2 do not exist in OWL 3.0; use signal() / proxy()",
+                        })
+                    }
+                    if tr.contains("useService(\"bus_service\")") || tr.contains("useService('bus_service')") {
+                        findings.push(CompatFinding {
+                            rule: "owl3_bus_service_to_plugin",
+                            severity: "error",
+                            min_series: "20.0",
+                            path: canon.clone(),
+                            file: rel.clone(),
+                            line: idx + 1,
+                            message: "useService(\"bus_service\") was replaced by usePlugin(BusPlugin) in Odoo 20",
+                        })
+                    }
+                    if has_comp && !has_use_props && tr.contains("static props") && tr.contains("=") {
+                        findings.push(CompatFinding {
+                            rule: "owl3_props_useprops",
+                            severity: "warning",
+                            min_series: "20.0",
+                            path: canon.clone(),
+                            file: rel.clone(),
+                            line: idx + 1,
+                            message: "OWL 3 components declare props with useProps() + t.* validators instead of static props =",
+                        })
+                    }
                 }
             }
         }
     }
 
-    if major >= 20 {
-        let mut js_exts: Vec<String> = Vec.new();
-        js_exts.push(str_util.make_string("js"));
-        js_exts.push(str_util.make_string("ts"));
-        js_exts.push(str_util.make_string("mjs"));
-        let js_files = walk_compat_files(static_src.as_str(), &js_exts);
-        for fi in 0usize..js_files.len() {
-            let text = match posix.read_file_to_string(js_files[fi].as_str()) { Option.Some(t) => t, Option.None => continue };
-            let rel = str_util.strip_path_prefix(js_files[fi].as_str(), info.path.as_str());
-            let canon = graph.resolve_file_path(g, mod_name, rel.as_str());
-            let has_use_props = str_util.contains_str(text.as_str(), "useProps");
-            let has_component = str_util.contains_str(text.as_str(), "extends Component");
-            let lines = str_util.split_lines(text.as_str());
-            for li in 0usize..lines.len() {
-                let trimmed = str_util.trim_str(lines[li].as_str());
-                let ts = trimmed.as_str();
-                if str_util.starts_with_str(ts, "//") || str_util.starts_with_str(ts, "*") { continue; }
-                if str_util.contains_str(ts, "useState(") || str_util.contains_str(ts, "@web/owl2") {
-                    findings.push(CompatFinding {
-                        rule: str_util.make_string("owl3_usestate_removed"),
-                        severity: str_util.make_string("error"),
-                        min_series: str_util.make_string("20.0"),
-                        path: str_util.clone_string(&canon),
-                        file: str_util.clone_string(&rel),
-                        line: li + 1,
-                        message: str_util.make_string("useState / @web/owl2 do not exist in OWL 3.0; use signal() / proxy()"),
-                    });
-                }
-                if str_util.contains_str(ts, "useService(\"bus_service\")") || str_util.contains_str(ts, "useService('bus_service')") {
-                    findings.push(CompatFinding {
-                        rule: str_util.make_string("owl3_bus_service_to_plugin"),
-                        severity: str_util.make_string("error"),
-                        min_series: str_util.make_string("20.0"),
-                        path: str_util.clone_string(&canon),
-                        file: str_util.clone_string(&rel),
-                        line: li + 1,
-                        message: str_util.make_string("useService(\"bus_service\") was replaced by usePlugin(BusPlugin) in Odoo 20"),
-                    });
-                }
-                if has_component && !has_use_props && str_util.contains_str(ts, "static props") && str_util.contains_str(ts, "=") {
-                    findings.push(CompatFinding {
-                        rule: str_util.make_string("owl3_props_useprops"),
-                        severity: str_util.make_string("warning"),
-                        min_series: str_util.make_string("20.0"),
-                        path: str_util.clone_string(&canon),
-                        file: str_util.clone_string(&rel),
-                        line: li + 1,
-                        message: str_util.make_string("OWL 3 components declare props with useProps() + t.* validators instead of static props ="),
-                    });
-                }
-            }
-        }
+    let migrations = collect_migrations(g, mod_name, m.path)
+    findings.sort_by { a, b =>
+        let sa: u64 = if a.severity == "error" { 0 } else { 1 }
+        let sb: u64 = if b.severity == "error" { 0 } else { 1 }
+        if sa < sb { return .Less }
+        if sa > sb { return .Greater }
+        let fc = std.text.cmp(a.file, b.file)
+        if !(fc is .Equal) { return fc }
+        if a.line < b.line { return .Less }
+        if a.line > b.line { return .Greater }
+        std.text.cmp(a.rule, b.rule)
     }
 
-    let migrations = collect_migrations(g, mod_name, info.path.as_str());
-    sort_findings(&mut findings);
-    let mut errors_count: usize = 0;
-    let mut warnings_count: usize = 0;
-    for i in 0usize..findings.len() {
-        if str_eq(findings[i].severity.as_str(), "error") {
-            errors_count += 1;
-        } else {
-            warnings_count += 1;
-        }
+    let errors_count: u64 = 0
+    let warnings_count: u64 = 0
+    for f in findings {
+        if f.severity == "error" { errors_count += 1 }
+        else if f.severity == "warning" { warnings_count += 1 }
     }
 
-    Result.Ok(CompatReport {
-        mod_name: str_util.make_string(mod_name),
+    CompatReport {
+        mod_name: mod_name.clone(),
         target_series: normalized_series,
         ok: errors_count == 0,
         errors_count,
         warnings_count,
         findings,
         migrations,
-    })
-}
-
-pub fn write_compat_view_fields(w: &mut json.JsonWriter, r: &CompatReport) {
-    w.field_str("module", r.mod_name.as_str());
-    w.field_str("target_series", r.target_series.as_str());
-    w.field_bool("ok", r.ok);
-    w.field_usize("errors_count", r.errors_count);
-    w.field_usize("warnings_count", r.warnings_count);
-    let grouped = group_compat_findings(&r.findings);
-    if grouped.len() > 0 {
-        w.key("findings");
-        w.begin_array();
-        for i in 0usize..grouped.len() {
-            let f = &grouped[i];
-            w.array_begin_object();
-            w.field_str("rule", f.rule.as_str());
-            w.field_str("severity", f.severity.as_str());
-            w.field_str("min_series", f.min_series.as_str());
-            w.field_str("path", f.path.as_str());
-            w.field_str("file", f.file.as_str());
-            w.field_usize_vec_nonempty("lines", &f.lines);
-            w.field_str("message", f.message.as_str());
-            w.end_object();
-        }
-        w.end_array();
-    }
-    if r.migrations.len() > 0 {
-        w.key("migrations");
-        w.begin_array();
-        for i in 0usize..r.migrations.len() {
-            let m = &r.migrations[i];
-            w.array_begin_object();
-            w.field_str("version", m.version.as_str());
-            w.field_str("stage", m.stage.as_str());
-            w.field_str("path", m.path.as_str());
-            w.field_str("file", m.file.as_str());
-            w.end_object();
-        }
-        w.end_array();
     }
 }
 
-pub fn render_compat_json(r: &CompatReport, pretty: bool) -> String {
-    let mut w = json.JsonWriter.new(pretty);
-    w.begin_object();
-    write_compat_view_fields(&mut w, r);
-    w.end_object();
-    w.buf
+pub fn write_compat_view_fields(mut w: odoo_inspect.json.Writer, r: CompatReport) {
+    w.field_str("module", r.mod_name)
+    w.field_str("target_series", r.target_series)
+    w.field_bool("ok", r.ok)
+    w.field_u64("errors_count", r.errors_count)
+    w.field_u64("warnings_count", r.warnings_count)
+    let grouped = group_compat_findings(r.findings)
+    if !grouped.is_empty() {
+        w.key("findings")
+        w.begin_array()
+        for f in grouped {
+            w.array_begin_object()
+            w.field_str("rule", f.rule)
+            w.field_str("severity", f.severity)
+            w.field_str("min_series", f.min_series)
+            w.field_str("path", f.path)
+            w.field_str("file", f.file)
+            w.field_u64_vec_nonempty("lines", f.lines)
+            w.field_str("message", f.message)
+            w.end_object()
+        }
+        w.end_array()
+    }
+    if !r.migrations.is_empty() {
+        w.key("migrations")
+        w.begin_array()
+        for m in r.migrations {
+            w.array_begin_object()
+            w.field_str("version", m.version)
+            w.field_str("stage", m.stage)
+            w.field_str("path", m.path)
+            w.field_str("file", m.file)
+            w.end_object()
+        }
+        w.end_array()
+    }
 }
 
-pub fn render_compat_text(r: &CompatReport) -> String {
-    let mut lines: Vec<String> = Vec.new();
-    let mut hdr = str_util.make_string("check-compat ");
-    hdr.push_str(r.mod_name.as_str());
-    hdr.push_str(" -> ");
-    hdr.push_str(r.target_series.as_str());
-    hdr.push_str(": ");
-    hdr.push_str(if r.ok { "OK" } else { "FAILED" });
-    hdr.push_str(" (errors=");
-    let s1 = str_util.usize_to_string(r.errors_count); hdr.push_str(s1.as_str());
-    hdr.push_str(", warnings=");
-    let s2 = str_util.usize_to_string(r.warnings_count); hdr.push_str(s2.as_str());
-    hdr.push_str(", migrations=");
-    let s3 = str_util.usize_to_string(r.migrations.len()); hdr.push_str(s3.as_str());
-    hdr.push(')');
-    lines.push(hdr);
+pub fn render_compat_json(r: CompatReport, pretty: bool) -> str {
+    let w = odoo_inspect.json.Writer.new(pretty)
+    w.begin_object()
+    write_compat_view_fields(mut w, r)
+    w.end_object()
+    w.finish()
+}
 
-    if r.findings.len() > 0 {
-        lines.push(str_util.make_string("\nFindings:"));
-        let grouped = group_compat_findings(&r.findings);
-        for i in 0usize..grouped.len() {
-            let f = &grouped[i];
-            let mut llist = String.new();
-            for li in 0usize..f.lines.len() {
-                if li > 0 { llist.push(','); }
-                let ls = str_util.usize_to_string(f.lines[li]);
-                llist.push_str(ls.as_str());
-            }
-            let mut l = str_util.make_string("  - [");
-            l.push_str(if str_eq(f.severity.as_str(), "error") { "ERROR" } else { "WARNING" });
-            l.push_str("] ");
-            l.push_str(f.rule.as_str());
-            l.push_str(" (Odoo ");
-            l.push_str(f.min_series.as_str());
-            l.push_str("+) (");
-            l.push_str(f.path.as_str());
-            l.push(':');
-            l.push_str(llist.as_str());
-            l.push(')');
-            if f.lines.len() > 1 {
-                l.push_str(" [");
-                let cn = str_util.usize_to_string(f.lines.len());
-                l.push_str(cn.as_str());
-                l.push_str("x]");
-            }
-            l.push_str(" — ");
-            l.push_str(f.message.as_str());
-            lines.push(l);
+pub fn render_compat_text(r: CompatReport) -> str {
+    let status = if r.ok { "OK" } else { "FAILED" }
+    let lines: Vec<str> = [
+        "check-compat ${r.mod_name} -> ${r.target_series}: $status (errors=${r.errors_count}, warnings=${r.warnings_count}, migrations=${r.migrations.len()})"
+    ]
+    if !r.findings.is_empty() {
+        lines.push("\nFindings:")
+        for f in group_compat_findings(r.findings) {
+            let lstrs: Vec<str> = []
+            for l in f.lines { lstrs.push("$l") }
+            let llist = std.text.join(lstrs, ",")
+            let ctag = if f.lines.len() > 1 { " [${f.lines.len()}x]" } else { "" }
+            let sev = if f.severity == "error" { "ERROR" } else { "WARNING" }
+            lines.push("  - [$sev] ${f.rule} (Odoo ${f.min_series}+) (${f.path}:$llist)$ctag — ${f.message}")
         }
     }
-
-    if r.migrations.len() > 0 {
-        lines.push(str_util.make_string("\nMigration scripts:"));
-        for i in 0usize..r.migrations.len() {
-            let m = &r.migrations[i];
-            let mut l = str_util.make_string("  - [");
-            l.push_str(m.stage.as_str());
-            l.push_str("] ");
-            l.push_str(m.version.as_str());
-            l.push_str(" (");
-            l.push_str(m.path.as_str());
-            l.push(')');
-            lines.push(l);
+    if !r.migrations.is_empty() {
+        lines.push("\nMigration scripts:")
+        for m in r.migrations {
+            lines.push("  - [${m.stage}] ${m.version} (${m.path})")
         }
     }
-
-    str_util.join_strings(&lines, "\n")
+    std.text.join(lines, "\n")
 }

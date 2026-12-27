@@ -1,625 +1,365 @@
-// `security` subcommand (Slice 9).
-//
-// Mirrors Rust `src/security_cmd.rs`:
-// Unified view of ACLs (`ir.model.access.csv` + Odoo 20 `ir.access.csv`),
-// `ir.rule` record rules (global vs group, domain_force, rwcu permissions),
-// and field `groups=`.
-
-mod effects;
-mod graph;
-mod json;
-mod model_cmd;
-mod posix;
-mod str_util;
-mod xml_parser;
+namespace odoo_inspect.security_cmd
 
 pub struct RecordRuleInfo {
-    pub mod_name: String,
-    pub is_local: bool,
-    pub xmlid: String,
-    pub name: Option<String>,
-    pub path: String,
-    pub file: String,
-    pub line: usize,
-    pub domain_force: Option<String>,
-    pub groups: Vec<String>,
-    pub global: bool,
-    pub permissions: String,
+    pub mod_name: str
+    pub is_local: bool
+    pub xmlid: str
+    pub name: Option<str>
+    pub path: str
+    pub file: str
+    pub line: u64
+    pub domain_force: Option<str>
+    pub groups: Vec<str>
+    pub global: bool
+    pub permissions: str
 }
 
 pub struct FieldGroupInfo {
-    pub mod_name: String,
-    pub is_local: bool,
-    pub path: String,
-    pub file: String,
-    pub line: usize,
-    pub field: String,
-    pub groups: String,
+    pub mod_name: str
+    pub is_local: bool
+    pub path: str
+    pub file: str
+    pub line: u64
+    pub field: str
+    pub groups: str
 }
 
 pub struct SecurityReport {
-    pub model: String,
-    pub scope_module: Option<String>,
-    pub only_local: bool,
-    pub modules_scanned: usize,
-    pub acl_rows: Vec<model_cmd.AclRow>,
-    pub record_rules: Vec<RecordRuleInfo>,
-    pub field_groups: Vec<FieldGroupInfo>,
+    pub model: str
+    pub scope_module: Option<str>
+    pub only_local: bool
+    pub modules_scanned: u64
+    pub acl_rows: Vec<odoo_inspect.model_cmd.AclRow>
+    pub record_rules: Vec<RecordRuleInfo>
+    pub field_groups: Vec<FieldGroupInfo>
 }
 
-fn parse_bool_field(doc: &xml_parser.XmlDoc, cid: usize) -> Option<bool> {
-    let raw_s = match xml_parser.attr(doc, cid, "eval") {
-        Option.Some(ev) => ev,
-        Option.None => match xml_parser.node_text(doc, cid) {
-            Option.Some(t) => t,
-            Option.None => return Option.None,
+priv fn parse_bool_field(doc: odoo_inspect.xml_dom.XmlDoc, id: u64) -> Option<bool> {
+    let raw: str = match odoo_inspect.xml_dom.attr(doc, id, "eval") {
+        .Some(ev) => ev,
+        .None => match odoo_inspect.xml_dom.node_text(doc, id) {
+            .Some(t) => t,
+            .None => return .None,
         },
-    };
-    let lower = str_util.to_ascii_lowercase(str_util.trim_str(raw_s.as_str()).as_str());
-    let ls = lower.as_str();
-    if str_eq(ls, "true") || str_eq(ls, "1") {
-        Option.Some(true)
-    } else if str_eq(ls, "false") || str_eq(ls, "0") {
-        Option.Some(false)
-    } else {
-        Option.None
     }
+    let low = odoo_inspect.util.to_ascii_lower(raw.trim())
+    if low == "true" || low == "1" { .Some(true) }
+    else if low == "false" || low == "0" { .Some(false) }
+    else { .None }
 }
 
-pub fn extract_eval_refs(eval: &str) -> Vec<String> {
-    let mut out: Vec<String> = Vec.new();
-    let bytes = eval.as_bytes();
-    let len = bytes.len();
-    let mut i: usize = 0;
-    while i + 4 < len {
-        if bytes[i] == 114 && bytes[i + 1] == 101 && bytes[i + 2] == 102 && bytes[i + 3] == 40 {
-            let mut k = i + 4;
-            while k < len && str_util.is_ws(bytes[k]) {
-                k += 1;
-            }
-            if k < len && (bytes[k] == 39 || bytes[k] == 34) {
-                let q = bytes[k];
-                k += 1;
-                let vstart = k;
-                while k < len && bytes[k] != q {
-                    k += 1;
-                }
-                if k < len {
-                    let val = str_util.trim_str(str_util.slice_str(eval, vstart, k).as_str());
-                    if val.len() > 0 {
-                        out.push(val);
-                    }
-                    i = k + 1;
-                    continue;
-                }
-            }
+priv fn extract_eval_refs(eval: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let pos: u64 = 0
+    while pos < eval.len() {
+        let f = try eval.find_from("ref(", pos)
+        let fp = match f { .Ok(v) => v, .Err(_) => break }
+        let p = fp + 4
+        while p < eval.len() && odoo_inspect.util.is_ascii_ws(eval.byte(p)) { p += 1 }
+        if p >= eval.len() { break }
+        let q = eval.byte(p)
+        if q != '\'' && q != '"' { pos = p; continue }
+        let qs = if q == '\'' { "'" } else { "\"" }
+        let eq = try eval.find_from(qs, p + 1)
+        match eq {
+            .Ok(end) => {
+                let val = eval[p + 1..end].trim()
+                if !val.is_empty() { out.push(val) }
+                pos = end + 1
+            },
+            .Err(_) => break,
         }
-        i += 1;
     }
     out
 }
 
-fn parse_ir_rule(
-    mod_name: &str,
-    rel_file: &str,
-    doc: &xml_parser.XmlDoc,
-    rec_id: usize,
-    model_xml_suffix: &str,
+priv fn parse_ir_rule(
+    mod_name: str,
+    rel_file: str,
+    doc: odoo_inspect.xml_dom.XmlDoc,
+    rec_id: u64,
+    model_xml_suffix: str,
 ) -> Option<RecordRuleInfo> {
-    let raw_id = match xml_parser.attr(doc, rec_id, "id") {
-        Option.Some(v) => str_util.trim_str(v.as_str()),
-        Option.None => String.new(),
-    };
-    let xmlid = if str_util.contains_str(raw_id.as_str(), ".") {
+    let raw_id = (odoo_inspect.xml_dom.attr(doc, rec_id, "id") ?? "").trim()
+    let xmlid = if raw_id.contains(".") {
         raw_id
-    } else if raw_id.len() == 0 {
-        let mut s = str_util.make_string(mod_name);
-        s.push_str(".<anonymous>");
-        s
+    } else if raw_id.is_empty() {
+        "$mod_name.<anonymous>"
     } else {
-        let mut s = str_util.make_string(mod_name);
-        s.push('.');
-        s.push_str(raw_id.as_str());
-        s
-    };
+        "$mod_name.$raw_id"
+    }
 
-    let mut dot_suffix = str_util.make_string(".");
-    dot_suffix.push_str(model_xml_suffix);
+    let matches_model = false
+    let name: Option<str> = .None
+    let domain_force: Option<str> = .None
+    let groups: Vec<str> = []
+    let explicit_global: Option<bool> = .None
+    let perm_read = true
+    let perm_write = true
+    let perm_create = true
+    let perm_unlink = true
+    let dot_suffix = ".$model_xml_suffix"
 
-    let mut matches_model = false;
-    let mut name: Option<String> = Option.None;
-    let mut domain_force: Option<String> = Option.None;
-    let mut groups: Vec<String> = Vec.new();
-    let mut explicit_global: Option<bool> = Option.None;
-    let mut perm_read = true;
-    let mut perm_write = true;
-    let mut perm_create = true;
-    let mut perm_unlink = true;
-
-    let children = &doc.nodes[rec_id].children;
-    for ci in 0usize..children.len() {
-        let cid = children[ci];
-        if !doc.nodes[cid].is_elem || !str_eq(doc.nodes[cid].tag.as_str(), "field") {
-            continue;
-        }
-        let fname = match xml_parser.attr(doc, cid, "name") {
-            Option.Some(v) => v,
-            Option.None => String.new(),
-        };
-        let fs = fname.as_str();
-        if str_eq(fs, "model_id") {
-            match xml_parser.attr(doc, cid, "ref") {
-                Option.Some(r) => {
-                    let rt = str_util.trim_str(r.as_str());
-                    if str_eq(rt.as_str(), model_xml_suffix) || str_util.ends_with_str(rt.as_str(), dot_suffix.as_str()) {
-                        matches_model = true;
-                    }
-                }
-                Option.None => {}
+    for cid in doc.nodes[rec_id].children {
+        if doc.nodes[cid].tag != "field" { continue }
+        let fnm = odoo_inspect.xml_dom.attr(doc, cid, "name") ?? ""
+        if fnm == "model_id" {
+            if odoo_inspect.xml_dom.attr(doc, cid, "ref") is .Some(r_raw) {
+                let r = r_raw.trim()
+                if r == model_xml_suffix || r.ends_with(dot_suffix) { matches_model = true }
             }
-        } else if str_eq(fs, "name") {
-            match xml_parser.node_text(doc, cid) {
-                Option.Some(t) => {
-                    let tt = str_util.trim_str(t.as_str());
-                    if tt.len() > 0 { name = Option.Some(tt); }
-                }
-                Option.None => {}
+        } else if fnm == "name" {
+            if odoo_inspect.xml_dom.node_text(doc, cid) is .Some(t) {
+                let tt = t.trim()
+                if !tt.is_empty() { name = .Some(tt) }
             }
-        } else if str_eq(fs, "domain_force") {
-            match xml_parser.node_text(doc, cid) {
-                Option.Some(t) => {
-                    let norm = str_util.normalize_whitespace(t.as_str());
-                    if norm.len() > 0 { domain_force = Option.Some(norm); }
-                }
-                Option.None => {}
+        } else if fnm == "domain_force" {
+            if odoo_inspect.xml_dom.node_text(doc, cid) is .Some(t) {
+                let norm = odoo_inspect.util.normalize_ws(t)
+                if !norm.is_empty() { domain_force = .Some(norm) }
             }
-        } else if str_eq(fs, "groups") {
-            match xml_parser.attr(doc, cid, "ref") {
-                Option.Some(r) => {
-                    let rt = str_util.trim_str(r.as_str());
-                    if rt.len() > 0 { groups.push(rt); }
-                }
-                Option.None => {}
+        } else if fnm == "groups" {
+            if odoo_inspect.xml_dom.attr(doc, cid, "ref") is .Some(r_raw) {
+                let r = r_raw.trim()
+                if !r.is_empty() { groups.push(r) }
             }
-            match xml_parser.attr(doc, cid, "eval") {
-                Option.Some(ev) => {
-                    let erefs = extract_eval_refs(ev.as_str());
-                    for ei in 0usize..erefs.len() {
-                        groups.push(str_util.clone_string(&erefs[ei]));
-                    }
-                }
-                Option.None => {}
+            if odoo_inspect.xml_dom.attr(doc, cid, "eval") is .Some(ev) {
+                for g in move extract_eval_refs(ev) { groups.push(move g) }
             }
-        } else if str_eq(fs, "global") {
-            explicit_global = parse_bool_field(doc, cid);
-        } else if str_eq(fs, "perm_read") {
-            match parse_bool_field(doc, cid) { Option.Some(b) => { perm_read = b; } Option.None => {} }
-        } else if str_eq(fs, "perm_write") {
-            match parse_bool_field(doc, cid) { Option.Some(b) => { perm_write = b; } Option.None => {} }
-        } else if str_eq(fs, "perm_create") {
-            match parse_bool_field(doc, cid) { Option.Some(b) => { perm_create = b; } Option.None => {} }
-        } else if str_eq(fs, "perm_unlink") {
-            match parse_bool_field(doc, cid) { Option.Some(b) => { perm_unlink = b; } Option.None => {} }
+        } else if fnm == "global" {
+            explicit_global = parse_bool_field(doc, cid)
+        } else if fnm == "perm_read" {
+            if parse_bool_field(doc, cid) is .Some(b) { perm_read = b }
+        } else if fnm == "perm_write" {
+            if parse_bool_field(doc, cid) is .Some(b) { perm_write = b }
+        } else if fnm == "perm_create" {
+            if parse_bool_field(doc, cid) is .Some(b) { perm_create = b }
+        } else if fnm == "perm_unlink" {
+            if parse_bool_field(doc, cid) is .Some(b) { perm_unlink = b }
         }
     }
 
-    if !matches_model {
-        return Option.None;
-    }
-
-    str_util.sort_strings(&mut groups);
-    str_util.dedup_sorted_strings(&mut groups);
-    let global = match explicit_global {
-        Option.Some(b) => b,
-        Option.None => groups.len() == 0,
-    };
-    let mut perms = String.new();
-    perms.push(if perm_read { 'r' } else { '-' });
-    perms.push(if perm_write { 'w' } else { '-' });
-    perms.push(if perm_create { 'c' } else { '-' });
-    perms.push(if perm_unlink { 'u' } else { '-' });
-
-    Option.Some(RecordRuleInfo {
-        mod_name: str_util.make_string(mod_name),
+    if !matches_model { return .None }
+    let uniq_groups = odoo_inspect.util.sort_unique_strs(mut groups)
+    let global = explicit_global ?? uniq_groups.is_empty()
+    let p1 = if perm_read { "r" } else { "-" }
+    let p2 = if perm_write { "w" } else { "-" }
+    let p3 = if perm_create { "c" } else { "-" }
+    let p4 = if perm_unlink { "u" } else { "-" }
+    .Some(RecordRuleInfo {
+        mod_name: mod_name.clone(),
         is_local: false,
         xmlid,
         name,
-        path: String.new(),
-        file: str_util.make_string(rel_file),
+        path: "",
+        file: rel_file.clone(),
         line: doc.nodes[rec_id].line,
         domain_force,
-        groups,
+        groups: uniq_groups,
         global,
-        permissions: perms,
+        permissions: "$p1$p2$p3$p4",
     })
 }
 
-fn clone_rule(r: &RecordRuleInfo) -> RecordRuleInfo {
-    RecordRuleInfo {
-        mod_name: str_util.clone_string(&r.mod_name),
-        is_local: r.is_local,
-        xmlid: str_util.clone_string(&r.xmlid),
-        name: str_util.clone_opt_string(&r.name),
-        path: str_util.clone_string(&r.path),
-        file: str_util.clone_string(&r.file),
-        line: r.line,
-        domain_force: str_util.clone_opt_string(&r.domain_force),
-        groups: str_util.clone_vec_string(&r.groups),
-        global: r.global,
-        permissions: str_util.clone_string(&r.permissions),
-    }
-}
-
-fn cmp_rule(g: &graph.ModuleGraph, a: &RecordRuleInfo, b: &RecordRuleInfo) -> i32 {
-    let ra = graph.order_index_of(g, a.mod_name.as_str());
-    let rb = graph.order_index_of(g, b.mod_name.as_str());
-    if ra < rb { return -1; }
-    if ra > rb { return 1; }
-    let fc = str_util.cmp_str(a.file.as_str(), b.file.as_str());
-    if fc != 0 { return fc; }
-    if a.line < b.line { return -1; }
-    if a.line > b.line { return 1; }
-    0
-}
-
-fn sort_rules(g: &graph.ModuleGraph, items: &mut Vec<RecordRuleInfo>) {
-    let n = items.len();
-    if n <= 1 { return; }
-    let mut gap = n / 2;
-    while gap > 0 {
-        let mut i = gap;
-        while i < n {
-            let temp = clone_rule(&items[i]);
-            let mut j = i;
-            while j >= gap && cmp_rule(g, &items[j - gap], &temp) > 0 {
-                let shifted = clone_rule(&items[j - gap]);
-                items[j] = shifted;
-                j -= gap;
-            }
-            items[j] = temp;
-            i += 1;
-        }
-        gap /= 2;
-    }
-}
-
 pub fn inspect_security(
-    g: &graph.ModuleGraph,
-    model: &str,
-    scope_module: &Option<String>,
+    g: odoo_inspect.graph.ModuleGraph,
+    model: str,
+    scope_module: Option<str>,
     only_local: bool,
-) -> Result<SecurityReport, String> / {effects.ReadOnlyAudit} {
-    let mq = model_cmd.ModelQuery {
-        model: str_util.make_string(model),
-        scope_module: str_util.clone_opt_string(scope_module),
-        limit: 1000000,
+) -> SecurityReport needs { std.sys.Fs } fails { odoo_inspect.util.AppError } {
+    let q = odoo_inspect.model_cmd.ModelQuery {
+        model: model.clone(),
+        scope_module: scope_module.clone(),
+        limit: std.u64.MAX,
         include_tests: false,
         only_local: false,
-    };
-    let model_report = match model_cmd.inspect_model(g, &mq) {
-        Result.Ok(r) => r,
-        Result.Err(e) => return Result.Err(e),
-    };
+    }
+    let model_report = odoo_inspect.model_cmd.inspect_model(g, q)?
 
-    let mut field_groups: Vec<FieldGroupInfo> = Vec.new();
-    for ci in 0usize..model_report.contributions.len() {
-        let c = &model_report.contributions[ci];
-        for fi in 0usize..c.fields.len() {
-            let f = &c.fields[fi];
-            match &f.groups {
-                &Option.Some(ref grp) => {
-                    field_groups.push(FieldGroupInfo {
-                        mod_name: str_util.clone_string(&c.mod_name),
-                        is_local: c.is_local,
-                        path: str_util.clone_string(&c.path),
-                        file: str_util.clone_string(&c.file),
-                        line: f.line,
-                        field: str_util.clone_string(&f.name),
-                        groups: str_util.clone_string(grp),
-                    });
-                }
-                &Option.None => {}
+    let field_groups: Vec<FieldGroupInfo> = []
+    for c in model_report.contributions {
+        for f in c.fields {
+            if f.groups is .Some(gr) {
+                field_groups.push(FieldGroupInfo {
+                    mod_name: c.mod_name.clone(),
+                    is_local: c.is_local,
+                    path: c.path.clone(),
+                    file: c.file.clone(),
+                    line: f.line,
+                    field: f.name.clone(),
+                    groups: gr.clone(),
+                })
             }
         }
     }
 
-    let module_names = match graph.scope_module_names(g, scope_module) {
-        Result.Ok(ns) => ns,
-        Result.Err(e) => return Result.Err(e),
-    };
+    let module_names = odoo_inspect.graph.scope_module_names(g, scope_module)?
+    let model_xml_suffix = "model_${model.replace(".", "_")}"
+    let record_rules: Vec<RecordRuleInfo> = []
 
-    let mut model_xml_suffix = str_util.make_string("model_");
-    let u = str_util.replace_byte(model, 46, 95);
-    model_xml_suffix.push_str(u.as_str());
-
-    let mut record_rules: Vec<RecordRuleInfo> = Vec.new();
-    for i in 0usize..module_names.len() {
-        let midx = match graph.find_module_idx(&g.modules, module_names[i].as_str()) {
-            Option.Some(idx) => idx,
-            Option.None => continue,
-        };
-        let info = &g.modules[midx];
-        let mut rels: Vec<String> = Vec.new();
-        for d in 0usize..info.manifest.data.len() { rels.push(str_util.clone_string(&info.manifest.data[d])); }
-        for d in 0usize..info.manifest.demo.len() { rels.push(str_util.clone_string(&info.manifest.demo[d])); }
-        for ri in 0usize..rels.len() {
-            let rel = rels[ri].as_str();
-            if !str_util.ends_with_str(rel, ".xml") { continue; }
-            let full = str_util.path_join(info.path.as_str(), rel);
-            let text = match posix.read_file_to_string(full.as_str()) {
-                Option.Some(t) => t,
-                Option.None => continue,
-            };
-            if !str_util.contains_str(text.as_str(), "ir.rule")
-                || !str_util.contains_str(text.as_str(), model_xml_suffix.as_str())
-            {
-                continue;
-            }
-            let doc = match xml_parser.parse_xml(text.as_str()) {
-                Result.Ok(d) => d,
-                Result.Err(_) => continue,
-            };
-            let elems = xml_parser.all_elements(&doc);
-            for ei in 0usize..elems.len() {
-                let nid = elems[ei];
-                if !str_eq(doc.nodes[nid].tag.as_str(), "record") { continue; }
-                let is_rule = match xml_parser.attr(&doc, nid, "model") {
-                    Option.Some(m) => str_eq(m.as_str(), "ir.rule"),
-                    Option.None => false,
-                };
-                if !is_rule { continue; }
-                match parse_ir_rule(info.name.as_str(), rel, &doc, nid, model_xml_suffix.as_str()) {
-                    Option.Some(mut rule) => {
-                        rule.is_local = info.is_local;
-                        rule.path = graph.resolve_file_path(g, info.name.as_str(), rel);
-                        record_rules.push(rule);
-                    }
-                    Option.None => {}
+    for mod_name in module_names {
+        let idx = match g.name_to_idx.lookup(mod_name) { .Some(i) => i, .None => continue }
+        let m = g.modules[idx]
+        let is_loc = m.is_local
+        let xml_files = odoo_inspect.xml_index.manifest_xml_files(m.path, m.manifest.data, m.manifest.demo)
+        for full in xml_files {
+            let text = match odoo_inspect.util.read_file_lossy(full) { .Some(t) => t, .None => continue }
+            if !text.contains("ir.rule") || !text.contains(model_xml_suffix) { continue }
+            let doc = match odoo_inspect.xml_dom.parse_xml(text) { .Ok(d) => d, .Err(_) => continue }
+            let rel = odoo_inspect.util.rel_path(full, m.path)
+            let path = odoo_inspect.graph.resolve_file_path(g, mod_name, rel)
+            for nid in 0..doc.nodes.len() {
+                if doc.nodes[nid].tag != "record" { continue }
+                if (odoo_inspect.xml_dom.attr(doc, nid, "model") ?? "") != "ir.rule" { continue }
+                if parse_ir_rule(mod_name, rel, doc, nid, model_xml_suffix) is .Some(rule) {
+                    if only_local && !is_loc { continue }
+                    record_rules.push(RecordRuleInfo {
+                        mod_name: rule.mod_name,
+                        is_local: is_loc,
+                        xmlid: rule.xmlid,
+                        name: rule.name,
+                        path: path.clone(),
+                        file: rule.file,
+                        line: rule.line,
+                        domain_force: rule.domain_force,
+                        groups: rule.groups,
+                        global: rule.global,
+                        permissions: rule.permissions,
+                    })
                 }
             }
         }
     }
 
-    let mut acl_rows = model_report.acl_rows;
+    let acl_rows = model_report.acl_rows
     if only_local {
-        let mut ka: Vec<model_cmd.AclRow> = Vec.new();
-        for i in 0usize..acl_rows.len() {
-            if acl_rows[i].is_local {
-                ka.push(model_cmd.AclRow {
-                    mod_name: str_util.clone_string(&acl_rows[i].mod_name),
-                    is_local: true,
-                    path: str_util.clone_string(&acl_rows[i].path),
-                    file: str_util.clone_string(&acl_rows[i].file),
-                    line: acl_rows[i].line,
-                    id: str_util.clone_string(&acl_rows[i].id),
-                    model_id: str_util.clone_string(&acl_rows[i].model_id),
-                    group_id: str_util.clone_string(&acl_rows[i].group_id),
-                    permissions: str_util.clone_string(&acl_rows[i].permissions),
-                    domain: str_util.clone_opt_string(&acl_rows[i].domain),
-                });
-            }
-        }
-        acl_rows = ka;
-
-        let mut kr: Vec<RecordRuleInfo> = Vec.new();
-        for i in 0usize..record_rules.len() {
-            if record_rules[i].is_local { kr.push(clone_rule(&record_rules[i])); }
-        }
-        record_rules = kr;
-
-        let mut kfg: Vec<FieldGroupInfo> = Vec.new();
-        for i in 0usize..field_groups.len() {
-            if field_groups[i].is_local {
-                kfg.push(FieldGroupInfo {
-                    mod_name: str_util.clone_string(&field_groups[i].mod_name),
-                    is_local: true,
-                    path: str_util.clone_string(&field_groups[i].path),
-                    file: str_util.clone_string(&field_groups[i].file),
-                    line: field_groups[i].line,
-                    field: str_util.clone_string(&field_groups[i].field),
-                    groups: str_util.clone_string(&field_groups[i].groups),
-                });
-            }
-        }
-        field_groups = kfg;
+        let ka: Vec<odoo_inspect.model_cmd.AclRow> = []
+        for a in move acl_rows { if a.is_local { ka.push(move a) } }
+        acl_rows = ka
+        let kfg: Vec<FieldGroupInfo> = []
+        for fg in move field_groups { if fg.is_local { kfg.push(move fg) } }
+        field_groups = kfg
     }
 
-    sort_rules(g, &mut record_rules);
+    record_rules.sort_by { a, b =>
+        let oa = odoo_inspect.graph.module_order(g, a.mod_name)
+        let ob = odoo_inspect.graph.module_order(g, b.mod_name)
+        if oa < ob { return .Less }
+        if oa > ob { return .Greater }
+        let fc = std.text.cmp(a.file, b.file)
+        if !(fc is .Equal) { return fc }
+        if a.line < b.line { .Less } else if a.line > b.line { .Greater } else { .Equal }
+    }
 
-    Result.Ok(SecurityReport {
-        model: str_util.make_string(model),
-        scope_module: str_util.clone_opt_string(scope_module),
+    SecurityReport {
+        model: model.clone(),
+        scope_module: scope_module.clone(),
         only_local,
         modules_scanned: model_report.modules_scanned,
         acl_rows,
         record_rules,
         field_groups,
-    })
+    }
 }
 
-pub fn render_security_json(r: &SecurityReport, pretty: bool) -> String {
-    let mut w = json.JsonWriter.new(pretty);
-    w.begin_object();
-    w.field_str("model", r.model.as_str());
-    w.field_opt_str("scope_module", &r.scope_module);
-    w.field_bool("only_local", r.only_local);
-    w.field_usize("modules_scanned", r.modules_scanned);
-
-    if r.acl_rows.len() > 0 {
-        w.key("acl_rows");
-        w.begin_array();
-        for i in 0usize..r.acl_rows.len() {
-            w.array_begin_object();
-            model_cmd.write_acl_json(&mut w, &r.acl_rows[i]);
-            w.end_object();
+pub fn render_security_json(r: SecurityReport, pretty: bool) -> str {
+    let w = odoo_inspect.json.Writer.new(pretty)
+    w.begin_object()
+    w.field_str("model", r.model)
+    w.field_opt_str("scope_module", r.scope_module)
+    w.field_bool("only_local", r.only_local)
+    w.field_u64("modules_scanned", r.modules_scanned)
+    if !r.acl_rows.is_empty() {
+        w.key("acl_rows")
+        w.begin_array()
+        for a in r.acl_rows {
+            w.array_begin_object()
+            w.field_str("module", a.mod_name)
+            w.field_bool("is_local", a.is_local)
+            w.field_str("path", a.path)
+            w.field_str("file", a.file)
+            w.field_u64("line", a.line)
+            w.field_str("id", a.id)
+            w.field_str("model_id", a.model_id)
+            w.field_str("group_id", a.group_id)
+            w.field_str("permissions", a.permissions)
+            w.field_opt_str("domain", a.domain)
+            w.end_object()
         }
-        w.end_array();
+        w.end_array()
     }
-
-    if r.record_rules.len() > 0 {
-        w.key("record_rules");
-        w.begin_array();
-        for i in 0usize..r.record_rules.len() {
-            let rr = &r.record_rules[i];
-            w.array_begin_object();
-            w.field_str("module", rr.mod_name.as_str());
-            w.field_bool("is_local", rr.is_local);
-            w.field_str("xmlid", rr.xmlid.as_str());
-            w.field_opt_str("name", &rr.name);
-            w.field_str("path", rr.path.as_str());
-            w.field_str("file", rr.file.as_str());
-            w.field_usize("line", rr.line);
-            w.field_opt_str("domain_force", &rr.domain_force);
-            w.field_str_vec_nonempty("groups", &rr.groups);
-            w.field_bool("global", rr.global);
-            w.field_str("permissions", rr.permissions.as_str());
-            w.end_object();
+    if !r.record_rules.is_empty() {
+        w.key("record_rules")
+        w.begin_array()
+        for rule in r.record_rules {
+            w.array_begin_object()
+            w.field_str("module", rule.mod_name)
+            w.field_bool("is_local", rule.is_local)
+            w.field_str("xmlid", rule.xmlid)
+            w.field_opt_str("name", rule.name)
+            w.field_str("path", rule.path)
+            w.field_str("file", rule.file)
+            w.field_u64("line", rule.line)
+            w.field_opt_str("domain_force", rule.domain_force)
+            w.field_str_vec_nonempty("groups", rule.groups)
+            w.field_bool("global", rule.global)
+            w.field_str("permissions", rule.permissions)
+            w.end_object()
         }
-        w.end_array();
+        w.end_array()
     }
-
-    if r.field_groups.len() > 0 {
-        w.key("field_groups");
-        w.begin_array();
-        for i in 0usize..r.field_groups.len() {
-            let fg = &r.field_groups[i];
-            w.array_begin_object();
-            w.field_str("module", fg.mod_name.as_str());
-            w.field_bool("is_local", fg.is_local);
-            w.field_str("path", fg.path.as_str());
-            w.field_str("file", fg.file.as_str());
-            w.field_usize("line", fg.line);
-            w.field_str("field", fg.field.as_str());
-            w.field_str("groups", fg.groups.as_str());
-            w.end_object();
+    if !r.field_groups.is_empty() {
+        w.key("field_groups")
+        w.begin_array()
+        for fg in r.field_groups {
+            w.array_begin_object()
+            w.field_str("module", fg.mod_name)
+            w.field_bool("is_local", fg.is_local)
+            w.field_str("path", fg.path)
+            w.field_str("file", fg.file)
+            w.field_u64("line", fg.line)
+            w.field_str("field", fg.field)
+            w.field_str("groups", fg.groups)
+            w.end_object()
         }
-        w.end_array();
+        w.end_array()
     }
-
-    w.end_object();
-    w.buf
+    w.end_object()
+    w.finish()
 }
 
-pub fn render_security_text(r: &SecurityReport) -> String {
-    let mut lines: Vec<String> = Vec.new();
-    let mut hdr = str_util.make_string("Security for ");
-    hdr.push_str(r.model.as_str());
-    match &r.scope_module {
-        &Option.Some(ref s) => {
-            hdr.push_str(" (scope: ");
-            hdr.push_str(s.as_str());
-            hdr.push(')');
-        }
-        &Option.None => {}
-    }
-    if r.only_local { hdr.push_str(" [only-local]"); }
-    hdr.push_str(" | scanned ");
-    let s1 = str_util.usize_to_string(r.modules_scanned);
-    hdr.push_str(s1.as_str());
-    hdr.push_str(" modules | ");
-    let s2 = str_util.usize_to_string(r.acl_rows.len());
-    hdr.push_str(s2.as_str());
-    hdr.push_str(" ACLs | ");
-    let s3 = str_util.usize_to_string(r.record_rules.len());
-    hdr.push_str(s3.as_str());
-    hdr.push_str(" ir.rule | ");
-    let s4 = str_util.usize_to_string(r.field_groups.len());
-    hdr.push_str(s4.as_str());
-    hdr.push_str(" field groups");
-    lines.push(hdr);
+pub fn render_security_text(r: SecurityReport) -> str {
+    let lines: Vec<str> = []
+    let scope = match r.scope_module { .Some(s) => " (scope: $s)", .None => "" }
+    let lnote = if r.only_local { " [only-local]" } else { "" }
+    lines.push("Security for ${r.model}$scope$lnote | scanned ${r.modules_scanned} modules | ${r.acl_rows.len()} ACLs | ${r.record_rules.len()} ir.rule | ${r.field_groups.len()} field groups")
 
-    if r.acl_rows.len() > 0 {
-        lines.push(str_util.make_string("\nACL rows:"));
-        for i in 0usize..r.acl_rows.len() {
-            let a = &r.acl_rows[i];
-            let mut l = str_util.make_string("  - [");
-            l.push_str(a.mod_name.as_str());
-            l.push(']');
-            if a.is_local { l.push_str(" [local]"); }
-            l.push(' ');
-            l.push_str(a.id.as_str());
-            l.push_str(" group=");
-            if a.group_id.len() == 0 { l.push_str("<all>"); } else { l.push_str(a.group_id.as_str()); }
-            l.push(' ');
-            l.push_str(a.permissions.as_str());
-            l.push_str(" (");
-            l.push_str(a.path.as_str());
-            l.push(':');
-            let ls = str_util.usize_to_string(a.line);
-            l.push_str(ls.as_str());
-            l.push(')');
-            lines.push(l);
-            match &a.domain {
-                &Option.Some(ref dom) => {
-                    let mut dl = str_util.make_string("      domain: ");
-                    dl.push_str(dom.as_str());
-                    lines.push(dl);
-                }
-                &Option.None => {}
-            }
+    if !r.acl_rows.is_empty() {
+        lines.push("\nACL rows:")
+        for a in r.acl_rows {
+            let tag = if a.is_local { " [local]" } else { "" }
+            let grp = if a.group_id.is_empty() { "<all>" } else { a.group_id }
+            lines.push("  - [${a.mod_name}]$tag ${a.id} group=$grp ${a.permissions} (${a.path}:${a.line})")
+            if a.domain is .Some(dom) { lines.push("      domain: $dom") }
         }
     }
 
-    if r.record_rules.len() > 0 {
-        lines.push(str_util.make_string("\nRecord rules (ir.rule):"));
-        for i in 0usize..r.record_rules.len() {
-            let rr = &r.record_rules[i];
-            let mut l = str_util.make_string("  - [");
-            l.push_str(rr.mod_name.as_str());
-            l.push(']');
-            if rr.is_local { l.push_str(" [local]"); }
-            l.push(' ');
-            l.push_str(rr.xmlid.as_str());
-            l.push(' ');
-            l.push_str(rr.permissions.as_str());
-            l.push(' ');
-            if rr.global {
-                l.push_str("GLOBAL");
-            } else {
-                l.push_str("groups=[");
-                let gj = str_util.join_strings(&rr.groups, ", ");
-                l.push_str(gj.as_str());
-                l.push(']');
-            }
-            l.push_str(" (");
-            l.push_str(rr.path.as_str());
-            l.push(':');
-            let ls = str_util.usize_to_string(rr.line);
-            l.push_str(ls.as_str());
-            l.push(')');
-            lines.push(l);
-            match &rr.domain_force {
-                &Option.Some(ref dom) => {
-                    let mut dl = str_util.make_string("      domain: ");
-                    dl.push_str(dom.as_str());
-                    lines.push(dl);
-                }
-                &Option.None => {}
-            }
+    if !r.record_rules.is_empty() {
+        lines.push("\nRecord rules (ir.rule):")
+        for rule in r.record_rules {
+            let tag = if rule.is_local { " [local]" } else { "" }
+            let st = if rule.global { "GLOBAL" } else { "groups=[${std.text.join(rule.groups, ", ")}]" }
+            lines.push("  - [${rule.mod_name}]$tag ${rule.xmlid} ${rule.permissions} $st (${rule.path}:${rule.line})")
+            if rule.domain_force is .Some(dom) { lines.push("      domain: $dom") }
         }
     }
 
-    if r.field_groups.len() > 0 {
-        lines.push(str_util.make_string("\nField groups:"));
-        for i in 0usize..r.field_groups.len() {
-            let fg = &r.field_groups[i];
-            let mut l = str_util.make_string("  - [");
-            l.push_str(fg.mod_name.as_str());
-            l.push(']');
-            if fg.is_local { l.push_str(" [local]"); }
-            l.push(' ');
-            l.push_str(fg.field.as_str());
-            l.push_str(" groups=");
-            l.push_str(fg.groups.as_str());
-            l.push_str(" (");
-            l.push_str(fg.path.as_str());
-            l.push(':');
-            let ls = str_util.usize_to_string(fg.line);
-            l.push_str(ls.as_str());
-            l.push(')');
-            lines.push(l);
+    if !r.field_groups.is_empty() {
+        lines.push("\nField groups:")
+        for fg in r.field_groups {
+            let tag = if fg.is_local { " [local]" } else { "" }
+            lines.push("  - [${fg.mod_name}]$tag ${fg.field} groups=${fg.groups} (${fg.path}:${fg.line})")
         }
     }
-
-    str_util.join_strings(&lines, "\n")
+    std.text.join(lines, "\n")
 }

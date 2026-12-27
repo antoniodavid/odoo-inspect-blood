@@ -2,30 +2,31 @@ BLOOD ?= blood
 RUST_BIN ?= $(HOME)/.local/bin/odoo-inspect
 BIN := build/odoo-inspect-blood
 
-.PHONY: all check build release test-unit test-parity test clean
+.PHONY: all check lint build dev test-unit test-parity test clean
 
 all: build
 
 check:
-	$(BLOOD) check src/main.blood
+	$(BLOOD) check
+
+lint:
+	$(BLOOD) lint
 
 build:
 	@mkdir -p build
-	$(BLOOD) build --no-cache src/main.blood -o $(BIN)
+	$(BLOOD) build odoo_inspect.main -o $(BIN)
 
-release:
+dev:
 	@mkdir -p build
-	$(BLOOD) build --release --no-cache src/main.blood -o $(BIN)
+	$(BLOOD) build --dev odoo_inspect.main -o $(BIN)
 
 test-unit:
-	@mkdir -p build
-	$(BLOOD) build --no-cache src/unit_tests.blood -o build/unit_tests
-	./build/unit_tests
+	$(BLOOD) test
 
-test-parity: release
+test-parity: build
 	python3 tests/parity_e2e.py --blood ./$(BIN) --rust $(RUST_BIN)
 
-test: check test-unit test-parity
+test: check lint test-unit test-parity
 
 clean:
 	rm -rf build

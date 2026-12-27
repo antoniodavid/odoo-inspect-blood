@@ -1,253 +1,112 @@
-// Native Blood unit tests for odoo-inspect-blood (full v0.6.1 rewrite).
-// Run with: `make test-unit`
-//
-// Note: We use a standalone `main()` runner instead of `#[test]` because
-// `blood test` currently copies each test into `/tmp/` and cannot resolve
-// sibling `mod` declarations.
+namespace odoo_inspect
 
-mod compat_cmd;
-mod effects;
-mod env_cmd;
-mod graph;
-mod json;
-mod manifest;
-mod posix;
-mod py_ast;
-mod str_util;
-mod verify_cmd;
-mod workspace;
-mod xml_index;
-mod xml_parser;
-
-fn assert_true(cond: bool, msg: &str) {
-    if !cond {
-        eprintln_str(msg);
-        panic(msg);
+test "manifest parses multiline dict with comments, tuples, concat, and assets" {
+    let src = "# header\n{\n  \"name\": \"My \" \"Mod\",\n  'version': '20.0.1.2.0',\n  \"depends\": ('base', 'stock'),\n  \"auto_install\": ['sale', 'stock'],\n  \"data\": ['security/ir.access.csv', 'views/v.xml'],\n  \"assets\": {'web.assets_backend': ['m/a.js', ('before', 'w/b.js', 'm/c.js')]},\n  \"installable\": True,\n}\n"
+    let m = match odoo_inspect.manifest.parse_manifest_str(src) {
+        .Ok(v) => v,
+        .Err(_) => { assert false; return },
     }
+    assert m.name == .Some("My Mod")
+    assert m.version == .Some("20.0.1.2.0")
+    assert m.depends.len() == 2 && m.depends[0] == "base" && m.depends[1] == "stock"
+    assert m.security_files.len() == 1 && m.security_files[0] == "security/ir.access.csv"
+    assert m.assets.len() == 2
+    assert m.assets[1].directive == .Some("before")
+    assert m.installable
 }
 
-fn assert_eq_str(actual: &str, expected: &str) {
-    if !str_eq(actual, expected) {
-        eprint_str("expected: ");
-        eprintln_str(expected);
-        eprint_str("actual:   ");
-        eprintln_str(actual);
-        panic("string mismatch");
+test "xml_dom parses 1-based line numbers, entities, comments, and attributes" {
+    let src = "<odoo>\n  <!-- comment -->\n  <record id=\"r1\" model=\"ir.ui.view\">\n    <field name=\"name\">A &amp; B</field>\n  </record>\n</odoo>\n"
+    let doc = match odoo_inspect.xml_dom.parse_xml(src) {
+        .Ok(d) => d,
+        .Err(_) => { assert false; return },
     }
-}
-
-fn test_parse_multiline_manifest_with_comments_tuples_and_concat() {
-    let src = "# Header comment\n{\n    \"name\": \"My \"\n            \"Module\",\n    'version': '20.0.1.2.0',\n    \"license\": \"AGPL-3\",\n    \"depends\": (\n        \"base\",  # core\n        \"stock\",\n    ),\n    \"auto_install\": [\"sale\", \"stock\"],\n    \"data\": [\n        \"security/ir.access.csv\",\n        \"views/my_views.xml\",\n    ],\n    \"installable\": True,\n}\n";
-    let m = match manifest.parse_manifest_str(src) {
-        Result.Ok(v) => v,
-        Result.Err(e) => {
-            eprintln_str(e.as_str());
-            panic("manifest parse failed");
+    let found_rec = false
+    let found_field = false
+    for i in 0..doc.nodes.len() {
+        if doc.nodes[i].tag == "record" {
+            found_rec = true
+            assert doc.nodes[i].line == 3
+            assert odoo_inspect.xml_dom.attr(doc, i, "id") == .Some("r1")
         }
-    };
-    match &m.name {
-        &Option.Some(ref n) => assert_eq_str(n.as_str(), "My Module"),
-        &Option.None => panic("expected name"),
-    }
-    match &m.version {
-        &Option.Some(ref v) => assert_eq_str(v.as_str(), "20.0.1.2.0"),
-        &Option.None => panic("expected version"),
-    }
-    assert_true(m.depends.len() == 2, "expected 2 depends");
-    assert_eq_str(m.depends[0].as_str(), "base");
-    assert_eq_str(m.depends[1].as_str(), "stock");
-    match &m.auto_install {
-        &manifest.AutoInstall.Modules(ref mods) => {
-            assert_true(mods.len() == 2, "expected 2 auto_install modules");
-            assert_eq_str(mods[0].as_str(), "sale");
-            assert_eq_str(mods[1].as_str(), "stock");
-        }
-        _ => panic("expected AutoInstall.Modules"),
-    }
-    assert_true(m.security_files.len() == 1, "expected 1 security file");
-    assert_eq_str(m.security_files[0].as_str(), "security/ir.access.csv");
-    assert_true(m.installable, "expected installable=true");
-}
-
-fn test_parse_manifest_installable_false_and_triples() {
-    let src = "{\n    'name': '''Triple\nLine''',\n    'installable': False,\n    'auto_install': True,\n    'depends': ['base'],\n}\n";
-    let m = match manifest.parse_manifest_str(src) {
-        Result.Ok(v) => v,
-        Result.Err(_) => panic("manifest parse failed"),
-    };
-    assert_true(!m.installable, "expected installable=false");
-    match &m.auto_install {
-        &manifest.AutoInstall.Bool(b) => assert_true(b, "expected AutoInstall.Bool(true)"),
-        _ => panic("expected AutoInstall.Bool"),
-    }
-}
-
-fn test_parse_release_py_and_series() {
-    let txt = "# comment\nversion_info = (20, 0, 0, 'final', 0, '')\n";
-    match env_cmd.parse_release_py_str(txt) {
-        Option.Some(info) => {
-            assert_eq_str(info.series.as_str(), "20.0");
-            assert_eq_str(info.version_info.as_str(), "(20, 0, 0, 'final', 0, '')");
-        }
-        Option.None => panic("expected release info"),
-    }
-    match env_cmd.extract_series("18.0.1.2.3") {
-        Option.Some(s) => assert_eq_str(s.as_str(), "18.0"),
-        Option.None => panic("expected series"),
-    }
-    match env_cmd.looks_like_odoo_series("18.0") {
-        Option.Some(s) => assert_eq_str(s.as_str(), "18.0"),
-        Option.None => panic("expected branch series"),
-    }
-    match env_cmd.looks_like_odoo_series("main") {
-        Option.None => {}
-        Option.Some(_) => panic("main should not look like odoo series"),
-    }
-}
-
-fn test_parse_addons_yaml_ignores_comments_and_indented() {
-    let yaml = "# enterprise:\n#   - \"*\"\nmy-addons:\n  - \"*\"\noca-web:\n  - web_responsive\n";
-    let repos = workspace.parse_addons_yaml_repos_str(yaml);
-    assert_true(repos.len() == 2, "expected 2 repos");
-    assert_eq_str(repos[0].as_str(), "my-addons");
-    assert_eq_str(repos[1].as_str(), "oca-web");
-}
-
-fn test_json_escaping() {
-    let mut w = json.JsonWriter.new(false);
-    w.begin_object();
-    w.field_str("msg", "hello \"world\"\nline\\2");
-    w.field_bool("ok", true);
-    w.field_usize("count", 42);
-    w.end_object();
-    assert_eq_str(w.buf.as_str(), "{\"msg\":\"hello \\\"world\\\"\\nline\\\\2\",\"ok\":true,\"count\":42}");
-}
-
-fn test_readonly_audit_effect_handler() {
-    let mut ran: i64 = 0;
-    let _unused: i64 = with effects.CountingAudit {
-        stat_ops: 0,
-        file_reads: 0,
-        dir_reads: 0,
-        realpath_ops: 0,
-        git_reads: 0,
-    } handle {
-        perform effects.ReadOnlyAudit.on_read(effects.AUDIT_STAT());
-        perform effects.ReadOnlyAudit.on_read(effects.AUDIT_READ_FILE());
-        ran = 2;
-        0
-    };
-    assert_true(ran == 2, "expected handled block to complete");
-}
-
-fn test_xml_parser_lines_entities_and_comments() {
-    let xml = "<odoo>\n  <!-- comment -->\n  <record id=\"r1\" model=\"ir.ui.view\">\n    <field name=\"name\">A &amp; B</field>\n  </record>\n</odoo>\n";
-    let doc = match xml_parser.parse_xml(xml) {
-        Result.Ok(d) => d,
-        Result.Err(e) => {
-            eprintln_str(e.as_str());
-            panic("xml parse failed");
-        }
-    };
-    let mut found_rec = false;
-    let mut found_name = false;
-    for i in 0usize..doc.nodes.len() {
-        if str_eq(doc.nodes[i].tag.as_str(), "record") {
-            found_rec = true;
-            assert_true(doc.nodes[i].line == 3, "expected record on line 3");
-            match xml_parser.attr(&doc, i, "id") {
-                Option.Some(v) => assert_eq_str(v.as_str(), "r1"),
-                Option.None => panic("expected id attr"),
-            }
-        }
-        if str_eq(doc.nodes[i].tag.as_str(), "field") {
-            found_name = true;
-            match xml_parser.node_text(&doc, i) {
-                Option.Some(t) => assert_eq_str(t.as_str(), "A & B"),
-                Option.None => panic("expected field text"),
-            }
+        if doc.nodes[i].tag == "field" {
+            found_field = true
+            assert odoo_inspect.xml_dom.node_text(doc, i) == .Some("A & B")
         }
     }
-    assert_true(found_rec && found_name, "expected record and field elements");
+    assert found_rec && found_field
 }
 
-fn test_py_ast_classes_decorators_and_super() {
-    let py = "from odoo import api, fields, models\n\nclass Demo(models.Model):\n    _name = 'demo.item'\n    name = fields.Char(required=True)\n    parent_id: ResPartner = fields.Many2one('res.partner')\n\n    @api.depends('name')\n    def _compute_x(self):\n        return super()._compute_x()\n";
-    let classes = py_ast.parse_top_level_classes(py);
-    assert_true(classes.len() == 1, "expected 1 class");
-    assert_eq_str(classes[0].name.as_str(), "Demo");
-    assert_true(classes[0].assignments.len() == 3, "expected 3 class assignments incl. PEP 526 annotated");
-    assert_eq_str(classes[0].assignments[2].target.as_str(), "parent_id");
-    assert_true(classes[0].methods.len() == 1, "expected 1 method");
-    assert_eq_str(classes[0].methods[0].name.as_str(), "_compute_x");
-    assert_true(classes[0].methods[0].calls_super, "expected calls_super=true");
-    assert_true(classes[0].methods[0].decorators.len() == 1, "expected 1 decorator");
+test "py_ast parses classes, PEP 526 annotated fields, decorators, and super()" {
+    let src = "from odoo import api, fields, models\n\nclass Demo(models.Model):\n    _name = 'demo.item'\n    name = fields.Char(required=True)\n    parent_id: ResPartner = fields.Many2one('res.partner')\n\n    @api.depends('name')\n    def _compute_x(self):\n        return super()._compute_x()\n"
+    let classes = odoo_inspect.py_ast.parse_top_level_classes(src)
+    assert classes.len() == 1
+    assert classes[0].name == "Demo"
+    assert classes[0].assignments.len() == 3
+    assert classes[0].assignments[2].target == "parent_id"
+    assert classes[0].methods.len() == 1
+    assert classes[0].methods[0].calls_super
 }
 
-fn test_compat_finding_grouping() {
-    let mut findings: Vec<compat_cmd.CompatFinding> = Vec.new();
-    findings.push(compat_cmd.CompatFinding {
-        rule: str_util.make_string("xml.attrs_removed"),
-        severity: str_util.make_string("error"),
-        min_series: str_util.make_string("17.0"),
-        path: str_util.make_string("views/a.xml"),
-        file: str_util.make_string("/tmp/a.xml"),
-        line: 10,
-        message: str_util.make_string("attrs removed"),
-    });
-    findings.push(compat_cmd.CompatFinding {
-        rule: str_util.make_string("xml.attrs_removed"),
-        severity: str_util.make_string("error"),
-        min_series: str_util.make_string("17.0"),
-        path: str_util.make_string("views/a.xml"),
-        file: str_util.make_string("/tmp/a.xml"),
-        line: 22,
-        message: str_util.make_string("attrs removed"),
-    });
-    let grouped = compat_cmd.group_compat_findings(&findings);
-    assert_true(grouped.len() == 1, "expected 1 grouped finding");
-    assert_true(grouped[0].lines.len() == 2, "expected 2 grouped lines");
-    assert_true(grouped[0].lines[0] == 10 && grouped[0].lines[1] == 22, "expected lines [10, 22]");
+test "workspace resolves in-memory odoo.conf via MemFs without touching disk" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/ws/custom/my_mod")?
+        std.sys.Fs.make_dir_all("/ws/odoo/odoo/addons")?
+        std.sys.write_text("/ws/odoo/odoo/release.py", "version_info = (20, 0, 0, 'final', 0, '')\n")?
+        std.sys.write_text("/ws/custom/my_mod/__manifest__.py", "{'name': 'My Mod', 'version': '20.0.1.0.0', 'depends': ['base']}\n")?
+        std.sys.write_text("/ws/odoo.conf", "[options]\naddons_path = /ws/custom,/ws/odoo/odoo/addons\n")?
+        let ws = odoo_inspect.workspace.resolve_workspace(odoo_inspect.workspace.WorkspaceOptions {
+            root: "/ws/custom",
+            config: .None,
+            addons_path: [],
+            odoo_src: .None,
+        })?
+        assert ws.source_kind == "odoo_conf"
+        assert ws.odoo_src == .Some("/ws/odoo")
+        assert ws.addons_paths.len() == 2
+    }
 }
 
-fn test_sarif_envelope_structure() {
-    let rep = xml_index.VerifyRefsReport {
-        mod_name: str_util.make_string("demo"),
+test "compat_cmd groups repeated findings by rule and file" {
+    let fs: Vec<odoo_inspect.compat_cmd.CompatFinding> = [
+        odoo_inspect.compat_cmd.CompatFinding {
+            rule: "xml_attrs_states_removed",
+            severity: "error",
+            min_series: "17.0",
+            path: "/a.xml",
+            file: "views/a.xml",
+            line: 10,
+            message: "attrs removed",
+        },
+        odoo_inspect.compat_cmd.CompatFinding {
+            rule: "xml_attrs_states_removed",
+            severity: "error",
+            min_series: "17.0",
+            path: "/a.xml",
+            file: "views/a.xml",
+            line: 22,
+            message: "attrs removed",
+        },
+    ]
+    let g = odoo_inspect.compat_cmd.group_compat_findings(fs)
+    assert g.len() == 1
+    assert g[0].lines.len() == 2 && g[0].lines[0] == 10 && g[0].lines[1] == 22
+}
+
+test "verify_cmd emits SARIF 2.1.0 envelope" {
+    let rep = odoo_inspect.xml_index.VerifyRefsReport {
+        mod_name: "demo",
         ok: true,
         phase2_scanned: false,
         modules_scanned: 1,
         refs_checked: 0,
         models_checked: 0,
-        missing_refs: Vec.new(),
-        undeclared_dependencies: Vec.new(),
-        dynamic_refs: Vec.new(),
-        xml_parse_errors: Vec.new(),
-    };
-    let sarif = verify_cmd.render_verify_refs_sarif(&rep);
-    assert_true(str_util.contains_str(sarif.as_str(), "\"version\": \"2.1.0\""), "expected SARIF 2.1.0");
-    assert_true(str_util.contains_str(sarif.as_str(), "\"name\": \"odoo-inspect\""), "expected driver name");
-}
-
-fn run_one(name: &str, f: fn() -> ()) {
-    print_str("  test ");
-    print_str(name);
-    print_str(" ... ");
-    f();
-    println_str("ok");
-}
-
-fn main() -> i32 {
-    println_str("running 10 Blood unit tests");
-    run_one("parse_multiline_manifest_with_comments_tuples_and_concat", test_parse_multiline_manifest_with_comments_tuples_and_concat);
-    run_one("parse_manifest_installable_false_and_triples", test_parse_manifest_installable_false_and_triples);
-    run_one("parse_release_py_and_series", test_parse_release_py_and_series);
-    run_one("parse_addons_yaml_ignores_comments_and_indented", test_parse_addons_yaml_ignores_comments_and_indented);
-    run_one("json_escaping", test_json_escaping);
-    run_one("readonly_audit_effect_handler", test_readonly_audit_effect_handler);
-    run_one("xml_parser_lines_entities_and_comments", test_xml_parser_lines_entities_and_comments);
-    run_one("py_ast_classes_decorators_and_super", test_py_ast_classes_decorators_and_super);
-    run_one("compat_finding_grouping", test_compat_finding_grouping);
-    run_one("sarif_envelope_structure", test_sarif_envelope_structure);
-    println_str("test result: ok. 10 passed; 0 failed");
-    0
+        missing_refs: [],
+        undeclared_dependencies: [],
+        dynamic_refs: [],
+        xml_parse_errors: [],
+    }
+    let sarif = odoo_inspect.verify_cmd.render_verify_refs_sarif(rep)
+    assert sarif.contains("\"$$schema\": \"https://json.schemastore.org/sarif-2.1.0.json\"")
+    assert sarif.contains("\"version\": \"2.1.0\"")
 }

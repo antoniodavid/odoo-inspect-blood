@@ -1,0 +1,330 @@
+namespace odoo_inspect.util
+
+@derive(std.Eq, std.Show)
+pub struct AppError {
+    pub msg: str
+}
+
+pub fn err(msg: str) -> AppError {
+    AppError { msg: msg.clone() }
+}
+
+pub fn to_ascii_lower(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b >= 'A' && b <= 'Z' {
+            out.push_byte(b + 32)
+        } else {
+            out.push_byte(b)
+        }
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+pub fn is_ascii_ws(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\n' || b == '\r' || b == 11 || b == 12
+}
+
+pub fn is_ascii_digit(b: u8) -> bool {
+    b >= '0' && b <= '9'
+}
+
+pub fn is_ident_start(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || b == '_' || b >= 128
+}
+
+pub fn is_ident_cont(b: u8) -> bool {
+    is_ident_start(b) || is_ascii_digit(b)
+}
+
+pub fn normalize_ws(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let in_ws = true
+    let have_any = false
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if is_ascii_ws(b) {
+            if !in_ws {
+                in_ws = true
+            }
+        } else {
+            if in_ws && have_any {
+                out.push_byte(' ')
+            }
+            out.push_byte(b)
+            in_ws = false
+            have_any = true
+        }
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+pub fn split_byte(s: str, sep: u8) -> Vec<str> {
+    let out: Vec<str> = []
+    let start: u64 = 0
+    for i in 0..s.len() {
+        if s.byte(i) == sep {
+            out.push(s[start..i].clone())
+            start = i + 1
+        }
+    }
+    out.push(s[start..s.len()].clone())
+    out
+}
+
+pub fn split_ascii_ws(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let n = s.len()
+    let i: u64 = 0
+    while i < n {
+        while i < n && is_ascii_ws(s.byte(i)) { i += 1 }
+        if i >= n { break }
+        let start = i
+        while i < n && !is_ascii_ws(s.byte(i)) { i += 1 }
+        out.push(s[start..i].clone())
+    }
+    out
+}
+
+pub fn trim_quotes(s: str) -> str {
+    let t = s.trim()
+    if t.len() >= 2 {
+        let f = t.byte(0)
+        let l = t.byte(t.len() - 1)
+        if (f == '"' && l == '"') || (f == '\'' && l == '\'') {
+            return t[1..t.len() - 1].clone()
+        }
+    }
+    t
+}
+
+pub fn path_starts_with(path: str, prefix: str) -> bool {
+    let pn = std.path.normalize(path)
+    let rn = std.path.normalize(prefix)
+    if rn == "/" { return pn.starts_with("/") }
+    if pn == rn { return true }
+    if pn.starts_with(rn) && pn.len() > rn.len() && pn.byte(rn.len()) == '/' {
+        return true
+    }
+    false
+}
+
+pub fn rel_path(path: str, base: str) -> str {
+    let pn = std.path.normalize(path)
+    let bn = std.path.normalize(base)
+    if pn == bn { return "" }
+    if pn.starts_with(bn) && pn.len() > bn.len() && pn.byte(bn.len()) == '/' {
+        return pn[bn.len() + 1..pn.len()].clone()
+    }
+    pn
+}
+
+pub fn file_name(path: str) -> str {
+    std.path.file_name(path) ?? ""
+}
+
+pub fn parent_opt(path: str) -> Option<str> {
+    let p = try std.path.parent(path)
+    p.ok()
+}
+
+pub fn canonical_or_own(path: str) -> str needs { std.sys.Fs } {
+    let r = try std.sys.Fs.resolve(path)
+    match r {
+        .Ok(c) => c,
+        .Err(_) => std.path.normalize(path),
+    }
+}
+
+pub fn canonical_strict(path: str) -> str needs { std.sys.Fs } fails { AppError } {
+    try {
+        // Resolve symlinks and verify target exists
+        let resolved = std.sys.Fs.resolve(path)?
+        let _ = std.sys.Fs.stat(resolved)?
+        resolved
+    } catch {
+        e => fail AppError { msg: "cannot resolve root '$path': $e" }
+    }
+}
+
+pub fn is_dir_follow(path: str) -> bool needs { std.sys.Fs } {
+    let st = try std.sys.Fs.stat(path)
+    match st {
+        .Ok(s) => {
+            if s.kind is .Dir { return true }
+            if s.kind is .Symlink {
+                let res = try std.sys.Fs.resolve(path)
+                if res is .Ok(target) {
+                    let st2 = try std.sys.Fs.stat(target)
+                    if st2 is .Ok(s2) { return s2.kind is .Dir }
+                }
+            }
+            false
+        },
+        .Err(_) => false,
+    }
+}
+
+pub fn is_file_follow(path: str) -> bool needs { std.sys.Fs } {
+    let st = try std.sys.Fs.stat(path)
+    match st {
+        .Ok(s) => {
+            if s.kind is .File { return true }
+            if s.kind is .Symlink {
+                let res = try std.sys.Fs.resolve(path)
+                if res is .Ok(target) {
+                    let st2 = try std.sys.Fs.stat(target)
+                    if st2 is .Ok(s2) { return s2.kind is .File }
+                }
+            }
+            false
+        },
+        .Err(_) => false,
+    }
+}
+
+pub fn read_file_lossy(path: str) -> Option<str> needs { std.sys.Fs } {
+    let res = try std.sys.Fs.read(path)
+    match res {
+        .Ok(bytes) => .Some(std.text.from_utf8_lossy(bytes.view_of())),
+        .Err(_) => .None,
+    }
+}
+
+pub fn read_bytes_opt(path: str) -> Option<Vec<u8>> needs { std.sys.Fs } {
+    let res = try std.sys.Fs.read(path)
+    res.ok()
+}
+
+pub fn list_dir_opt(dir: str) -> Option<Vec<std.sys.DirEntry>> needs { std.sys.Fs } {
+    let res = try std.sys.Fs.list(dir)
+    res.ok()
+}
+
+priv fn walk_rec(dir: str, ext: str, skip_tests: bool, mut out: Vec<str>) needs { std.sys.Fs } {
+    let entries = match list_dir_opt(dir) {
+        .Some(es) => es,
+        .None => return,
+    }
+    for e in entries {
+        if e.name.starts_with(".") || e.name == "__pycache__" || e.name == "node_modules" {
+            continue
+        }
+        let full = std.path.join(dir, e.name)
+        let kind = e.kind
+        let is_d = if kind is .Dir {
+            true
+        } else if kind is .Symlink {
+            is_dir_follow(full)
+        } else {
+            false
+        }
+        if is_d {
+            if skip_tests && e.name == "tests" { continue }
+            walk_rec(full, ext, skip_tests, mut out)
+        } else {
+            let is_f = if kind is .File {
+                true
+            } else if kind is .Symlink {
+                is_file_follow(full)
+            } else {
+                false
+            }
+            if is_f && e.name.ends_with(ext) {
+                if skip_tests && e.name.starts_with("test_") { continue }
+                out.push(full)
+            }
+        }
+    }
+}
+
+pub fn walk_files(root: str, ext: str, skip_tests: bool) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    walk_rec(root, ext, skip_tests, mut out)
+    out.sort()
+    out
+}
+
+priv fn walk_fast_rec(dir: str, skip_dirs: Vec<str>, exts: Vec<str>, skip_files: Vec<str>, mut out: Vec<str>) needs { std.sys.Fs } {
+    let entries = match list_dir_opt(dir) {
+        .Some(es) => es,
+        .None => return,
+    }
+    for e in entries {
+        if e.name.starts_with(".") { continue }
+        let full = std.path.join(dir, e.name)
+        let is_d = if e.kind is .Dir { true } else if e.kind is .Symlink { is_dir_follow(full) } else { false }
+        if is_d {
+            if skip_dirs.contains(e.name) { continue }
+            walk_fast_rec(full, skip_dirs, exts, skip_files, mut out)
+        } else {
+            let is_f = if e.kind is .File { true } else if e.kind is .Symlink { is_file_follow(full) } else { false }
+            if !is_f { continue }
+            if skip_files.contains(e.name) { continue }
+            let ext_ok = if exts.is_empty() {
+                true
+            } else {
+                let matched = false
+                for ext in exts {
+                    if e.name.ends_with(".$ext") { matched = true; break }
+                }
+                matched
+            }
+            if ext_ok { out.push(full) }
+        }
+    }
+}
+
+pub fn walk_files_fast(root: str, skip_dirs: Vec<str>, exts: Vec<str>, skip_files: Vec<str>) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    walk_fast_rec(root, skip_dirs, exts, skip_files, mut out)
+    out.sort()
+    out
+}
+
+pub fn walk_py_files(root: str, include_tests: bool) -> Vec<str> needs { std.sys.Fs } {
+    let skip_dirs: Vec<str> = if include_tests {
+        ["__pycache__", "static", "migrations"]
+    } else {
+        ["__pycache__", "static", "migrations", "tests"]
+    }
+    walk_files_fast(root, skip_dirs, ["py"], ["__manifest__.py", "__init__.py"])
+}
+
+pub fn git_rev_parse_branch(root: str) -> Option<str> needs { std.sys.Process } {
+    let cmd = std.sys.command("git")
+    cmd.args = ["-C", root.clone(), "rev-parse", "--abbrev-ref", "HEAD"]
+    let res = try { std.sys.Process.run(cmd)? } catch {
+        std.sys.IoError { .. } | std.sys.Nonzero { .. } => return .None
+    }
+    let b = res.stdout.trim()
+    if b.is_empty() { .None } else { .Some(b) }
+}
+
+pub fn push_unique_str(mut xs: Vec<str>, val: str) {
+    if !xs.contains(val) {
+        xs.push(val.clone())
+    }
+}
+
+pub fn parse_u64_opt(s: str) -> Option<u64> {
+    let v: Option<u64> = try std.num.parse_u64(s.trim())
+    v
+}
+
+pub fn parse_i64_opt(s: str) -> Option<i64> {
+    let v: Option<i64> = try std.num.parse_i64(s.trim())
+    v
+}
+
+pub fn sort_unique_strs(mut xs: Vec<str>) -> Vec<str> {
+    xs.sort()
+    let out: Vec<str> = []
+    for s in xs {
+        if out.is_empty() || out[out.len() - 1] != s {
+            out.push(s.clone())
+        }
+    }
+    out
+}

@@ -1,0 +1,167 @@
+namespace odoo_inspect.xml_dom
+
+pub struct XmlAttr {
+    pub name: str
+    pub value: str
+}
+
+pub struct XmlNode {
+    pub tag: str
+    pub line: u64
+    pub parent: Option<u64>
+    pub attrs: Vec<XmlAttr>
+    pub children: Vec<u64>
+    pub text_parts: Vec<str>
+}
+
+pub struct XmlDoc {
+    pub nodes: Vec<XmlNode>
+    pub roots: Vec<u64>
+}
+
+priv fn build_line_table(bytes: [u8]) -> Vec<u64> {
+    let lines: Vec<u64> = [0]
+    for i in 0..bytes.len() {
+        if bytes[i] == '\n' {
+            lines.push(i + 1)
+        }
+    }
+    lines
+}
+
+priv fn offset_to_line(lines: Vec<u64>, offset: u64) -> u64 {
+    let lo: u64 = 0
+    let hi: u64 = lines.len()
+    while lo + 1 < hi {
+        let mid = lo + (hi - lo) / 2
+        if lines[mid] <= offset {
+            lo = mid
+        } else {
+            hi = mid
+        }
+    }
+    lo + 1
+}
+
+/// Parses XML/QWeb into a flat arena DOM using Blood's first-party `xml.Scanner`.
+pub fn parse_xml(src: str) -> Result<XmlDoc, str> {
+    let raw = std.bytes.of_str(src)
+    let raw_view = raw.view_of()
+    let line_table = build_line_table(raw_view)
+
+    let opts = xml.Options.standard()
+    opts.reject_duplicate_attrs = false
+    let scanner = xml.Scanner.with_options(opts)
+    scanner.push(raw_view)
+    scanner.finish()
+
+    let nodes: Vec<XmlNode> = []
+    let roots: Vec<u64> = []
+    let stack: Vec<u64> = []
+
+    loop {
+        let step = try { scanner.next()? } catch {
+            e => return .Err("xml parse error: $e")
+        }
+        match step {
+            .Token { token } => {
+                let buf = scanner.buffer()
+                match token.kind {
+                    .StartTag | .EmptyTag => {
+                        let tag = std.text.from_utf8_lossy(token.local(buf))
+                        let line = offset_to_line(line_table, token.start)
+                        let attrs: Vec<XmlAttr> = []
+                        let it = token.attrs(buf)
+                        while it.next(buf) is .Some(a) {
+                            let aname = std.text.from_utf8_lossy(a.qualified(buf))
+                            let aval = a.value(buf)
+                            attrs.push(XmlAttr { name: aname, value: aval })
+                        }
+                        let parent: Option<u64> = if stack.is_empty() { .None } else { .Some(stack[stack.len() - 1]) }
+                        let id = nodes.len()
+                        nodes.push(XmlNode {
+                            tag,
+                            line,
+                            parent,
+                            attrs,
+                            children: [],
+                            text_parts: [],
+                        })
+                        if parent is .Some(pid) {
+                            nodes[pid].children.push(id)
+                        } else {
+                            roots.push(id)
+                        }
+                        if token.kind is .StartTag {
+                            stack.push(id)
+                        }
+                    },
+                    .EndTag => {
+                        let close_tag = std.text.from_utf8_lossy(token.local(buf))
+                        if stack.is_empty() {
+                            return .Err("unexpected closing tag </$close_tag>")
+                        }
+                        let top = stack[stack.len() - 1]
+                        if nodes[top].tag != close_tag {
+                            return .Err("mismatched closing tag </$close_tag> for <${nodes[top].tag}>")
+                        }
+                        stack.truncate(stack.len() - 1)
+                    },
+                    .Text => {
+                        if !stack.is_empty() {
+                            let top = stack[stack.len() - 1]
+                            let decoded = xml.decode(token.content(buf))
+                            if !decoded.is_empty() {
+                                nodes[top].text_parts.push(decoded)
+                            }
+                        }
+                    },
+                    .Cdata => {
+                        if !stack.is_empty() {
+                            let top = stack[stack.len() - 1]
+                            let lit = std.text.from_utf8_lossy(token.content(buf))
+                            if !lit.is_empty() {
+                                nodes[top].text_parts.push(lit)
+                            }
+                        }
+                    },
+                    .Comment | .Pi | .Declaration => {},
+                }
+            },
+            .NeedMore | .Eof => break,
+        }
+    }
+
+    if !stack.is_empty() {
+        let top = stack[stack.len() - 1]
+        return .Err("unclosed tag <${nodes[top].tag}>")
+    }
+    .Ok(XmlDoc { nodes, roots })
+}
+
+pub fn attr(doc: XmlDoc, id: u64, name: str) -> Option<str> {
+    for a in doc.nodes[id].attrs {
+        if a.name == name { return .Some(a.value.clone()) }
+    }
+    .None
+}
+
+pub fn node_text(doc: XmlDoc, id: u64) -> Option<str> {
+    let parts = doc.nodes[id].text_parts
+    if parts.is_empty() { return .None }
+    if parts.len() == 1 { return .Some(parts[0].clone()) }
+    let b = std.bytes.Bytes.new()
+    for p in parts { b.push_str(p) }
+    .Some(std.text.from_utf8_lossy(b.view_of()))
+}
+
+priv fn collect_desc_text(doc: XmlDoc, id: u64, mut out: std.bytes.Bytes) {
+    for p in doc.nodes[id].text_parts { out.push_str(p) }
+    for cid in doc.nodes[id].children { collect_desc_text(doc, cid, mut out) }
+}
+
+pub fn descendant_text(doc: XmlDoc, id: u64) -> str {
+    let out = std.bytes.Bytes.new()
+    collect_desc_text(doc, id, mut out)
+    std.text.from_utf8_lossy(out.view_of())
+}

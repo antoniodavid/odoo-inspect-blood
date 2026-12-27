@@ -1,224 +1,185 @@
-// Deterministic JSON serializer supporting both `json-compact` (single-line)
-// and `json` (2-space pretty-printed), matching serde_json output formatting.
+namespace odoo_inspect.json
 
-mod str_util;
-
-pub struct JsonWriter {
-    pub buf: String,
-    pub pretty: bool,
-    pub indent: usize,
-    pub needs_comma: Vec<bool>,
+pub struct Writer {
+    pub buf: std.bytes.Bytes
+    pub pretty: bool
+    pub depth: u64
+    pub needs_comma: Vec<bool>
 }
 
-impl JsonWriter {
-    pub fn new(pretty: bool) -> JsonWriter {
-        JsonWriter {
-            buf: String.new(),
-            pretty,
-            indent: 0,
-            needs_comma: Vec.new(),
-        }
-    }
-
-    fn push_indent(self: &mut JsonWriter) {
-        for step in 0usize..self.indent {
-            self.buf.push_str("  ");
-        }
-    }
-
-    fn before_entry(self: &mut JsonWriter) {
-        let depth = self.needs_comma.len();
-        if depth > 0 {
-            let idx = depth - 1;
-            if self.needs_comma[idx] {
-                self.buf.push(',');
-            }
-            self.needs_comma[idx] = true;
-            if self.pretty {
-                self.buf.push('\n');
-                self.push_indent();
-            }
-        }
-    }
-
-    pub fn begin_object(self: &mut JsonWriter) {
-        self.buf.push('{');
-        self.indent += 1;
-        self.needs_comma.push(false);
-    }
-
-    pub fn end_object(self: &mut JsonWriter) {
-        let had_items = match self.needs_comma.pop() {
-            Option.Some(b) => b,
-            Option.None => false,
-        };
-        if self.indent > 0 {
-            self.indent -= 1;
-        }
-        if self.pretty && had_items {
-            self.buf.push('\n');
-            self.push_indent();
-        }
-        self.buf.push('}');
-    }
-
-    pub fn begin_array(self: &mut JsonWriter) {
-        self.buf.push('[');
-        self.indent += 1;
-        self.needs_comma.push(false);
-    }
-
-    pub fn end_array(self: &mut JsonWriter) {
-        let had_items = match self.needs_comma.pop() {
-            Option.Some(b) => b,
-            Option.None => false,
-        };
-        if self.indent > 0 {
-            self.indent -= 1;
-        }
-        if self.pretty && had_items {
-            self.buf.push('\n');
-            self.push_indent();
-        }
-        self.buf.push(']');
-    }
-
-    pub fn key(self: &mut JsonWriter, k: &str) {
-        self.before_entry();
-        write_escaped_string(&mut self.buf, k);
-        if self.pretty {
-            self.buf.push_str(": ");
-        } else {
-            self.buf.push(':');
-        }
-    }
-
-    pub fn field_str(self: &mut JsonWriter, k: &str, v: &str) {
-        self.key(k);
-        write_escaped_string(&mut self.buf, v);
-    }
-
-    pub fn field_opt_str(self: &mut JsonWriter, k: &str, opt: &Option<String>) {
-        match opt {
-            &Option.Some(ref s) => self.field_str(k, s.as_str()),
-            &Option.None => {}
-        }
-    }
-
-    pub fn field_bool(self: &mut JsonWriter, k: &str, v: bool) {
-        self.key(k);
-        if v {
-            self.buf.push_str("true");
-        } else {
-            self.buf.push_str("false");
-        }
-    }
-
-    pub fn field_opt_bool(self: &mut JsonWriter, k: &str, opt: &Option<bool>) {
-        match opt {
-            &Option.Some(b) => self.field_bool(k, b),
-            &Option.None => {}
-        }
-    }
-
-    pub fn field_usize(self: &mut JsonWriter, k: &str, v: usize) {
-        self.key(k);
-        let s = str_util.usize_to_string(v);
-        self.buf.push_str(s.as_str());
-    }
-
-    pub fn field_opt_usize(self: &mut JsonWriter, k: &str, opt: &Option<usize>) {
-        match opt {
-            &Option.Some(v) => self.field_usize(k, v),
-            &Option.None => {}
-        }
-    }
-
-    pub fn field_i32(self: &mut JsonWriter, k: &str, v: i32) {
-        self.key(k);
-        let s = str_util.i32_to_string(v);
-        self.buf.push_str(s.as_str());
-    }
-
-    pub fn field_opt_i32(self: &mut JsonWriter, k: &str, opt: &Option<i32>) {
-        match opt {
-            &Option.Some(v) => self.field_i32(k, v),
-            &Option.None => {}
-        }
-    }
-
-    pub fn field_usize_vec_nonempty(self: &mut JsonWriter, k: &str, items: &Vec<usize>) {
-        if items.len() == 0 {
-            return;
-        }
-        self.key(k);
-        self.begin_array();
-        for i in 0usize..items.len() {
-            self.before_entry();
-            let s = str_util.usize_to_string(items[i]);
-            self.buf.push_str(s.as_str());
-        }
-        self.end_array();
-    }
-
-    pub fn array_push_str(self: &mut JsonWriter, v: &str) {
-        self.before_entry();
-        write_escaped_string(&mut self.buf, v);
-    }
-
-    pub fn field_str_vec_nonempty(self: &mut JsonWriter, k: &str, items: &Vec<String>) {
-        if items.len() == 0 {
-            return;
-        }
-        self.key(k);
-        self.begin_array();
-        for i in 0usize..items.len() {
-            self.before_entry();
-            write_escaped_string(&mut self.buf, items[i].as_str());
-        }
-        self.end_array();
-    }
-
-    pub fn array_begin_object(self: &mut JsonWriter) {
-        self.before_entry();
-        self.begin_object();
+pub fn Writer.new(pretty: bool) -> Writer {
+    Writer {
+        buf: std.bytes.Bytes.with_capacity(4096),
+        pretty,
+        depth: 0,
+        needs_comma: [],
     }
 }
 
-fn hex_digit(n: u8) -> char {
-    if n < 10 {
-        (48 + n) as char
+pub fn Writer.finish(move w: Writer) -> str {
+    std.text.from_utf8_lossy(w.buf.view_of())
+}
+
+priv fn push_indent(mut w: Writer) {
+    if w.pretty {
+        w.buf.push_byte('\n')
+        for _ in 0..w.depth {
+            w.buf.push_str("  ")
+        }
+    }
+}
+
+priv fn before_item(mut w: Writer) {
+    if w.needs_comma.len() > 0 {
+        let last = w.needs_comma.len() - 1
+        if w.needs_comma[last] {
+            w.buf.push_byte(',')
+        } else {
+            w.needs_comma[last] = true
+        }
+        push_indent(mut w)
+    }
+}
+
+pub fn Writer.begin_object(mut w: Writer) {
+    w.buf.push_byte('{')
+    w.depth += 1
+    w.needs_comma.push(false)
+}
+
+pub fn Writer.end_object(mut w: Writer) {
+    let had = if w.needs_comma.len() > 0 {
+        let idx = w.needs_comma.len() - 1
+        let v = w.needs_comma[idx]
+        w.needs_comma.truncate(idx)
+        v
     } else {
-        (87 + n) as char
+        false
+    }
+    if w.depth > 0 { w.depth -= 1 }
+    if had { push_indent(mut w) }
+    w.buf.push_byte('}')
+}
+
+pub fn Writer.begin_array(mut w: Writer) {
+    w.buf.push_byte('[')
+    w.depth += 1
+    w.needs_comma.push(false)
+}
+
+pub fn Writer.end_array(mut w: Writer) {
+    let had = if w.needs_comma.len() > 0 {
+        let idx = w.needs_comma.len() - 1
+        let v = w.needs_comma[idx]
+        w.needs_comma.truncate(idx)
+        v
+    } else {
+        false
+    }
+    if w.depth > 0 { w.depth -= 1 }
+    if had { push_indent(mut w) }
+    w.buf.push_byte(']')
+}
+
+pub fn Writer.key(mut w: Writer, k: str) {
+    before_item(mut w)
+    std.json.push_str(mut w.buf, k)
+    if w.pretty {
+        w.buf.push_str(": ")
+    } else {
+        w.buf.push_byte(':')
     }
 }
 
-pub fn write_escaped_string(buf: &mut String, s: &str) {
-    buf.push('"');
-    let bytes = s.as_bytes();
-    for i in 0usize..bytes.len() {
-        let b = bytes[i];
-        if b == 34 {
-            buf.push_str("\\\"");
-        } else if b == 92 {
-            buf.push_str("\\\\");
-        } else if b == 8 {
-            buf.push_str("\\b");
-        } else if b == 12 {
-            buf.push_str("\\f");
-        } else if b == 10 {
-            buf.push_str("\\n");
-        } else if b == 13 {
-            buf.push_str("\\r");
-        } else if b == 9 {
-            buf.push_str("\\t");
-        } else if b < 32 {
-            buf.push_str("\\u00");
-            buf.push(hex_digit(b / 16));
-            buf.push(hex_digit(b % 16));
-        } else {
-            buf.push(b as char);
-        }
+pub fn Writer.array_begin_object(mut w: Writer) {
+    before_item(mut w)
+    w.begin_object()
+}
+
+pub fn Writer.array_str(mut w: Writer, val: str) {
+    before_item(mut w)
+    std.json.push_str(mut w.buf, val)
+}
+
+pub fn Writer.array_u64(mut w: Writer, val: u64) {
+    before_item(mut w)
+    w.buf.push_u64(val)
+}
+
+pub fn Writer.field_str(mut w: Writer, k: str, val: str) {
+    w.key(k)
+    std.json.push_str(mut w.buf, val)
+}
+
+pub fn Writer.field_opt_str(mut w: Writer, k: str, val: Option<str>) {
+    if val is .Some(s) {
+        w.field_str(k, s)
     }
-    buf.push('"');
+}
+
+pub fn Writer.field_nullable_str(mut w: Writer, k: str, val: Option<str>) {
+    w.key(k)
+    match val {
+        .Some(s) => std.json.push_str(mut w.buf, s),
+        .None => w.buf.push_str("null"),
+    }
+}
+
+pub fn Writer.field_bool(mut w: Writer, k: str, val: bool) {
+    w.key(k)
+    if val { w.buf.push_str("true") } else { w.buf.push_str("false") }
+}
+
+pub fn Writer.field_u64(mut w: Writer, k: str, val: u64) {
+    w.key(k)
+    w.buf.push_u64(val)
+}
+
+pub fn Writer.field_i64(mut w: Writer, k: str, val: i64) {
+    w.key(k)
+    w.buf.push_i64(val)
+}
+
+pub fn Writer.field_opt_i64(mut w: Writer, k: str, val: Option<i64>) {
+    if val is .Some(v) {
+        w.field_i64(k, v)
+    }
+}
+
+pub fn Writer.field_opt_u64(mut w: Writer, k: str, val: Option<u64>) {
+    if val is .Some(v) {
+        w.field_u64(k, v)
+    }
+}
+
+pub fn Writer.field_str_vec(mut w: Writer, k: str, xs: Vec<str>) {
+    w.key(k)
+    w.begin_array()
+    for s in xs {
+        w.array_str(s)
+    }
+    w.end_array()
+}
+
+pub fn Writer.field_str_vec_nonempty(mut w: Writer, k: str, xs: Vec<str>) {
+    if !xs.is_empty() {
+        w.field_str_vec(k, xs)
+    }
+}
+
+pub fn Writer.field_u64_vec_nonempty(mut w: Writer, k: str, xs: Vec<u64>) {
+    if !xs.is_empty() {
+        w.key(k)
+        w.begin_array()
+        for v in xs {
+            w.array_u64(v)
+        }
+        w.end_array()
+    }
+}
+
+pub fn escape_debug_str(s: str) -> str {
+    let b = std.bytes.Bytes.with_capacity(s.len() + 2)
+    std.json.push_str(mut b, s)
+    std.text.from_utf8_lossy(b.view_of())
 }

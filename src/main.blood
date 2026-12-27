@@ -1,1067 +1,551 @@
-// odoo-inspect (Blood edition — full v0.6.1 18-subcommand rewrite).
-//
-// Fast, 100% static, read-only CLI for deterministic Odoo 16-20 inspection.
-// Uses Blood's algebraic effects (`effects.ReadOnlyAudit`) to statically track
-// all host filesystem & git reads.
+namespace odoo_inspect
 
-mod actions_cmd;
-mod automations_cmd;
-mod compat_cmd;
-mod config_cmd;
-mod effects;
-mod env_cmd;
-mod graph;
-mod json;
-mod manifest;
-mod model_cmd;
-mod owl_cmd;
-mod posix;
-mod py_ast;
-mod routes_cmd;
-mod security_cmd;
-mod str_util;
-mod symbol_cmd;
-mod verify_cmd;
-mod verify_views_cmd;
-mod workspace;
-mod xml_index;
-mod xml_parser;
-
-enum OutputFormat {
-    Json,
-    JsonCompact,
-    Text,
-    Sarif,
+@derive(std.Eq, Copy)
+priv enum OutputFormat {
+    Json
+    JsonCompact
+    Text
+    Sarif
 }
 
-enum Command {
-    Env,
-    Deps { target_mod: String, with_universe: bool },
+priv enum Command {
+    Env
+    Deps { target_mod: str, with_universe: bool }
     Model {
-        target_model: String,
-        scope_mod: Option<String>,
-        limit: usize,
-        include_tests: bool,
-        only_local: bool,
-        sections: Vec<model_cmd.ModelSection>,
-        summary: bool,
-    },
-    Xml {
-        xmlid: String,
-        scope_mod: Option<String>,
-    },
-    Views {
-        target_model: String,
-        scope_mod: Option<String>,
-        only_local: bool,
-    },
-    Verify {
-        target_mod: String,
-        target_series: Option<String>,
-    },
-    VerifyRefs {
-        target_mod: String,
-    },
-    Field {
-        target: String,
-        scope_mod: Option<String>,
-        only_local: bool,
-    },
-    Method {
-        target: String,
-        scope_mod: Option<String>,
-        only_local: bool,
-    },
-    Security {
-        target_model: String,
-        scope_mod: Option<String>,
-        only_local: bool,
-    },
-    Actions {
-        target_model: String,
-        scope_mod: Option<String>,
-        only_local: bool,
-    },
-    VerifyViews {
-        target_mod: String,
-    },
-    Owl {
-        scope_mod: Option<String>,
-        bundle: Option<String>,
-        symbol: Option<String>,
-        only_local: bool,
-        all: bool,
-    },
-    Routes {
-        scope_mod: Option<String>,
-        path_filter: Option<String>,
-        only_local: bool,
-        all: bool,
-    },
-    Automations {
-        model_filter: Option<String>,
-        scope_mod: Option<String>,
-        only_local: bool,
-        all: bool,
-    },
-    CheckCompat {
-        target_mod: String,
-        target_series: String,
-    },
-    Config {
-        scope_mod: Option<String>,
-        key_filter: Option<String>,
-        only_local: bool,
-        all: bool,
-    },
-    InitOdools,
-    Help,
-    Version,
-}
-
-struct Cli {
-    root: String,
-    config: Option<String>,
-    addons_path: Vec<String>,
-    odoo_src: Option<String>,
-    format: OutputFormat,
-    command: Command,
-}
-
-fn print_help() {
-    println_str("Fast, static, read-only CLI for inspecting Odoo 16-20 codebases (Blood edition)");
-    println_str("");
-    println_str("Usage: odoo-inspect [OPTIONS] <COMMAND>");
-    println_str("");
-    println_str("Commands:");
-    println_str("  env               Detect Odoo version, edition, addons_path, Doodba remaps, and discrepancies");
-    println_str("  deps <MODULE>     Show transitive depends, auto_install bridges, and reverse dependents");
-    println_str("  model <MODEL>     Inspect an Odoo model across its inheritance chain");
-    println_str("  xml <XMLID>       Trace full view/QWeb template inheritance tree");
-    println_str("  verify <MODULE>   Run verify-refs + verify-views (and optional check-compat) in one CI gate");
-    println_str("  verify-refs <MOD> Verify ref, inherit_id, t-call, model, and ACL CSV references in a module");
-    println_str("  verify-views <M>  Verify view <field> and simple <xpath>/position= targets against depends closure");
-    println_str("  field <M.F>       Trace a field's overrides, reactive decorators, and view usages");
-    println_str("  method <M.M>      Trace a method's topological override chain and super() calls");
-    println_str("  views <MODEL>     List all views for a model grouped by view type with inheritance trees");
-    println_str("  security <MODEL>  Show ACL rows, ir.rule record rules, and field groups= for a model");
-    println_str("  actions <MODEL>   Show menus, window/server/client actions, and reports for a model");
-    println_str("  owl               Inspect asset bundles, OWL components, registries, patches, and QWeb templates");
-    println_str("  routes            Inventory HTTP/JSON-RPC controller routes, security flags, and collisions");
-    println_str("  automations       Inventory ir.cron, mail.template, base.automation, and TransientModel wizards");
-    println_str("  check-compat <M>  Check module compatibility against a target Odoo series");
-    println_str("  config            Inventory ir.config_parameter XML records, settings fields, and param calls");
-    println_str("  init-odools       Print a ready-to-use odools.toml configuration resolved from the workspace");
-    println_str("");
-    println_str("Options:");
-    println_str("      --root <ROOT>               Target workspace or addon directory [default: .]");
-    println_str("      --config <CONFIG>           Explicit odoo.conf path");
-    println_str("      --addons-path <PATH>        Explicit addons_path entry (repeatable)");
-    println_str("      --odoo-src <ODOO_SRC>       Explicit Odoo core source directory");
-    println_str("      --format <FORMAT>           Output format: json-compact, json, text, sarif [default: json-compact]");
-    println_str("  -j, --jobs <N>                  Worker threads (accepted for CLI compatibility)");
-    println_str("      --module <MODULE>           Scope scan to module search universe");
-    println_str("      --only-local                Restrict output to local addons under --root");
-    println_str("      --all                       Scan full workspace instead of defaulting to local addons");
-    println_str("      --target <SERIES>           Target Odoo series (check-compat default 20.0; optional on verify)");
-    println_str("      --model <MODEL>             Filter automations by model");
-    println_str("      --key <KEY>                 Filter config parameters by key substring");
-    println_str("      --bundle <BUNDLE>           Filter owl asset entries by bundle name");
-    println_str("      --symbol <SYMBOL>           Filter owl entries by symbol substring");
-    println_str("      --path <PATH>               Filter routes by URL path substring");
-    println_str("      --limit <N>                 Max entries per model section [default: 50]");
-    println_str("      --section <SECTIONS>        Model sections: fields,methods,constraints,acls");
-    println_str("      --summary                   Return model inheritance chain and member counts only");
-    println_str("      --include-tests             Include test files when inspecting a model");
-    println_str("      --with-universe             (deps) Include the full search_universe array");
-    println_str("  -h, --help                      Print help");
-    println_str("  -V, --version                   Print version");
-}
-
-fn parse_format(val: &str) -> Result<OutputFormat, String> {
-    if str_eq(val, "json-compact") {
-        Result.Ok(OutputFormat.JsonCompact)
-    } else if str_eq(val, "json") {
-        Result.Ok(OutputFormat.Json)
-    } else if str_eq(val, "text") {
-        Result.Ok(OutputFormat.Text)
-    } else if str_eq(val, "sarif") {
-        Result.Ok(OutputFormat.Sarif)
-    } else {
-        let mut msg = str_util.make_string("invalid value '");
-        msg.push_str(val);
-        msg.push_str("' for '--format <FORMAT>'");
-        Result.Err(msg)
+        target_model: str
+        scope_mod: Option<str>
+        limit: u64
+        include_tests: bool
+        only_local: bool
+        sections: Vec<odoo_inspect.model_cmd.ModelSection>
+        summary: bool
     }
+    Xml { xmlid: str, scope_mod: Option<str> }
+    Views { target_model: str, scope_mod: Option<str>, only_local: bool }
+    Verify { target_mod: str, target_series: Option<str> }
+    VerifyRefs { target_mod: str }
+    VerifyViews { target_mod: str }
+    Field { target: str, scope_mod: Option<str>, only_local: bool }
+    Method { target: str, scope_mod: Option<str>, only_local: bool }
+    Security { target_model: str, scope_mod: Option<str>, only_local: bool }
+    Actions { target_model: str, scope_mod: Option<str>, only_local: bool }
+    Owl { scope_mod: Option<str>, bundle: Option<str>, symbol: Option<str>, only_local: bool, all: bool }
+    Routes { scope_mod: Option<str>, path_filter: Option<str>, only_local: bool, all: bool }
+    Automations { model_filter: Option<str>, scope_mod: Option<str>, only_local: bool, all: bool }
+    CheckCompat { target_mod: str, target_series: str }
+    Config { scope_mod: Option<str>, key_filter: Option<str>, only_local: bool, all: bool }
+    InitOdools
+    Help
+    Version
 }
 
-fn parse_model_sections(val: &str, out: &mut Vec<model_cmd.ModelSection>) -> Result<bool, String> {
-    let parts = str_util.split_byte(val, 44);
-    for i in 0usize..parts.len() {
-        let p = str_util.trim_str(parts[i].as_str());
-        let ps = p.as_str();
-        if str_eq(ps, "fields") {
-            out.push(model_cmd.ModelSection.Fields);
-        } else if str_eq(ps, "methods") {
-            out.push(model_cmd.ModelSection.Methods);
-        } else if str_eq(ps, "constraints") {
-            out.push(model_cmd.ModelSection.Constraints);
-        } else if str_eq(ps, "acls") {
-            out.push(model_cmd.ModelSection.Acls);
-        } else {
-            let mut msg = str_util.make_string("invalid value '");
-            msg.push_str(ps);
-            msg.push_str("' for '--section'");
-            return Result.Err(msg);
-        }
-    }
-    Result.Ok(true)
+priv struct Cli {
+    root: str
+    config: Option<str>
+    addons_path: Vec<str>
+    odoo_src: Option<str>
+    format: OutputFormat
+    command: Command
 }
 
-fn parse_cli() -> Result<Cli, String> {
-    let argc = args_count();
-    let mut root = str_util.make_string(".");
-    let mut config: Option<String> = Option.None;
-    let mut addons_path: Vec<String> = Vec.new();
-    let mut odoo_src: Option<String> = Option.None;
-    let mut format = OutputFormat.JsonCompact;
-    let mut with_universe = false;
-    let mut scope_mod: Option<String> = Option.None;
-    let mut limit: usize = 50;
-    let mut include_tests = false;
-    let mut only_local = false;
-    let mut sections: Vec<model_cmd.ModelSection> = Vec.new();
-    let mut summary = false;
-    let mut all_flag = false;
-    let mut bundle: Option<String> = Option.None;
-    let mut symbol: Option<String> = Option.None;
-    let mut path_filter: Option<String> = Option.None;
-    let mut model_filter: Option<String> = Option.None;
-    let mut key_filter: Option<String> = Option.None;
-    let mut target_series: Option<String> = Option.None;
-    let mut positionals: Vec<String> = Vec.new();
-
-    let mut i: i32 = 1;
-    while i < argc {
-        let arg = args_get(i);
-        if str_eq(arg, "-h") || str_eq(arg, "--help") {
-            return Result.Ok(Cli {
-                root,
-                config,
-                addons_path,
-                odoo_src,
-                format,
-                command: Command.Help,
-            });
-        } else if str_eq(arg, "-V") || str_eq(arg, "--version") {
-            return Result.Ok(Cli {
-                root,
-                config,
-                addons_path,
-                odoo_src,
-                format,
-                command: Command.Version,
-            });
-        } else if str_eq(arg, "--root") {
-            if i + 1 >= argc {
-                return Result.Err(str_util.make_string("missing value for '--root'"));
-            }
-            i += 1;
-            root = str_util.make_string(args_get(i));
-        } else if str_util.starts_with_str(arg, "--root=") {
-            root = str_util.slice_str(arg, 7, arg.as_bytes().len());
-        } else if str_eq(arg, "--config") {
-            if i + 1 >= argc {
-                return Result.Err(str_util.make_string("missing value for '--config'"));
-            }
-            i += 1;
-            config = Option.Some(str_util.make_string(args_get(i)));
-        } else if str_util.starts_with_str(arg, "--config=") {
-            config = Option.Some(str_util.slice_str(arg, 9, arg.as_bytes().len()));
-        } else if str_eq(arg, "--addons-path") {
-            if i + 1 >= argc {
-                return Result.Err(str_util.make_string("missing value for '--addons-path'"));
-            }
-            i += 1;
-            addons_path.push(str_util.make_string(args_get(i)));
-        } else if str_util.starts_with_str(arg, "--addons-path=") {
-            addons_path.push(str_util.slice_str(arg, 14, arg.as_bytes().len()));
-        } else if str_eq(arg, "--odoo-src") {
-            if i + 1 >= argc {
-                return Result.Err(str_util.make_string("missing value for '--odoo-src'"));
-            }
-            i += 1;
-            odoo_src = Option.Some(str_util.make_string(args_get(i)));
-        } else if str_util.starts_with_str(arg, "--odoo-src=") {
-            odoo_src = Option.Some(str_util.slice_str(arg, 11, arg.as_bytes().len()));
-        } else if str_eq(arg, "--format") {
-            if i + 1 >= argc {
-                return Result.Err(str_util.make_string("missing value for '--format'"));
-            }
-            i += 1;
-            format = match parse_format(args_get(i)) {
-                Result.Ok(f) => f,
-                Result.Err(e) => return Result.Err(e),
-            };
-        } else if str_util.starts_with_str(arg, "--format=") {
-            let val = str_util.slice_str(arg, 9, arg.as_bytes().len());
-            format = match parse_format(val.as_str()) {
-                Result.Ok(f) => f,
-                Result.Err(e) => return Result.Err(e),
-            };
-        } else if str_eq(arg, "-j") || str_eq(arg, "--jobs") {
-            if i + 1 >= argc {
-                return Result.Err(str_util.make_string("missing value for '--jobs'"));
-            }
-            i += 1; // accepted for CLI compatibility
-        } else if str_util.starts_with_str(arg, "--jobs=") {
-            // accepted for CLI compatibility
-        } else if str_eq(arg, "--with-universe") {
-            with_universe = true;
-        } else if str_eq(arg, "--module") {
-            if i + 1 >= argc { return Result.Err(str_util.make_string("missing value for '--module'")); }
-            i += 1;
-            scope_mod = Option.Some(str_util.make_string(args_get(i)));
-        } else if str_util.starts_with_str(arg, "--module=") {
-            scope_mod = Option.Some(str_util.slice_str(arg, 9, arg.as_bytes().len()));
-        } else if str_eq(arg, "--limit") {
-            if i + 1 >= argc { return Result.Err(str_util.make_string("missing value for '--limit'")); }
-            i += 1;
-            match str_util.parse_u32(args_get(i)) {
-                Option.Some(v) => { limit = v as usize; }
-                Option.None => return Result.Err(str_util.make_string("invalid integer for '--limit'")),
-            }
-        } else if str_util.starts_with_str(arg, "--limit=") {
-            let val = str_util.slice_str(arg, 8, arg.as_bytes().len());
-            match str_util.parse_u32(val.as_str()) {
-                Option.Some(v) => { limit = v as usize; }
-                Option.None => return Result.Err(str_util.make_string("invalid integer for '--limit'")),
-            }
-        } else if str_eq(arg, "--include-tests") {
-            include_tests = true;
-        } else if str_eq(arg, "--only-local") {
-            only_local = true;
-        } else if str_eq(arg, "--all") {
-            all_flag = true;
-        } else if str_eq(arg, "--bundle") {
-            if i + 1 >= argc { return Result.Err(str_util.make_string("missing value for '--bundle'")); }
-            i += 1;
-            bundle = Option.Some(str_util.make_string(args_get(i)));
-        } else if str_util.starts_with_str(arg, "--bundle=") {
-            bundle = Option.Some(str_util.slice_str(arg, 9, arg.as_bytes().len()));
-        } else if str_eq(arg, "--symbol") {
-            if i + 1 >= argc { return Result.Err(str_util.make_string("missing value for '--symbol'")); }
-            i += 1;
-            symbol = Option.Some(str_util.make_string(args_get(i)));
-        } else if str_util.starts_with_str(arg, "--symbol=") {
-            symbol = Option.Some(str_util.slice_str(arg, 9, arg.as_bytes().len()));
-        } else if str_eq(arg, "--path") {
-            if i + 1 >= argc { return Result.Err(str_util.make_string("missing value for '--path'")); }
-            i += 1;
-            path_filter = Option.Some(str_util.make_string(args_get(i)));
-        } else if str_util.starts_with_str(arg, "--path=") {
-            path_filter = Option.Some(str_util.slice_str(arg, 7, arg.as_bytes().len()));
-        } else if str_eq(arg, "--model") {
-            if i + 1 >= argc { return Result.Err(str_util.make_string("missing value for '--model'")); }
-            i += 1;
-            model_filter = Option.Some(str_util.make_string(args_get(i)));
-        } else if str_util.starts_with_str(arg, "--model=") {
-            model_filter = Option.Some(str_util.slice_str(arg, 8, arg.as_bytes().len()));
-        } else if str_eq(arg, "--key") {
-            if i + 1 >= argc { return Result.Err(str_util.make_string("missing value for '--key'")); }
-            i += 1;
-            key_filter = Option.Some(str_util.make_string(args_get(i)));
-        } else if str_util.starts_with_str(arg, "--key=") {
-            key_filter = Option.Some(str_util.slice_str(arg, 6, arg.as_bytes().len()));
-        } else if str_eq(arg, "--target") {
-            if i + 1 >= argc { return Result.Err(str_util.make_string("missing value for '--target'")); }
-            i += 1;
-            target_series = Option.Some(str_util.make_string(args_get(i)));
-        } else if str_util.starts_with_str(arg, "--target=") {
-            target_series = Option.Some(str_util.slice_str(arg, 9, arg.as_bytes().len()));
-        } else if str_eq(arg, "--summary") {
-            summary = true;
-        } else if str_eq(arg, "--section") {
-            if i + 1 >= argc { return Result.Err(str_util.make_string("missing value for '--section'")); }
-            i += 1;
-            match parse_model_sections(args_get(i), &mut sections) {
-                Result.Ok(_) => {}
-                Result.Err(e) => return Result.Err(e),
-            }
-        } else if str_util.starts_with_str(arg, "--section=") {
-            let val = str_util.slice_str(arg, 10, arg.as_bytes().len());
-            match parse_model_sections(val.as_str(), &mut sections) {
-                Result.Ok(_) => {}
-                Result.Err(e) => return Result.Err(e),
-            }
-        } else if str_util.starts_with_str(arg, "-") {
-            let mut msg = str_util.make_string("unexpected argument '");
-            msg.push_str(arg);
-            msg.push('\'');
-            return Result.Err(msg);
-        } else {
-            positionals.push(str_util.make_string(arg));
-        }
-        i += 1;
-    }
-
-    if positionals.len() == 0 {
-        return Result.Err(str_util.make_string("missing subcommand (try 'env', 'deps <module>', or '--help')"));
-    }
-
-    let sub = positionals[0].as_str();
-    let command = if str_eq(sub, "env") {
-        if positionals.len() > 1 {
-            return Result.Err(str_util.make_string("unexpected argument for 'env'"));
-        }
-        Command.Env
-    } else if str_eq(sub, "deps") {
-        if positionals.len() < 2 {
-            return Result.Err(str_util.make_string("missing required argument '<MODULE>' for 'deps'"));
-        }
-        if positionals.len() > 2 {
-            return Result.Err(str_util.make_string("unexpected extra argument for 'deps'"));
-        }
-        Command.Deps {
-            target_mod: str_util.clone_string(&positionals[1]),
-            with_universe,
-        }
-    } else if str_eq(sub, "model") {
-        if positionals.len() < 2 {
-            return Result.Err(str_util.make_string("missing required argument '<MODEL>' for 'model'"));
-        }
-        if positionals.len() > 2 {
-            return Result.Err(str_util.make_string("unexpected extra argument for 'model'"));
-        }
-        Command.Model {
-            target_model: str_util.clone_string(&positionals[1]),
-            scope_mod,
-            limit,
-            include_tests,
-            only_local,
-            sections,
-            summary,
-        }
-    } else if str_eq(sub, "xml") {
-        if positionals.len() < 2 {
-            return Result.Err(str_util.make_string("missing required argument '<XMLID>' for 'xml'"));
-        }
-        Command.Xml {
-            xmlid: str_util.clone_string(&positionals[1]),
-            scope_mod,
-        }
-    } else if str_eq(sub, "views") {
-        if positionals.len() < 2 {
-            return Result.Err(str_util.make_string("missing required argument '<MODEL>' for 'views'"));
-        }
-        Command.Views {
-            target_model: str_util.clone_string(&positionals[1]),
-            scope_mod,
-            only_local,
-        }
-    } else if str_eq(sub, "verify") {
-        if positionals.len() < 2 {
-            return Result.Err(str_util.make_string("missing required argument '<MODULE>' for 'verify'"));
-        }
-        Command.Verify {
-            target_mod: str_util.clone_string(&positionals[1]),
-            target_series,
-        }
-    } else if str_eq(sub, "verify-refs") {
-        if positionals.len() < 2 {
-            return Result.Err(str_util.make_string("missing required argument '<MODULE>' for 'verify-refs'"));
-        }
-        Command.VerifyRefs {
-            target_mod: str_util.clone_string(&positionals[1]),
-        }
-    } else if str_eq(sub, "field") {
-        if positionals.len() < 2 {
-            return Result.Err(str_util.make_string("missing required argument '<TARGET>' for 'field'"));
-        }
-        Command.Field {
-            target: str_util.clone_string(&positionals[1]),
-            scope_mod,
-            only_local,
-        }
-    } else if str_eq(sub, "method") {
-        if positionals.len() < 2 {
-            return Result.Err(str_util.make_string("missing required argument '<TARGET>' for 'method'"));
-        }
-        Command.Method {
-            target: str_util.clone_string(&positionals[1]),
-            scope_mod,
-            only_local,
-        }
-    } else if str_eq(sub, "security") {
-        if positionals.len() < 2 {
-            return Result.Err(str_util.make_string("missing required argument '<MODEL>' for 'security'"));
-        }
-        Command.Security {
-            target_model: str_util.clone_string(&positionals[1]),
-            scope_mod,
-            only_local,
-        }
-    } else if str_eq(sub, "actions") {
-        if positionals.len() < 2 {
-            return Result.Err(str_util.make_string("missing required argument '<MODEL>' for 'actions'"));
-        }
-        Command.Actions {
-            target_model: str_util.clone_string(&positionals[1]),
-            scope_mod,
-            only_local,
-        }
-    } else if str_eq(sub, "verify-views") {
-        if positionals.len() < 2 {
-            return Result.Err(str_util.make_string("missing required argument '<MODULE>' for 'verify-views'"));
-        }
-        Command.VerifyViews {
-            target_mod: str_util.clone_string(&positionals[1]),
-        }
-    } else if str_eq(sub, "owl") {
-        Command.Owl {
-            scope_mod,
-            bundle,
-            symbol,
-            only_local,
-            all: all_flag,
-        }
-    } else if str_eq(sub, "routes") {
-        Command.Routes {
-            scope_mod,
-            path_filter,
-            only_local,
-            all: all_flag,
-        }
-    } else if str_eq(sub, "automations") {
-        Command.Automations {
-            model_filter,
-            scope_mod,
-            only_local,
-            all: all_flag,
-        }
-    } else if str_eq(sub, "check-compat") {
-        if positionals.len() < 2 {
-            return Result.Err(str_util.make_string("missing required argument '<MODULE>' for 'check-compat'"));
-        }
-        let tgt = match target_series {
-            Option.Some(t) => t,
-            Option.None => str_util.make_string("20.0"),
-        };
-        Command.CheckCompat {
-            target_mod: str_util.clone_string(&positionals[1]),
-            target_series: tgt,
-        }
-    } else if str_eq(sub, "config") {
-        Command.Config {
-            scope_mod,
-            key_filter,
-            only_local,
-            all: all_flag,
-        }
-    } else if str_eq(sub, "init-odools") {
-        Command.InitOdools
-    } else {
-        let mut msg = str_util.make_string("unrecognized subcommand '");
-        msg.push_str(sub);
-        msg.push('\'');
-        return Result.Err(msg);
-    };
-
-    Result.Ok(Cli {
-        root,
-        config,
-        addons_path,
-        odoo_src,
-        format,
-        command,
-    })
-}
-
-fn resolve_inventory_only_local(
-    g: &graph.ModuleGraph,
-    scope_mod: &Option<String>,
-    only_local: bool,
-    all: bool,
-) -> bool {
-    if all {
-        false
-    } else if only_local {
+priv fn write_line(s: str) needs { std.sys.Stdio } {
+    let _ = try {
+        std.sys.Stdio.write_out("$s\n")?
         true
-    } else {
-        match scope_mod {
-            &Option.Some(_) => false,
-            &Option.None => graph.has_local_modules(g),
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            if !(kind is .BrokenPipe) { std.sys.Stdio.eprintln("io error writing stdout") }
+            false
         }
     }
 }
 
-fn execute(cli: &Cli) -> i32 / {effects.ReadOnlyAudit} {
-    match &cli.command {
-        &Command.Help => {
-            print_help();
-            return 0;
+priv fn print_help() needs { std.sys.Stdio } {
+    write_line("Fast, static, read-only CLI for inspecting Odoo 16-20 codebases (AnomalyCo Blood edition)\n\nUsage: odoo-inspect [OPTIONS] <COMMAND>\n\nCommands:\n  env               Detect Odoo version, edition, addons_path, Doodba remaps, and discrepancies\n  deps <MODULE>     Show transitive depends, auto_install bridges, and reverse dependents\n  model <MODEL>     Inspect an Odoo model across its inheritance chain\n  xml <XMLID>       Trace full view/QWeb template inheritance tree\n  verify <MODULE>   Run verify-refs + verify-views (and optional check-compat) in one CI gate\n  verify-refs <MOD> Verify ref, inherit_id, t-call, model, and ACL CSV references in a module\n  verify-views <M>  Verify view <field> and simple <xpath>/position= targets against depends closure\n  field <M.F>       Trace a field's overrides, reactive decorators, and view usages\n  method <M.M>      Trace a method's topological override chain and super() calls\n  views <MODEL>     List all views for a model grouped by view type with inheritance trees\n  security <MODEL>  Show ACL rows, ir.rule record rules, and field groups= for a model\n  actions <MODEL>   Show menus, window/server/client actions, and reports for a model\n  owl               Inspect asset bundles, OWL components, registries, patches, and QWeb templates\n  routes            Inventory HTTP/JSON-RPC controller routes, security flags, and collisions\n  automations       Inventory ir.cron, mail.template, base.automation, and TransientModel wizards\n  check-compat <M>  Check module compatibility against a target Odoo series\n  config            Inventory ir.config_parameter XML records, settings fields, and param calls\n  init-odools       Print a ready-to-use odools.toml configuration resolved from the workspace\n\nOptions:\n      --root <ROOT>               Target workspace or addon directory [default: .]\n      --config <CONFIG>           Explicit odoo.conf path\n      --addons-path <PATH>        Explicit addons_path entry (repeatable)\n      --odoo-src <ODOO_SRC>       Explicit Odoo core source directory\n      --format <FORMAT>           Output format: json-compact, json, text, sarif [default: json-compact]\n  -j, --jobs <N>                  Worker threads (accepted for CLI compatibility)\n  -h, --help                      Print help\n  -V, --version                   Print version")
+}
+
+priv fn parse_format(val: str) -> OutputFormat fails { odoo_inspect.util.AppError } {
+    if val == "json-compact" { .JsonCompact }
+    else if val == "json" { .Json }
+    else if val == "text" { .Text }
+    else if val == "sarif" { .Sarif }
+    else { fail odoo_inspect.util.err("invalid value '$val' for '--format <FORMAT>'") }
+}
+
+priv fn parse_sections(val: str, mut out: Vec<odoo_inspect.model_cmd.ModelSection>) fails { odoo_inspect.util.AppError } {
+    for p in odoo_inspect.util.split_byte(val, ',') {
+        let s = p.trim()
+        if s == "fields" { out.push(.Fields) }
+        else if s == "methods" { out.push(.Methods) }
+        else if s == "constraints" { out.push(.Constraints) }
+        else if s == "acls" { out.push(.Acls) }
+        else { fail odoo_inspect.util.err("invalid value '$s' for '--section'") }
+    }
+}
+
+priv fn parse_cli(args: Vec<str>) -> Cli fails { odoo_inspect.util.AppError } {
+    let root: str = "."
+    let config: Option<str> = .None
+    let addons_path: Vec<str> = []
+    let odoo_src: Option<str> = .None
+    let format: OutputFormat = .JsonCompact
+    let with_universe = false
+    let scope_mod: Option<str> = .None
+    let limit: u64 = 50
+    let include_tests = false
+    let only_local = false
+    let sections: Vec<odoo_inspect.model_cmd.ModelSection> = []
+    let summary = false
+    let all_flag = false
+    let bundle: Option<str> = .None
+    let symbol: Option<str> = .None
+    let path_filter: Option<str> = .None
+    let model_filter: Option<str> = .None
+    let key_filter: Option<str> = .None
+    let target_series: Option<str> = .None
+    let positionals: Vec<str> = []
+
+    let i: u64 = 0
+    let n = args.len()
+    while i < n {
+        let arg = args[i]
+        if arg == "-h" || arg == "--help" {
+            return Cli { root, config, addons_path, odoo_src, format, command: .Help }
+        } else if arg == "-V" || arg == "--version" {
+            return Cli { root, config, addons_path, odoo_src, format, command: .Version }
+        } else if arg == "--root" {
+            if i + 1 >= n { fail odoo_inspect.util.err("missing value for '--root'") }
+            i += 1; root = args[i].clone()
+        } else if arg.starts_with("--root=") {
+            root = arg[7..arg.len()].clone()
+        } else if arg == "--config" {
+            if i + 1 >= n { fail odoo_inspect.util.err("missing value for '--config'") }
+            i += 1; config = .Some(args[i].clone())
+        } else if arg.starts_with("--config=") {
+            config = .Some(arg[9..arg.len()].clone())
+        } else if arg == "--addons-path" {
+            if i + 1 >= n { fail odoo_inspect.util.err("missing value for '--addons-path'") }
+            i += 1; addons_path.push(args[i].clone())
+        } else if arg.starts_with("--addons-path=") {
+            addons_path.push(arg[14..arg.len()].clone())
+        } else if arg == "--odoo-src" {
+            if i + 1 >= n { fail odoo_inspect.util.err("missing value for '--odoo-src'") }
+            i += 1; odoo_src = .Some(args[i].clone())
+        } else if arg.starts_with("--odoo-src=") {
+            odoo_src = .Some(arg[11..arg.len()].clone())
+        } else if arg == "--format" {
+            if i + 1 >= n { fail odoo_inspect.util.err("missing value for '--format'") }
+            i += 1; format = parse_format(args[i])?
+        } else if arg.starts_with("--format=") {
+            format = parse_format(arg[9..arg.len()])?
+        } else if arg == "-j" || arg == "--jobs" {
+            if i + 1 >= n { fail odoo_inspect.util.err("missing value for '--jobs'") }
+            i += 1
+        } else if arg.starts_with("--jobs=") {
+            // accepted
+        } else if arg == "--with-universe" {
+            with_universe = true
+        } else if arg == "--module" {
+            if i + 1 >= n { fail odoo_inspect.util.err("missing value for '--module'") }
+            i += 1; scope_mod = .Some(args[i].clone())
+        } else if arg.starts_with("--module=") {
+            scope_mod = .Some(arg[9..arg.len()].clone())
+        } else if arg == "--limit" {
+            if i + 1 >= n { fail odoo_inspect.util.err("missing value for '--limit'") }
+            i += 1
+            limit = match odoo_inspect.util.parse_u64_opt(args[i]) {
+                .Some(v) => v,
+                .None => fail odoo_inspect.util.err("invalid integer for '--limit'"),
+            }
+        } else if arg.starts_with("--limit=") {
+            limit = match odoo_inspect.util.parse_u64_opt(arg[8..arg.len()]) {
+                .Some(v) => v,
+                .None => fail odoo_inspect.util.err("invalid integer for '--limit'"),
+            }
+        } else if arg == "--include-tests" {
+            include_tests = true
+        } else if arg == "--only-local" {
+            only_local = true
+        } else if arg == "--all" {
+            all_flag = true
+        } else if arg == "--summary" {
+            summary = true
+        } else if arg == "--section" {
+            if i + 1 >= n { fail odoo_inspect.util.err("missing value for '--section'") }
+            i += 1; parse_sections(args[i], mut sections)?
+        } else if arg.starts_with("--section=") {
+            parse_sections(arg[10..arg.len()], mut sections)?
+        } else if arg == "--bundle" {
+            if i + 1 >= n { fail odoo_inspect.util.err("missing value for '--bundle'") }
+            i += 1; bundle = .Some(args[i].clone())
+        } else if arg.starts_with("--bundle=") {
+            bundle = .Some(arg[9..arg.len()].clone())
+        } else if arg == "--symbol" {
+            if i + 1 >= n { fail odoo_inspect.util.err("missing value for '--symbol'") }
+            i += 1; symbol = .Some(args[i].clone())
+        } else if arg.starts_with("--symbol=") {
+            symbol = .Some(arg[9..arg.len()].clone())
+        } else if arg == "--path" {
+            if i + 1 >= n { fail odoo_inspect.util.err("missing value for '--path'") }
+            i += 1; path_filter = .Some(args[i].clone())
+        } else if arg.starts_with("--path=") {
+            path_filter = .Some(arg[7..arg.len()].clone())
+        } else if arg == "--model" {
+            if i + 1 >= n { fail odoo_inspect.util.err("missing value for '--model'") }
+            i += 1; model_filter = .Some(args[i].clone())
+        } else if arg.starts_with("--model=") {
+            model_filter = .Some(arg[8..arg.len()].clone())
+        } else if arg == "--key" {
+            if i + 1 >= n { fail odoo_inspect.util.err("missing value for '--key'") }
+            i += 1; key_filter = .Some(args[i].clone())
+        } else if arg.starts_with("--key=") {
+            key_filter = .Some(arg[6..arg.len()].clone())
+        } else if arg == "--target" {
+            if i + 1 >= n { fail odoo_inspect.util.err("missing value for '--target'") }
+            i += 1; target_series = .Some(args[i].clone())
+        } else if arg.starts_with("--target=") {
+            target_series = .Some(arg[9..arg.len()].clone())
+        } else if arg.starts_with("-") {
+            fail odoo_inspect.util.err("unexpected argument '$arg'")
+        } else {
+            positionals.push(arg.clone())
         }
-        &Command.Version => {
-            println_str("odoo-inspect 0.6.1-blood");
-            return 0;
-        }
-        _ => {}
+        i += 1
     }
 
-    let supports_sarif = match &cli.command {
-        &Command.Verify { .. } => true,
-        &Command.VerifyRefs { .. } => true,
-        &Command.VerifyViews { .. } => true,
-        &Command.CheckCompat { .. } => true,
-        _ => false,
-    };
-    match &cli.format {
-        &OutputFormat.Sarif => {
-            if !supports_sarif {
-                eprintln_str("error: --format sarif is only supported for verify, verify-refs, verify-views, and check-compat");
-                return 2;
-            }
-        }
-        _ => {}
+    if positionals.is_empty() {
+        fail odoo_inspect.util.err("missing subcommand (try 'env', 'deps <module>', or '--help')")
     }
 
-    let opts = workspace.WorkspaceOptions {
-        root: str_util.clone_string(&cli.root),
-        config: str_util.clone_opt_string(&cli.config),
-        addons_path: str_util.clone_vec_string(&cli.addons_path),
-        odoo_src: str_util.clone_opt_string(&cli.odoo_src),
-    };
+    let sub = positionals[0]
+    let command: Command = if sub == "help" {
+        .Help
+    } else if sub == "env" {
+        if positionals.len() > 1 { fail odoo_inspect.util.err("unexpected argument for 'env'") }
+        .Env
+    } else if sub == "deps" {
+        if positionals.len() < 2 { fail odoo_inspect.util.err("missing required argument '<MODULE>' for 'deps'") }
+        .Deps { target_mod: positionals[1].clone(), with_universe }
+    } else if sub == "model" {
+        if positionals.len() < 2 { fail odoo_inspect.util.err("missing required argument '<MODEL>' for 'model'") }
+        .Model { target_model: positionals[1].clone(), scope_mod, limit, include_tests, only_local, sections, summary }
+    } else if sub == "xml" {
+        if positionals.len() < 2 { fail odoo_inspect.util.err("missing required argument '<XMLID>' for 'xml'") }
+        .Xml { xmlid: positionals[1].clone(), scope_mod }
+    } else if sub == "views" {
+        if positionals.len() < 2 { fail odoo_inspect.util.err("missing required argument '<MODEL>' for 'views'") }
+        .Views { target_model: positionals[1].clone(), scope_mod, only_local }
+    } else if sub == "verify" {
+        if positionals.len() < 2 { fail odoo_inspect.util.err("missing required argument '<MODULE>' for 'verify'") }
+        .Verify { target_mod: positionals[1].clone(), target_series }
+    } else if sub == "verify-refs" {
+        if positionals.len() < 2 { fail odoo_inspect.util.err("missing required argument '<MODULE>' for 'verify-refs'") }
+        .VerifyRefs { target_mod: positionals[1].clone() }
+    } else if sub == "verify-views" {
+        if positionals.len() < 2 { fail odoo_inspect.util.err("missing required argument '<MODULE>' for 'verify-views'") }
+        .VerifyViews { target_mod: positionals[1].clone() }
+    } else if sub == "field" {
+        if positionals.len() < 2 { fail odoo_inspect.util.err("missing required argument '<TARGET>' for 'field'") }
+        .Field { target: positionals[1].clone(), scope_mod, only_local }
+    } else if sub == "method" {
+        if positionals.len() < 2 { fail odoo_inspect.util.err("missing required argument '<TARGET>' for 'method'") }
+        .Method { target: positionals[1].clone(), scope_mod, only_local }
+    } else if sub == "security" {
+        if positionals.len() < 2 { fail odoo_inspect.util.err("missing required argument '<MODEL>' for 'security'") }
+        .Security { target_model: positionals[1].clone(), scope_mod, only_local }
+    } else if sub == "actions" {
+        if positionals.len() < 2 { fail odoo_inspect.util.err("missing required argument '<MODEL>' for 'actions'") }
+        .Actions { target_model: positionals[1].clone(), scope_mod, only_local }
+    } else if sub == "owl" {
+        .Owl { scope_mod, bundle, symbol, only_local, all: all_flag }
+    } else if sub == "routes" {
+        .Routes { scope_mod, path_filter, only_local, all: all_flag }
+    } else if sub == "automations" {
+        .Automations { model_filter, scope_mod, only_local, all: all_flag }
+    } else if sub == "check-compat" {
+        if positionals.len() < 2 { fail odoo_inspect.util.err("missing required argument '<MODULE>' for 'check-compat'") }
+        let tgt = target_series ?? "20.0"
+        .CheckCompat { target_mod: positionals[1].clone(), target_series: tgt }
+    } else if sub == "config" {
+        .Config { scope_mod, key_filter, only_local, all: all_flag }
+    } else if sub == "init-odools" {
+        .InitOdools
+    } else {
+        fail odoo_inspect.util.err("unrecognized subcommand '$sub'")
+    }
 
-    let ws = match workspace.resolve_workspace(&opts) {
-        Result.Ok(w) => w,
-        Result.Err(err) => {
-            let mut msg = str_util.make_string("error: ");
-            msg.push_str(err.as_str());
-            eprintln_str(msg.as_str());
-            return 2;
-        }
-    };
+    Cli { root, config, addons_path, odoo_src, format, command }
+}
 
-    match &cli.command {
-        &Command.Env => {
-            let report = env_cmd.build_env_report(&ws);
-            let output = match &cli.format {
-                &OutputFormat.Json => env_cmd.render_env_json(&report, true),
-                &OutputFormat.JsonCompact => env_cmd.render_env_json(&report, false),
-                &OutputFormat.Text => env_cmd.render_env_text(&report),
-                &OutputFormat.Sarif => String.new(),
-            };
-            println_str(output.as_str());
-            0
-        }
-        &Command.Deps { ref target_mod, with_universe } => {
-            let g = graph.build_graph(&ws);
-            match graph.deps_report(&g, target_mod.as_str()) {
-                Result.Ok(report) => {
-                    let output = match &cli.format {
-                        &OutputFormat.Json => graph.render_deps_json(&report, with_universe, true),
-                        &OutputFormat.JsonCompact => graph.render_deps_json(&report, with_universe, false),
-                        &OutputFormat.Text => graph.render_deps_text(&report),
-                        &OutputFormat.Sarif => String.new(),
-                    };
-                    println_str(output.as_str());
-                    0
-                }
-                Result.Err(err) => {
-                    let mut msg = str_util.make_string("error: ");
-                    msg.push_str(err.as_str());
-                    eprintln_str(msg.as_str());
-                    2
-                }
+priv fn resolve_inv_local(g: odoo_inspect.graph.ModuleGraph, scope_mod: Option<str>, only_local: bool, all: bool) -> bool {
+    if all { false }
+    else if only_local { true }
+    else { scope_mod.is_none() && odoo_inspect.graph.has_local_modules(g) }
+}
+
+priv fn run_cli(cli: Cli) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Process } fails { odoo_inspect.util.AppError } {
+    if cli.command is .Help { print_help(); return 0 }
+    if cli.command is .Version { write_line("odoo-inspect 0.6.1-blood"); return 0 }
+
+    let supports_sarif = cli.command is .Verify { .. } | .VerifyRefs { .. } | .VerifyViews { .. } | .CheckCompat { .. }
+    if cli.format is .Sarif && !supports_sarif {
+        fail odoo_inspect.util.err("--format sarif is only supported for verify, verify-refs, verify-views, and check-compat")
+    }
+
+    let ws = odoo_inspect.workspace.resolve_workspace(odoo_inspect.workspace.WorkspaceOptions {
+        root: cli.root.clone(),
+        config: cli.config.clone(),
+        addons_path: cli.addons_path.clone(),
+        odoo_src: cli.odoo_src.clone(),
+    })?
+
+    match cli.command {
+        .Env => {
+            let r = odoo_inspect.env_cmd.build_env_report(ws)
+            let out = match cli.format {
+                .Json => odoo_inspect.env_cmd.render_env_json(r, true),
+                .JsonCompact => odoo_inspect.env_cmd.render_env_json(r, false),
+                .Text => odoo_inspect.env_cmd.render_env_text(r),
+                .Sarif => "",
             }
-        }
-        &Command.Model {
-            ref target_model,
-            ref scope_mod,
-            limit,
-            include_tests,
-            only_local,
-            ref sections,
-            summary,
-        } => {
-            let g = graph.build_graph(&ws);
-            let q = model_cmd.ModelQuery {
-                model: str_util.clone_string(target_model),
-                scope_module: str_util.clone_opt_string(scope_mod),
+            write_line(out); 0
+        },
+        .Deps { target_mod, with_universe } => {
+            let g = odoo_inspect.graph.build_graph(ws)
+            let r = odoo_inspect.graph.deps_report(g, target_mod)?
+            let out = match cli.format {
+                .Json => odoo_inspect.graph.render_deps_json(r, with_universe, true),
+                .JsonCompact => odoo_inspect.graph.render_deps_json(r, with_universe, false),
+                .Text => odoo_inspect.graph.render_deps_text(r),
+                .Sarif => "",
+            }
+            write_line(out); 0
+        },
+        .Model { target_model, scope_mod, limit, include_tests, only_local, sections, summary } => {
+            let g = odoo_inspect.graph.build_graph(ws)
+            let q = odoo_inspect.model_cmd.ModelQuery {
+                model: target_model.clone(),
+                scope_module: scope_mod.clone(),
                 limit,
                 include_tests,
                 only_local,
-            };
-            match model_cmd.inspect_model(&g, &q) {
-                Result.Ok(mut report) => {
-                    model_cmd.apply_model_filter(&mut report, sections, summary);
-                    let output = match &cli.format {
-                        &OutputFormat.Json => model_cmd.render_model_json(&report, true),
-                        &OutputFormat.JsonCompact => model_cmd.render_model_json(&report, false),
-                        &OutputFormat.Text => model_cmd.render_model_text(&report),
-                        &OutputFormat.Sarif => String.new(),
-                    };
-                    println_str(output.as_str());
-                    0
-                }
-                Result.Err(err) => {
-                    let mut msg = str_util.make_string("error: ");
-                    msg.push_str(err.as_str());
-                    eprintln_str(msg.as_str());
-                    2
-                }
             }
-        }
-        &Command.Xml { ref xmlid, ref scope_mod } => {
-            let g = graph.build_graph(&ws);
-            match xml_index.inspect_xml_chain(&g, xmlid.as_str(), scope_mod) {
-                Result.Ok(report) => {
-                    let output = match &cli.format {
-                        &OutputFormat.Json => xml_index.render_xml_json(&report, true),
-                        &OutputFormat.JsonCompact => xml_index.render_xml_json(&report, false),
-                        &OutputFormat.Text => xml_index.render_xml_text(&report),
-                        &OutputFormat.Sarif => String.new(),
-                    };
-                    println_str(output.as_str());
-                    if report.found { 0 } else { 1 }
-                }
-                Result.Err(err) => {
-                    let mut msg = str_util.make_string("error: ");
-                    msg.push_str(err.as_str());
-                    eprintln_str(msg.as_str());
-                    2
-                }
+            let r = odoo_inspect.model_cmd.inspect_model(g, q)?
+            odoo_inspect.model_cmd.apply_model_filter(mut r, sections, summary)
+            let out = match cli.format {
+                .Json => odoo_inspect.model_cmd.render_model_json(r, true),
+                .JsonCompact => odoo_inspect.model_cmd.render_model_json(r, false),
+                .Text => odoo_inspect.model_cmd.render_model_text(r),
+                .Sarif => "",
             }
-        }
-        &Command.Views { ref target_model, ref scope_mod, only_local } => {
-            let g = graph.build_graph(&ws);
-            match xml_index.inspect_model_views(&g, target_model.as_str(), scope_mod, only_local) {
-                Result.Ok(report) => {
-                    let output = match &cli.format {
-                        &OutputFormat.Json => xml_index.render_views_json(&report, true),
-                        &OutputFormat.JsonCompact => xml_index.render_views_json(&report, false),
-                        &OutputFormat.Text => xml_index.render_views_text(&report),
-                        &OutputFormat.Sarif => String.new(),
-                    };
-                    println_str(output.as_str());
-                    0
-                }
-                Result.Err(err) => {
-                    let mut msg = str_util.make_string("error: ");
-                    msg.push_str(err.as_str());
-                    eprintln_str(msg.as_str());
-                    2
-                }
+            write_line(out); 0
+        },
+        .Xml { xmlid, scope_mod } => {
+            let g = odoo_inspect.graph.build_graph(ws)
+            let r = odoo_inspect.xml_index.inspect_xml_chain(g, xmlid, scope_mod)?
+            let found = r.found
+            let out = match cli.format {
+                .Json => odoo_inspect.xml_index.render_xml_json(r, true),
+                .JsonCompact => odoo_inspect.xml_index.render_xml_json(r, false),
+                .Text => odoo_inspect.xml_index.render_xml_text(r),
+                .Sarif => "",
             }
-        }
-        &Command.Verify { ref target_mod, ref target_series } => {
-            let g = graph.build_graph(&ws);
-            match verify_cmd.run_verify(&g, target_mod.as_str(), target_series) {
-                Result.Ok(report) => {
-                    let output = match &cli.format {
-                        &OutputFormat.Json => verify_cmd.render_verify_json(&report, true),
-                        &OutputFormat.JsonCompact => verify_cmd.render_verify_json(&report, false),
-                        &OutputFormat.Text => verify_cmd.render_verify_text(&report),
-                        &OutputFormat.Sarif => verify_cmd.render_verify_sarif(&report),
-                    };
-                    println_str(output.as_str());
-                    if report.ok { 0 } else { 1 }
-                }
-                Result.Err(err) => {
-                    let mut msg = str_util.make_string("error: ");
-                    msg.push_str(err.as_str());
-                    eprintln_str(msg.as_str());
-                    2
-                }
+            write_line(out)
+            if found { 0 } else { 1 }
+        },
+        .Views { target_model, scope_mod, only_local } => {
+            let g = odoo_inspect.graph.build_graph(ws)
+            let r = odoo_inspect.xml_index.inspect_model_views(g, target_model, scope_mod, only_local)?
+            let out = match cli.format {
+                .Json => odoo_inspect.xml_index.render_views_json(r, true),
+                .JsonCompact => odoo_inspect.xml_index.render_views_json(r, false),
+                .Text => odoo_inspect.xml_index.render_views_text(r),
+                .Sarif => "",
             }
-        }
-        &Command.VerifyRefs { ref target_mod } => {
-            let g = graph.build_graph(&ws);
-            match xml_index.verify_refs(&g, target_mod.as_str()) {
-                Result.Ok(report) => {
-                    let output = match &cli.format {
-                        &OutputFormat.Json => xml_index.render_verify_refs_json(&report, true),
-                        &OutputFormat.JsonCompact => xml_index.render_verify_refs_json(&report, false),
-                        &OutputFormat.Text => xml_index.render_verify_refs_text(&report),
-                        &OutputFormat.Sarif => verify_cmd.render_verify_refs_sarif(&report),
-                    };
-                    println_str(output.as_str());
-                    if report.ok { 0 } else { 1 }
-                }
-                Result.Err(err) => {
-                    let mut msg = str_util.make_string("error: ");
-                    msg.push_str(err.as_str());
-                    eprintln_str(msg.as_str());
-                    2
-                }
+            write_line(out); 0
+        },
+        .Verify { target_mod, target_series } => {
+            let g = odoo_inspect.graph.build_graph(ws)
+            let r = odoo_inspect.verify_cmd.run_verify(g, target_mod, target_series)?
+            let ok = r.ok
+            let out = match cli.format {
+                .Json => odoo_inspect.verify_cmd.render_verify_json(r, true),
+                .JsonCompact => odoo_inspect.verify_cmd.render_verify_json(r, false),
+                .Text => odoo_inspect.verify_cmd.render_verify_text(r),
+                .Sarif => odoo_inspect.verify_cmd.render_verify_sarif(r),
             }
-        }
-        &Command.Field { ref target, ref scope_mod, only_local } => {
-            let g = graph.build_graph(&ws);
-            match symbol_cmd.inspect_field(&g, target.as_str(), scope_mod, only_local) {
-                Result.Ok(report) => {
-                    let output = match &cli.format {
-                        &OutputFormat.Json => symbol_cmd.render_field_json(&report, true),
-                        &OutputFormat.JsonCompact => symbol_cmd.render_field_json(&report, false),
-                        &OutputFormat.Text => symbol_cmd.render_field_text(&report),
-                        &OutputFormat.Sarif => String.new(),
-                    };
-                    println_str(output.as_str());
-                    0
-                }
-                Result.Err(err) => {
-                    let mut msg = str_util.make_string("error: ");
-                    msg.push_str(err.as_str());
-                    eprintln_str(msg.as_str());
-                    2
-                }
+            write_line(out)
+            if ok { 0 } else { 1 }
+        },
+        .VerifyRefs { target_mod } => {
+            let g = odoo_inspect.graph.build_graph(ws)
+            let r = odoo_inspect.xml_index.verify_refs(g, target_mod)?
+            let ok = r.ok
+            let out = match cli.format {
+                .Json => odoo_inspect.xml_index.render_verify_refs_json(r, true),
+                .JsonCompact => odoo_inspect.xml_index.render_verify_refs_json(r, false),
+                .Text => odoo_inspect.xml_index.render_verify_refs_text(r),
+                .Sarif => odoo_inspect.verify_cmd.render_verify_refs_sarif(r),
             }
-        }
-        &Command.Method { ref target, ref scope_mod, only_local } => {
-            let g = graph.build_graph(&ws);
-            match symbol_cmd.inspect_method(&g, target.as_str(), scope_mod, only_local) {
-                Result.Ok(report) => {
-                    let output = match &cli.format {
-                        &OutputFormat.Json => symbol_cmd.render_method_json(&report, true),
-                        &OutputFormat.JsonCompact => symbol_cmd.render_method_json(&report, false),
-                        &OutputFormat.Text => symbol_cmd.render_method_text(&report),
-                        &OutputFormat.Sarif => String.new(),
-                    };
-                    println_str(output.as_str());
-                    0
-                }
-                Result.Err(err) => {
-                    let mut msg = str_util.make_string("error: ");
-                    msg.push_str(err.as_str());
-                    eprintln_str(msg.as_str());
-                    2
-                }
+            write_line(out)
+            if ok { 0 } else { 1 }
+        },
+        .VerifyViews { target_mod } => {
+            let g = odoo_inspect.graph.build_graph(ws)
+            let r = odoo_inspect.verify_views_cmd.verify_views(g, target_mod)?
+            let ok = r.ok
+            let out = match cli.format {
+                .Json => odoo_inspect.verify_views_cmd.render_verify_views_json(r, true),
+                .JsonCompact => odoo_inspect.verify_views_cmd.render_verify_views_json(r, false),
+                .Text => odoo_inspect.verify_views_cmd.render_verify_views_text(r),
+                .Sarif => odoo_inspect.verify_cmd.render_verify_views_sarif(r),
             }
-        }
-        &Command.Security { ref target_model, ref scope_mod, only_local } => {
-            let g = graph.build_graph(&ws);
-            match security_cmd.inspect_security(&g, target_model.as_str(), scope_mod, only_local) {
-                Result.Ok(report) => {
-                    let output = match &cli.format {
-                        &OutputFormat.Json => security_cmd.render_security_json(&report, true),
-                        &OutputFormat.JsonCompact => security_cmd.render_security_json(&report, false),
-                        &OutputFormat.Text => security_cmd.render_security_text(&report),
-                        &OutputFormat.Sarif => String.new(),
-                    };
-                    println_str(output.as_str());
-                    0
-                }
-                Result.Err(err) => {
-                    let mut msg = str_util.make_string("error: ");
-                    msg.push_str(err.as_str());
-                    eprintln_str(msg.as_str());
-                    2
-                }
+            write_line(out)
+            if ok { 0 } else { 1 }
+        },
+        .Field { target, scope_mod, only_local } => {
+            let g = odoo_inspect.graph.build_graph(ws)
+            let r = odoo_inspect.symbol_cmd.inspect_field(g, target, scope_mod, only_local)?
+            let out = match cli.format {
+                .Json => odoo_inspect.symbol_cmd.render_field_json(r, true),
+                .JsonCompact => odoo_inspect.symbol_cmd.render_field_json(r, false),
+                .Text => odoo_inspect.symbol_cmd.render_field_text(r),
+                .Sarif => "",
             }
-        }
-        &Command.Actions { ref target_model, ref scope_mod, only_local } => {
-            let g = graph.build_graph(&ws);
-            match actions_cmd.inspect_actions(&g, target_model.as_str(), scope_mod, only_local) {
-                Result.Ok(report) => {
-                    let output = match &cli.format {
-                        &OutputFormat.Json => actions_cmd.render_actions_json(&report, true),
-                        &OutputFormat.JsonCompact => actions_cmd.render_actions_json(&report, false),
-                        &OutputFormat.Text => actions_cmd.render_actions_text(&report),
-                        &OutputFormat.Sarif => String.new(),
-                    };
-                    println_str(output.as_str());
-                    0
-                }
-                Result.Err(err) => {
-                    let mut msg = str_util.make_string("error: ");
-                    msg.push_str(err.as_str());
-                    eprintln_str(msg.as_str());
-                    2
-                }
+            write_line(out); 0
+        },
+        .Method { target, scope_mod, only_local } => {
+            let g = odoo_inspect.graph.build_graph(ws)
+            let r = odoo_inspect.symbol_cmd.inspect_method(g, target, scope_mod, only_local)?
+            let out = match cli.format {
+                .Json => odoo_inspect.symbol_cmd.render_method_json(r, true),
+                .JsonCompact => odoo_inspect.symbol_cmd.render_method_json(r, false),
+                .Text => odoo_inspect.symbol_cmd.render_method_text(r),
+                .Sarif => "",
             }
-        }
-        &Command.VerifyViews { ref target_mod } => {
-            let g = graph.build_graph(&ws);
-            match verify_views_cmd.verify_views(&g, target_mod.as_str()) {
-                Result.Ok(report) => {
-                    let output = match &cli.format {
-                        &OutputFormat.Json => verify_views_cmd.render_verify_views_json(&report, true),
-                        &OutputFormat.JsonCompact => verify_views_cmd.render_verify_views_json(&report, false),
-                        &OutputFormat.Text => verify_views_cmd.render_verify_views_text(&report),
-                        &OutputFormat.Sarif => verify_cmd.render_verify_views_sarif(&report),
-                    };
-                    println_str(output.as_str());
-                    if report.ok { 0 } else { 1 }
-                }
-                Result.Err(err) => {
-                    let mut msg = str_util.make_string("error: ");
-                    msg.push_str(err.as_str());
-                    eprintln_str(msg.as_str());
-                    2
-                }
+            write_line(out); 0
+        },
+        .Security { target_model, scope_mod, only_local } => {
+            let g = odoo_inspect.graph.build_graph(ws)
+            let r = odoo_inspect.security_cmd.inspect_security(g, target_model, scope_mod, only_local)?
+            let out = match cli.format {
+                .Json => odoo_inspect.security_cmd.render_security_json(r, true),
+                .JsonCompact => odoo_inspect.security_cmd.render_security_json(r, false),
+                .Text => odoo_inspect.security_cmd.render_security_text(r),
+                .Sarif => "",
             }
-        }
-        &Command.Owl { ref scope_mod, ref bundle, ref symbol, only_local, all } => {
-            let g = graph.build_graph(&ws);
-            let eff_local = resolve_inventory_only_local(&g, scope_mod, only_local, all);
-            let q = owl_cmd.OwlQuery {
-                scope_module: str_util.clone_opt_string(scope_mod),
-                bundle: str_util.clone_opt_string(bundle),
-                symbol: str_util.clone_opt_string(symbol),
-                only_local: eff_local,
-            };
-            match owl_cmd.inspect_owl(&g, &q) {
-                Result.Ok(report) => {
-                    let output = match &cli.format {
-                        &OutputFormat.Json => owl_cmd.render_owl_json(&report, true),
-                        &OutputFormat.JsonCompact => owl_cmd.render_owl_json(&report, false),
-                        &OutputFormat.Text => owl_cmd.render_owl_text(&report),
-                        &OutputFormat.Sarif => String.new(),
-                    };
-                    println_str(output.as_str());
-                    0
-                }
-                Result.Err(err) => {
-                    let mut msg = str_util.make_string("error: ");
-                    msg.push_str(err.as_str());
-                    eprintln_str(msg.as_str());
-                    2
-                }
+            write_line(out); 0
+        },
+        .Actions { target_model, scope_mod, only_local } => {
+            let g = odoo_inspect.graph.build_graph(ws)
+            let r = odoo_inspect.actions_cmd.inspect_actions(g, target_model, scope_mod, only_local)?
+            let out = match cli.format {
+                .Json => odoo_inspect.actions_cmd.render_actions_json(r, true),
+                .JsonCompact => odoo_inspect.actions_cmd.render_actions_json(r, false),
+                .Text => odoo_inspect.actions_cmd.render_actions_text(r),
+                .Sarif => "",
             }
-        }
-        &Command.Routes { ref scope_mod, ref path_filter, only_local, all } => {
-            let g = graph.build_graph(&ws);
-            let eff_local = resolve_inventory_only_local(&g, scope_mod, only_local, all);
-            let q = routes_cmd.RoutesQuery {
-                scope_module: str_util.clone_opt_string(scope_mod),
-                path_prefix: str_util.clone_opt_string(path_filter),
-                only_local: eff_local,
-            };
-            match routes_cmd.inspect_routes(&g, &q) {
-                Result.Ok(report) => {
-                    let output = match &cli.format {
-                        &OutputFormat.Json => routes_cmd.render_routes_json(&report, true),
-                        &OutputFormat.JsonCompact => routes_cmd.render_routes_json(&report, false),
-                        &OutputFormat.Text => routes_cmd.render_routes_text(&report),
-                        &OutputFormat.Sarif => String.new(),
-                    };
-                    println_str(output.as_str());
-                    0
-                }
-                Result.Err(err) => {
-                    let mut msg = str_util.make_string("error: ");
-                    msg.push_str(err.as_str());
-                    eprintln_str(msg.as_str());
-                    2
-                }
+            write_line(out); 0
+        },
+        .Owl { scope_mod, bundle, symbol, only_local, all } => {
+            let g = odoo_inspect.graph.build_graph(ws)
+            let eff = resolve_inv_local(g, scope_mod, only_local, all)
+            let q = odoo_inspect.owl_cmd.OwlQuery {
+                scope_module: scope_mod.clone(),
+                bundle: bundle.clone(),
+                symbol: symbol.clone(),
+                only_local: eff,
             }
-        }
-        &Command.Automations { ref model_filter, ref scope_mod, only_local, all } => {
-            let g = graph.build_graph(&ws);
-            let eff_local = resolve_inventory_only_local(&g, scope_mod, only_local, all);
-            let q = automations_cmd.AutomationsQuery {
-                model: str_util.clone_opt_string(model_filter),
-                scope_module: str_util.clone_opt_string(scope_mod),
-                only_local: eff_local,
-            };
-            match automations_cmd.inspect_automations(&g, &q) {
-                Result.Ok(report) => {
-                    let output = match &cli.format {
-                        &OutputFormat.Json => automations_cmd.render_automations_json(&report, true),
-                        &OutputFormat.JsonCompact => automations_cmd.render_automations_json(&report, false),
-                        &OutputFormat.Text => automations_cmd.render_automations_text(&report),
-                        &OutputFormat.Sarif => String.new(),
-                    };
-                    println_str(output.as_str());
-                    0
-                }
-                Result.Err(err) => {
-                    let mut msg = str_util.make_string("error: ");
-                    msg.push_str(err.as_str());
-                    eprintln_str(msg.as_str());
-                    2
-                }
+            let r = odoo_inspect.owl_cmd.inspect_owl(g, q)?
+            let out = match cli.format {
+                .Json => odoo_inspect.owl_cmd.render_owl_json(r, true),
+                .JsonCompact => odoo_inspect.owl_cmd.render_owl_json(r, false),
+                .Text => odoo_inspect.owl_cmd.render_owl_text(r),
+                .Sarif => "",
             }
-        }
-        &Command.CheckCompat { ref target_mod, ref target_series } => {
-            let g = graph.build_graph(&ws);
-            match compat_cmd.check_compat(&g, target_mod.as_str(), target_series.as_str()) {
-                Result.Ok(report) => {
-                    let output = match &cli.format {
-                        &OutputFormat.Json => compat_cmd.render_compat_json(&report, true),
-                        &OutputFormat.JsonCompact => compat_cmd.render_compat_json(&report, false),
-                        &OutputFormat.Text => compat_cmd.render_compat_text(&report),
-                        &OutputFormat.Sarif => verify_cmd.render_compat_sarif(&report),
-                    };
-                    println_str(output.as_str());
-                    if report.ok { 0 } else { 1 }
-                }
-                Result.Err(err) => {
-                    let mut msg = str_util.make_string("error: ");
-                    msg.push_str(err.as_str());
-                    eprintln_str(msg.as_str());
-                    2
-                }
+            write_line(out); 0
+        },
+        .Routes { scope_mod, path_filter, only_local, all } => {
+            let g = odoo_inspect.graph.build_graph(ws)
+            let eff = resolve_inv_local(g, scope_mod, only_local, all)
+            let q = odoo_inspect.routes_cmd.RoutesQuery {
+                scope_module: scope_mod.clone(),
+                path_prefix: path_filter.clone(),
+                only_local: eff,
             }
-        }
-        &Command.Config { ref scope_mod, ref key_filter, only_local, all } => {
-            let g = graph.build_graph(&ws);
-            let eff_local = resolve_inventory_only_local(&g, scope_mod, only_local, all);
-            let q = config_cmd.ConfigQuery {
-                scope_module: str_util.clone_opt_string(scope_mod),
-                key_filter: str_util.clone_opt_string(key_filter),
-                only_local: eff_local,
-            };
-            match config_cmd.inspect_config(&g, &q) {
-                Result.Ok(report) => {
-                    let output = match &cli.format {
-                        &OutputFormat.Json => config_cmd.render_config_json(&report, true),
-                        &OutputFormat.JsonCompact => config_cmd.render_config_json(&report, false),
-                        &OutputFormat.Text => config_cmd.render_config_text(&report),
-                        &OutputFormat.Sarif => String.new(),
-                    };
-                    println_str(output.as_str());
-                    0
-                }
-                Result.Err(err) => {
-                    let mut msg = str_util.make_string("error: ");
-                    msg.push_str(err.as_str());
-                    eprintln_str(msg.as_str());
-                    2
-                }
+            let r = odoo_inspect.routes_cmd.inspect_routes(g, q)?
+            let out = match cli.format {
+                .Json => odoo_inspect.routes_cmd.render_routes_json(r, true),
+                .JsonCompact => odoo_inspect.routes_cmd.render_routes_json(r, false),
+                .Text => odoo_inspect.routes_cmd.render_routes_text(r),
+                .Sarif => "",
             }
-        }
-        &Command.InitOdools => {
-            let out = workspace.render_odools_toml(&ws);
-            println_str(out.as_str());
+            write_line(out); 0
+        },
+        .Automations { model_filter, scope_mod, only_local, all } => {
+            let g = odoo_inspect.graph.build_graph(ws)
+            let eff = resolve_inv_local(g, scope_mod, only_local, all)
+            let q = odoo_inspect.automations_cmd.AutomationsQuery {
+                model: model_filter.clone(),
+                scope_module: scope_mod.clone(),
+                only_local: eff,
+            }
+            let r = odoo_inspect.automations_cmd.inspect_automations(g, q)?
+            let out = match cli.format {
+                .Json => odoo_inspect.automations_cmd.render_automations_json(r, true),
+                .JsonCompact => odoo_inspect.automations_cmd.render_automations_json(r, false),
+                .Text => odoo_inspect.automations_cmd.render_automations_text(r),
+                .Sarif => "",
+            }
+            write_line(out); 0
+        },
+        .CheckCompat { target_mod, target_series } => {
+            let g = odoo_inspect.graph.build_graph(ws)
+            let r = odoo_inspect.compat_cmd.check_compat(g, target_mod, target_series)?
+            let ok = r.ok
+            let out = match cli.format {
+                .Json => odoo_inspect.compat_cmd.render_compat_json(r, true),
+                .JsonCompact => odoo_inspect.compat_cmd.render_compat_json(r, false),
+                .Text => odoo_inspect.compat_cmd.render_compat_text(r),
+                .Sarif => odoo_inspect.verify_cmd.render_compat_sarif(r),
+            }
+            write_line(out)
+            if ok { 0 } else { 1 }
+        },
+        .Config { scope_mod, key_filter, only_local, all } => {
+            let g = odoo_inspect.graph.build_graph(ws)
+            let eff = resolve_inv_local(g, scope_mod, only_local, all)
+            let q = odoo_inspect.config_cmd.ConfigQuery {
+                scope_module: scope_mod.clone(),
+                key_filter: key_filter.clone(),
+                only_local: eff,
+            }
+            let r = odoo_inspect.config_cmd.inspect_config(g, q)?
+            let out = match cli.format {
+                .Json => odoo_inspect.config_cmd.render_config_json(r, true),
+                .JsonCompact => odoo_inspect.config_cmd.render_config_json(r, false),
+                .Text => odoo_inspect.config_cmd.render_config_text(r),
+                .Sarif => "",
+            }
+            write_line(out); 0
+        },
+        .InitOdools => {
+            write_line(odoo_inspect.workspace.render_odools_toml(ws))
             0
-        }
-        &Command.Help => 0,
-        &Command.Version => 0,
+        },
+        .Help | .Version => 0,
     }
 }
 
-fn main() -> i32 {
-    let cli = match parse_cli() {
-        Result.Ok(c) => c,
-        Result.Err(err) => {
-            let mut msg = str_util.make_string("error: ");
-            msg.push_str(err.as_str());
-            eprintln_str(msg.as_str());
-            return 2;
+pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process } {
+    try {
+        let args = std.os.args()
+        let cli = parse_cli(args)?
+        run_cli(cli)?
+    } catch {
+        odoo_inspect.util.AppError { msg } => {
+            std.sys.Stdio.eprintln("error: $msg")
+            2
         }
-    };
-
-    let mut exit_code: i32 = 0;
-    let _unused: i32 = with effects.CountingAudit {
-        stat_ops: 0,
-        file_reads: 0,
-        dir_reads: 0,
-        realpath_ops: 0,
-        git_reads: 0,
-    } handle {
-        exit_code = execute(&cli);
-        0
-    };
-    exit_code
+    }
 }

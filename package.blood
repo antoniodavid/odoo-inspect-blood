@@ -1,0 +1,8 @@
+Package {
+    name: "odoo_inspect"
+    version: "0.6.1"
+    src: "src"
+    entry: "odoo_inspect.main"
+    caps: [.Fs, .Env, .Stdio, .Process]
+    deps: [Dep { name: "xml", source: .Blood }, Dep { name: "csv", source: .Blood }]
+}
