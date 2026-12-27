@@ -1,0 +1,551 @@
+// Arena-based XML / QWeb DOM parser in pure Blood with exact 1-based line numbers.
+//
+// Handles XML declarations (`<?...?>`), comments (`<!--...-->`), CDATA sections
+// (`<![CDATA[...]]>`), DOCTYPE declarations (including internal `[...]` subset),
+// element tags with single- or double-quoted attributes, self-closing tags,
+// XML entity unescaping, and malformed-tag error reporting.
+
+mod str_util;
+
+pub struct XmlAttr {
+    pub name: String,
+    pub value: String,
+}
+
+pub struct XmlNode {
+    pub id: usize,
+    pub is_elem: bool,
+    pub tag: String,
+    pub text: String,
+    pub attrs: Vec<XmlAttr>,
+    pub parent: Option<usize>,
+    pub children: Vec<usize>,
+    pub line: usize,
+}
+
+pub struct XmlDoc {
+    pub nodes: Vec<XmlNode>,
+}
+
+struct XmlParser {
+    src: String,
+    pos: usize,
+    line: usize,
+    nodes: Vec<XmlNode>,
+}
+
+fn is_xml_name_char(b: u8) -> bool {
+    (b >= 65 && b <= 90)
+        || (b >= 97 && b <= 122)
+        || (b >= 48 && b <= 57)
+        || b == 95  // _
+        || b == 45  // -
+        || b == 46  // .
+        || b == 58  // :
+        || b >= 128
+}
+
+fn is_xml_ws(b: u8) -> bool {
+    b == 32 || b == 9 || b == 10 || b == 13
+}
+
+fn unescape_xml(s: &str) -> String {
+    let bytes = s.as_bytes();
+    let len = bytes.len();
+    let mut out = String.new();
+    let mut i: usize = 0;
+    while i < len {
+        if bytes[i] == 38 {
+            // '&'
+            let mut semi: i64 = -1;
+            let mut k = i + 1;
+            let limit = if i + 12 < len { i + 12 } else { len };
+            while k < limit {
+                if bytes[k] == 59 {
+                    semi = k as i64;
+                    k = limit;
+                } else {
+                    k += 1;
+                }
+            }
+            if semi > 0 {
+                let ent = str_util.slice_str(s, i + 1, semi as usize);
+                let es = ent.as_str();
+                if str_eq(es, "amp") {
+                    out.push('&');
+                    i = (semi as usize) + 1;
+                    continue;
+                } else if str_eq(es, "lt") {
+                    out.push('<');
+                    i = (semi as usize) + 1;
+                    continue;
+                } else if str_eq(es, "gt") {
+                    out.push('>');
+                    i = (semi as usize) + 1;
+                    continue;
+                } else if str_eq(es, "quot") {
+                    out.push('"');
+                    i = (semi as usize) + 1;
+                    continue;
+                } else if str_eq(es, "apos") {
+                    out.push('\'');
+                    i = (semi as usize) + 1;
+                    continue;
+                } else if str_util.starts_with_str(es, "#x") || str_util.starts_with_str(es, "#X") {
+                    let hex_s = str_util.slice_str(es, 2, es.as_bytes().len());
+                    match parse_hex_u32(hex_s.as_str()) {
+                        Option.Some(cp) => {
+                            if cp > 0 && cp < 128 {
+                                out.push((cp as u8) as char);
+                            } else {
+                                out.push('?');
+                            }
+                            i = (semi as usize) + 1;
+                            continue;
+                        }
+                        Option.None => {}
+                    }
+                } else if str_util.starts_with_str(es, "#") {
+                    let dec_s = str_util.slice_str(es, 1, es.as_bytes().len());
+                    match str_util.parse_u32(dec_s.as_str()) {
+                        Option.Some(cp) => {
+                            if cp > 0 && cp < 128 {
+                                out.push((cp as u8) as char);
+                            } else {
+                                out.push('?');
+                            }
+                            i = (semi as usize) + 1;
+                            continue;
+                        }
+                        Option.None => {}
+                    }
+                }
+            }
+        }
+        out.push(bytes[i] as char);
+        i += 1;
+    }
+    out
+}
+
+fn parse_hex_u32(s: &str) -> Option<u32> {
+    let bytes = s.as_bytes();
+    if bytes.len() == 0 {
+        return Option.None;
+    }
+    let mut acc: u32 = 0;
+    for i in 0usize..bytes.len() {
+        let b = bytes[i];
+        let d: u32 = if b >= 48 && b <= 57 {
+            (b - 48) as u32
+        } else if b >= 65 && b <= 70 {
+            (b - 55) as u32
+        } else if b >= 97 && b <= 102 {
+            (b - 87) as u32
+        } else {
+            return Option.None;
+        };
+        acc = acc * 16 + d;
+    }
+    Option.Some(acc)
+}
+
+impl XmlParser {
+    fn advance_to(self: &mut XmlParser, new_pos: usize) {
+        let bytes = self.src.as_bytes();
+        let limit = if new_pos > bytes.len() { bytes.len() } else { new_pos };
+        while self.pos < limit {
+            if bytes[self.pos] == 10 {
+                self.line += 1;
+            }
+            self.pos += 1;
+        }
+    }
+
+    fn skip_ws(self: &mut XmlParser) {
+        let bytes = self.src.as_bytes();
+        let len = bytes.len();
+        while self.pos < len && is_xml_ws(bytes[self.pos]) {
+            if bytes[self.pos] == 10 {
+                self.line += 1;
+            }
+            self.pos += 1;
+        }
+    }
+
+    fn starts_at(self: &XmlParser, needle: &str) -> bool {
+        let sb = self.src.as_bytes();
+        let nb = needle.as_bytes();
+        if self.pos + nb.len() > sb.len() {
+            return false;
+        }
+        for i in 0usize..nb.len() {
+            if sb[self.pos + i] != nb[i] {
+                return false;
+            }
+        }
+        true
+    }
+
+    fn find_sub_from(self: &XmlParser, start: usize, needle: &str) -> Option<usize> {
+        let sb = self.src.as_bytes();
+        let nb = needle.as_bytes();
+        if nb.len() == 0 || start + nb.len() > sb.len() {
+            return Option.None;
+        }
+        let limit = sb.len() - nb.len();
+        let mut i = start;
+        while i <= limit {
+            let mut ok = true;
+            let mut j: usize = 0;
+            while j < nb.len() {
+                if sb[i + j] != nb[j] {
+                    ok = false;
+                    j = nb.len();
+                } else {
+                    j += 1;
+                }
+            }
+            if ok {
+                return Option.Some(i);
+            }
+            i += 1;
+        }
+        Option.None
+    }
+
+    fn read_name(self: &mut XmlParser) -> String {
+        let bytes = self.src.as_bytes();
+        let len = bytes.len();
+        let start = self.pos;
+        while self.pos < len && is_xml_name_char(bytes[self.pos]) {
+            self.pos += 1;
+        }
+        str_util.slice_str(self.src.as_str(), start, self.pos)
+    }
+
+    fn add_text_node(self: &mut XmlParser, parent_id: usize, txt: String, line: usize) {
+        if txt.len() == 0 {
+            return;
+        }
+        let id = self.nodes.len();
+        self.nodes.push(XmlNode {
+            id,
+            is_elem: false,
+            tag: String.new(),
+            text: txt,
+            attrs: Vec.new(),
+            parent: Option.Some(parent_id),
+            children: Vec.new(),
+            line,
+        });
+        self.nodes[parent_id].children.push(id);
+    }
+
+    fn skip_doctype(self: &mut XmlParser) -> Result<bool, String> {
+        // Consume "<!DOCTYPE"
+        self.advance_to(self.pos + 9);
+        let bytes = self.src.as_bytes();
+        let len = bytes.len();
+        let mut bracket_depth: i32 = 0;
+        let mut in_quote: u8 = 0;
+        while self.pos < len {
+            let b = bytes[self.pos];
+            if b == 10 {
+                self.line += 1;
+            }
+            self.pos += 1;
+            if in_quote != 0 {
+                if b == in_quote {
+                    in_quote = 0;
+                }
+            } else if b == 34 || b == 39 {
+                in_quote = b;
+            } else if b == 91 {
+                bracket_depth += 1;
+            } else if b == 93 && bracket_depth > 0 {
+                bracket_depth -= 1;
+            } else if b == 62 && bracket_depth == 0 {
+                return Result.Ok(true);
+            }
+        }
+        Result.Err(str_util.make_string("unterminated DOCTYPE declaration"))
+    }
+}
+
+pub fn parse_xml(source: &str) -> Result<XmlDoc, String> {
+    let mut nodes: Vec<XmlNode> = Vec.new();
+    nodes.push(XmlNode {
+        id: 0,
+        is_elem: false,
+        tag: String.new(),
+        text: String.new(),
+        attrs: Vec.new(),
+        parent: Option.None,
+        children: Vec.new(),
+        line: 1,
+    });
+
+    let mut p = XmlParser {
+        src: str_util.make_string(source),
+        pos: 0,
+        line: 1,
+        nodes,
+    };
+
+    // Strip UTF-8 BOM if present
+    let init_bytes = p.src.as_bytes();
+    if init_bytes.len() >= 3 && init_bytes[0] == 239 && init_bytes[1] == 187 && init_bytes[2] == 191 {
+        p.pos = 3;
+    }
+
+    let mut stack: Vec<usize> = Vec.new();
+    stack.push(0);
+    let mut root_elem_count: usize = 0;
+
+    let total_len = p.src.as_bytes().len();
+    while p.pos < total_len {
+        let b = p.src.as_bytes()[p.pos];
+        if b == 60 {
+            // '<'
+            if p.starts_at("<!--") {
+                match p.find_sub_from(p.pos + 4, "-->") {
+                    Option.Some(end_idx) => p.advance_to(end_idx + 3),
+                    Option.None => return Result.Err(str_util.make_string("unterminated XML comment")),
+                }
+            } else if p.starts_at("<![CDATA[") {
+                let start_line = p.line;
+                let data_start = p.pos + 9;
+                match p.find_sub_from(data_start, "]]>") {
+                    Option.Some(end_idx) => {
+                        let txt = str_util.slice_str(p.src.as_str(), data_start, end_idx);
+                        let parent_id = stack[stack.len() - 1];
+                        p.add_text_node(parent_id, txt, start_line);
+                        p.advance_to(end_idx + 3);
+                    }
+                    Option.None => return Result.Err(str_util.make_string("unterminated CDATA section")),
+                }
+            } else if p.starts_at("<?") {
+                match p.find_sub_from(p.pos + 2, "?>") {
+                    Option.Some(end_idx) => p.advance_to(end_idx + 2),
+                    Option.None => return Result.Err(str_util.make_string("unterminated processing instruction")),
+                }
+            } else if p.starts_at("<!DOCTYPE") || p.starts_at("<!doctype") {
+                match p.skip_doctype() {
+                    Result.Ok(_) => {}
+                    Result.Err(e) => return Result.Err(e),
+                }
+            } else if p.starts_at("</") {
+                p.pos += 2;
+                let close_name = p.read_name();
+                p.skip_ws();
+                if p.pos >= total_len || p.src.as_bytes()[p.pos] != 62 {
+                    return Result.Err(str_util.make_string("expected '>' in closing tag"));
+                }
+                p.pos += 1;
+                if stack.len() <= 1 {
+                    return Result.Err(str_util.make_string("unexpected closing tag"));
+                }
+                let open_id = stack[stack.len() - 1];
+                let open_tag = str_util.clone_string(&p.nodes[open_id].tag);
+                if !str_eq(open_tag.as_str(), close_name.as_str()) {
+                    let mut msg = str_util.make_string("mismatched closing tag </");
+                    msg.push_str(close_name.as_str());
+                    msg.push_str("> for <");
+                    msg.push_str(open_tag.as_str());
+                    msg.push('>');
+                    return Result.Err(msg);
+                }
+                let _popped = stack.pop();
+            } else {
+                // Opening or self-closing element tag
+                let tag_line = p.line;
+                p.pos += 1; // '<'
+                let tag_name = p.read_name();
+                if tag_name.len() == 0 {
+                    return Result.Err(str_util.make_string("expected element tag name after '<'"));
+                }
+                // Strip namespace prefix if any (roxmltree matches tag_name().name() without prefix)
+                let local_tag = match str_util.find_byte(tag_name.as_str(), 58) {
+                    Option.Some(cpos) => str_util.slice_str(tag_name.as_str(), cpos + 1, tag_name.as_bytes().len()),
+                    Option.None => str_util.clone_string(&tag_name),
+                };
+
+                let mut attrs: Vec<XmlAttr> = Vec.new();
+                let mut self_closing = false;
+                let mut tag_done = false;
+                while !tag_done {
+                    p.skip_ws();
+                    if p.pos >= total_len {
+                        return Result.Err(str_util.make_string("unterminated opening tag"));
+                    }
+                    let ch = p.src.as_bytes()[p.pos];
+                    if ch == 62 {
+                        // '>'
+                        p.pos += 1;
+                        tag_done = true;
+                    } else if ch == 47 {
+                        // '/>'
+                        if p.pos + 1 < total_len && p.src.as_bytes()[p.pos + 1] == 62 {
+                            p.pos += 2;
+                            self_closing = true;
+                            tag_done = true;
+                        } else {
+                            return Result.Err(str_util.make_string("expected '>' after '/'"));
+                        }
+                    } else {
+                        let attr_name = p.read_name();
+                        if attr_name.len() == 0 {
+                            return Result.Err(str_util.make_string("invalid attribute name in XML tag"));
+                        }
+                        p.skip_ws();
+                        if p.pos >= total_len || p.src.as_bytes()[p.pos] != 61 {
+                            return Result.Err(str_util.make_string("expected '=' after attribute name"));
+                        }
+                        p.pos += 1;
+                        p.skip_ws();
+                        if p.pos >= total_len {
+                            return Result.Err(str_util.make_string("expected attribute value"));
+                        }
+                        let quote = p.src.as_bytes()[p.pos];
+                        if quote != 34 && quote != 39 {
+                            return Result.Err(str_util.make_string("attribute value must be quoted"));
+                        }
+                        p.pos += 1;
+                        let val_start = p.pos;
+                        let bytes = p.src.as_bytes();
+                        while p.pos < total_len && bytes[p.pos] != quote {
+                            if bytes[p.pos] == 10 {
+                                p.line += 1;
+                            }
+                            p.pos += 1;
+                        }
+                        if p.pos >= total_len {
+                            return Result.Err(str_util.make_string("unterminated attribute value"));
+                        }
+                        let raw_val = str_util.slice_str(p.src.as_str(), val_start, p.pos);
+                        p.pos += 1; // closing quote
+                        attrs.push(XmlAttr {
+                            name: attr_name,
+                            value: unescape_xml(raw_val.as_str()),
+                        });
+                    }
+                }
+
+                let parent_id = stack[stack.len() - 1];
+                if parent_id == 0 {
+                    root_elem_count += 1;
+                }
+                let node_id = p.nodes.len();
+                p.nodes.push(XmlNode {
+                    id: node_id,
+                    is_elem: true,
+                    tag: local_tag,
+                    text: String.new(),
+                    attrs,
+                    parent: Option.Some(parent_id),
+                    children: Vec.new(),
+                    line: tag_line,
+                });
+                p.nodes[parent_id].children.push(node_id);
+
+                if !self_closing {
+                    stack.push(node_id);
+                }
+            }
+        } else {
+            // Text content until next '<'
+            let start_line = p.line;
+            let text_start = p.pos;
+            let bytes = p.src.as_bytes();
+            while p.pos < total_len && bytes[p.pos] != 60 {
+                if bytes[p.pos] == 10 {
+                    p.line += 1;
+                }
+                p.pos += 1;
+            }
+            let raw_txt = str_util.slice_str(p.src.as_str(), text_start, p.pos);
+            let parent_id = stack[stack.len() - 1];
+            if parent_id != 0 {
+                p.add_text_node(parent_id, unescape_xml(raw_txt.as_str()), start_line);
+            }
+        }
+    }
+
+    if stack.len() != 1 {
+        return Result.Err(str_util.make_string("unclosed XML element"));
+    }
+    if root_elem_count == 0 {
+        return Result.Err(str_util.make_string("XML document has no root element"));
+    }
+    Result.Ok(XmlDoc { nodes: p.nodes })
+}
+
+pub fn attr(doc: &XmlDoc, node_id: usize, name: &str) -> Option<String> {
+    let attrs = &doc.nodes[node_id].attrs;
+    for i in 0usize..attrs.len() {
+        if str_eq(attrs[i].name.as_str(), name) {
+            return Option.Some(str_util.clone_string(&attrs[i].value));
+        }
+    }
+    Option.None
+}
+
+/// Returns the first direct text child's value (matching `roxmltree::Node::text()`).
+pub fn node_text(doc: &XmlDoc, node_id: usize) -> Option<String> {
+    let children = &doc.nodes[node_id].children;
+    for i in 0usize..children.len() {
+        let cid = children[i];
+        if !doc.nodes[cid].is_elem {
+            return Option.Some(str_util.clone_string(&doc.nodes[cid].text));
+        }
+    }
+    Option.None
+}
+
+/// Returns all concatenated text of direct text children.
+pub fn node_all_text(doc: &XmlDoc, node_id: usize) -> String {
+    let mut out = String.new();
+    let children = &doc.nodes[node_id].children;
+    for i in 0usize..children.len() {
+        let cid = children[i];
+        if !doc.nodes[cid].is_elem {
+            out.push_str(doc.nodes[cid].text.as_str());
+        }
+    }
+    out
+}
+
+/// Returns pre-order list of all element node IDs in the document.
+pub fn all_elements(doc: &XmlDoc) -> Vec<usize> {
+    let mut out: Vec<usize> = Vec.new();
+    for i in 1usize..doc.nodes.len() {
+        if doc.nodes[i].is_elem {
+            out.push(i);
+        }
+    }
+    out
+}
+
+/// Returns pre-order element descendants of `root_id` (including `root_id` if it is an element).
+pub fn descendant_elements(doc: &XmlDoc, root_id: usize) -> Vec<usize> {
+    let mut out: Vec<usize> = Vec.new();
+    let mut stack: Vec<usize> = Vec.new();
+    stack.push(root_id);
+    while stack.len() > 0 {
+        let cur = match stack.pop() {
+            Option.Some(c) => c,
+            Option.None => { break; }
+        };
+        if doc.nodes[cur].is_elem {
+            out.push(cur);
+        }
+        let children = &doc.nodes[cur].children;
+        let mut idx = children.len();
+        while idx > 0 {
+            idx -= 1;
+            stack.push(children[idx]);
+        }
+    }
+    out
+}

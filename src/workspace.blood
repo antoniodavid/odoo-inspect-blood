@@ -759,3 +759,45 @@ fn resolve_odoo_src(
 
     check_release_upwards(root, 4)
 }
+
+fn escape_toml_basic_string(s: &str) -> String {
+    let bytes = s.as_bytes();
+    let mut out = String.new();
+    for i in 0usize..bytes.len() {
+        let b = bytes[i];
+        if b == 92 {
+            out.push_str("\\\\");
+        } else if b == 34 {
+            out.push_str("\\\"");
+        } else {
+            out.push(b as char);
+        }
+    }
+    out
+}
+
+pub fn render_odools_toml(ws: &ResolvedWorkspace) -> String {
+    let mut lines: Vec<String> = Vec.new();
+    lines.push(str_util.make_string("[[config]]"));
+    lines.push(str_util.make_string("name = \"default\""));
+    match &ws.odoo_src {
+        &Option.Some(ref src) => {
+            let mut l = str_util.make_string("odoo_path = \"");
+            let esc = escape_toml_basic_string(src.as_str());
+            l.push_str(esc.as_str());
+            l.push('"');
+            lines.push(l);
+        }
+        &Option.None => {}
+    }
+    lines.push(str_util.make_string("addons_paths = ["));
+    for i in 0usize..ws.addons_paths.len() {
+        let mut l = str_util.make_string("    \"");
+        let esc = escape_toml_basic_string(ws.addons_paths[i].as_str());
+        l.push_str(esc.as_str());
+        l.push_str("\",");
+        lines.push(l);
+    }
+    lines.push(str_util.make_string("]"));
+    str_util.join_strings(&lines, "\n")
+}

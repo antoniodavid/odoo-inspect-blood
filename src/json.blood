@@ -114,10 +114,56 @@ impl JsonWriter {
         }
     }
 
+    pub fn field_opt_bool(self: &mut JsonWriter, k: &str, opt: &Option<bool>) {
+        match opt {
+            &Option.Some(b) => self.field_bool(k, b),
+            &Option.None => {}
+        }
+    }
+
     pub fn field_usize(self: &mut JsonWriter, k: &str, v: usize) {
         self.key(k);
         let s = str_util.usize_to_string(v);
         self.buf.push_str(s.as_str());
+    }
+
+    pub fn field_opt_usize(self: &mut JsonWriter, k: &str, opt: &Option<usize>) {
+        match opt {
+            &Option.Some(v) => self.field_usize(k, v),
+            &Option.None => {}
+        }
+    }
+
+    pub fn field_i32(self: &mut JsonWriter, k: &str, v: i32) {
+        self.key(k);
+        let s = str_util.i32_to_string(v);
+        self.buf.push_str(s.as_str());
+    }
+
+    pub fn field_opt_i32(self: &mut JsonWriter, k: &str, opt: &Option<i32>) {
+        match opt {
+            &Option.Some(v) => self.field_i32(k, v),
+            &Option.None => {}
+        }
+    }
+
+    pub fn field_usize_vec_nonempty(self: &mut JsonWriter, k: &str, items: &Vec<usize>) {
+        if items.len() == 0 {
+            return;
+        }
+        self.key(k);
+        self.begin_array();
+        for i in 0usize..items.len() {
+            self.before_entry();
+            let s = str_util.usize_to_string(items[i]);
+            self.buf.push_str(s.as_str());
+        }
+        self.end_array();
+    }
+
+    pub fn array_push_str(self: &mut JsonWriter, v: &str) {
+        self.before_entry();
+        write_escaped_string(&mut self.buf, v);
     }
 
     pub fn field_str_vec_nonempty(self: &mut JsonWriter, k: &str, items: &Vec<String>) {

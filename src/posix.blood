@@ -16,6 +16,7 @@ bridge "C" PosixMem {
 
 bridge "C" PosixFs {
     fn stat(pathname: *const u8, statbuf: *mut u8) -> i32;
+    fn lstat(pathname: *const u8, statbuf: *mut u8) -> i32;
     fn realpath(pathname: *const u8, resolved_path: *mut u8) -> *mut u8;
     fn opendir(name: *const u8) -> *mut u8;
     fn readdir(dirp: *mut u8) -> *mut u8;
@@ -88,6 +89,22 @@ fn stat_mode(path: &str) -> Option<u32> / {effects.ReadOnlyAudit} {
     }
 }
 
+fn lstat_mode(path: &str) -> Option<u32> / {effects.ReadOnlyAudit} {
+    perform effects.ReadOnlyAudit.on_read(effects.AUDIT_STAT());
+    let cpath = alloc_cstr(path);
+    let statbuf = PosixMem.calloc(1, 256);
+    let rc = PosixFs.lstat(cpath as *const u8, statbuf);
+    let mode_addr = ptr_to_u64(statbuf) + 24;
+    let mode_i32 = @unsafe { ptr_read_i32(mode_addr) };
+    PosixMem.__libc_free(statbuf);
+    PosixMem.__libc_free(cpath);
+    if rc == 0 {
+        Option.Some(mode_i32 as u32)
+    } else {
+        Option.None
+    }
+}
+
 pub fn is_dir(path: &str) -> bool / {effects.ReadOnlyAudit} {
     match stat_mode(path) {
         Option.Some(m) => (m & 61440) == 16384,
@@ -99,6 +116,80 @@ pub fn is_file(path: &str) -> bool / {effects.ReadOnlyAudit} {
     match stat_mode(path) {
         Option.Some(m) => (m & 61440) == 32768,
         Option.None => false,
+    }
+}
+
+/// Recursively walk `root`, skipping hidden entries, symlinked directories,
+/// and directories listed in `skip_dirs`. Returns sorted regular files matching
+/// `extensions` whose filename is not in `skip_names`.
+pub fn walk_files_fast(
+    root: &str,
+    skip_dirs: &Vec<String>,
+    extensions: &Vec<String>,
+    skip_names: &Vec<String>,
+) -> Vec<String> / {effects.ReadOnlyAudit} {
+    let mut files: Vec<String> = Vec.new();
+    if !is_dir(root) {
+        return files;
+    }
+    walk_recursive(root, skip_dirs, extensions, skip_names, &mut files);
+    str_util.sort_strings(&mut files);
+    files
+}
+
+fn walk_recursive(
+    dir: &str,
+    skip_dirs: &Vec<String>,
+    extensions: &Vec<String>,
+    skip_names: &Vec<String>,
+    out: &mut Vec<String>,
+) / {effects.ReadOnlyAudit} {
+    let names = match list_dir_names(dir) {
+        Option.Some(ns) => ns,
+        Option.None => { return; }
+    };
+    for i in 0usize..names.len() {
+        let name = names[i].as_str();
+        if str_util.starts_with_str(name, ".") {
+            continue;
+        }
+        let path = str_util.path_join(dir, name);
+        match lstat_mode(path.as_str()) {
+            Option.Some(m) => {
+                let kind = m & 61440;
+                if kind == 16384 {
+                    // Regular directory
+                    if !str_util.vec_contains_str(skip_dirs, name) {
+                        walk_recursive(path.as_str(), skip_dirs, extensions, skip_names, out);
+                    }
+                } else if kind == 32768 {
+                    // Regular file
+                    if !str_util.vec_contains_str(skip_names, name) {
+                        match str_util.path_extension(path.as_str()) {
+                            Option.Some(ext) => {
+                                if str_util.vec_contains_str(extensions, ext.as_str()) {
+                                    out.push(path);
+                                }
+                            }
+                            Option.None => {}
+                        }
+                    }
+                } else if kind == 40960 {
+                    // Symlink: include regular-file symlinks, never descend symlinked dirs
+                    if is_file(path.as_str()) && !str_util.vec_contains_str(skip_names, name) {
+                        match str_util.path_extension(path.as_str()) {
+                            Option.Some(ext) => {
+                                if str_util.vec_contains_str(extensions, ext.as_str()) {
+                                    out.push(path);
+                                }
+                            }
+                            Option.None => {}
+                        }
+                    }
+                }
+            }
+            Option.None => {}
+        }
     }
 }
 

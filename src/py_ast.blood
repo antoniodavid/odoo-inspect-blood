@@ -1,0 +1,1265 @@
+// Indentation-aware Python lexer + structural AST parser in pure Blood.
+//
+// Extracts Odoo classes, base classes, decorators, class-body assignments
+// (`_name`, `_inherit`, `_inherits`, `_sql_constraints`, `models.Constraint`,
+// `fields.X(...)`), methods (normalized params, decorators, `super()` calls),
+// and general method calls (`env.ref`, `get_param`, `set_param`, `@http.route`)
+// with exact 1-based line numbers.
+
+mod str_util;
+
+pub enum PyTokKind {
+    Ident,
+    StrLit,
+    BoolLit,
+    Number,
+    At,       // @
+    Dot,      // .
+    Colon,    // :
+    Comma,    // ,
+    Eq,       // =
+    LParen,   // (
+    RParen,   // )
+    LBracket, // [
+    RBracket, // ]
+    LBrace,   // {
+    RBrace,   // }
+    Newline,  // logical newline at bracket depth 0
+    Other,
+    Eof,
+}
+
+pub struct PyToken {
+    pub kind: PyTokKind,
+    pub text: String,     // decoded value for StrLit; raw lexeme for others
+    pub line: usize,      // 1-based line
+    pub col: usize,       // 0-based column on line (indent for first token of logical line)
+    pub start_byte: usize,
+    pub end_byte: usize,
+}
+
+pub struct PyDictPair {
+    pub key: String,
+    pub val: PyExpr,
+}
+
+pub struct PyCallArg {
+    pub keyword: Option<String>,
+    pub val: PyExpr,
+}
+
+pub enum PyExpr {
+    Str(String),
+    Bool(bool),
+    List(Vec<PyExpr>),
+    Tuple { items: Vec<PyExpr>, line: usize },
+    Dict(Vec<PyDictPair>),
+    Call { func: String, args: Vec<PyCallArg>, line: usize },
+    Other,
+}
+
+pub struct PyDecorator {
+    pub first_line_text: String,
+    pub fn_name: String,
+    pub args: Vec<PyCallArg>,
+    pub line: usize,
+}
+
+pub struct PyAssign {
+    pub target: String,
+    pub line: usize,
+    pub rhs: PyExpr,
+}
+
+pub struct PyMethod {
+    pub name: String,
+    pub params: String,
+    pub decorators: Vec<PyDecorator>,
+    pub calls_super: bool,
+    pub line: usize,
+    pub body_start_tok: usize,
+    pub body_end_tok: usize,
+}
+
+pub struct PyClass {
+    pub name: String,
+    pub line: usize,
+    pub base_classes: Vec<String>,
+    pub decorators: Vec<PyDecorator>,
+    pub assignments: Vec<PyAssign>,
+    pub methods: Vec<PyMethod>,
+    pub body_start_tok: usize,
+    pub body_end_tok: usize,
+}
+
+pub struct PyCallHit {
+    pub func: String,
+    pub args: Vec<PyCallArg>,
+    pub line: usize,
+}
+
+fn is_ident_start(b: u8) -> bool {
+    (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || b == 95
+}
+
+fn is_ident_cont(b: u8) -> bool {
+    is_ident_start(b) || (b >= 48 && b <= 57)
+}
+
+fn is_str_prefix_char(b: u8) -> bool {
+    b == 114 || b == 82 || b == 117 || b == 85 || b == 98 || b == 66 || b == 102 || b == 70
+}
+
+struct LexStrRes {
+    val: String,
+    next_i: usize,
+    newlines: usize,
+    last_col: usize,
+}
+
+fn lex_py_string(bytes: &[u8], start_quote: usize, is_raw: bool, cur_col: usize) -> LexStrRes {
+    let len = bytes.len();
+    let q = bytes[start_quote];
+    let is_triple = start_quote + 2 < len
+        && bytes[start_quote + 1] == q
+        && bytes[start_quote + 2] == q;
+    let mut i = if is_triple { start_quote + 3 } else { start_quote + 1 };
+    let mut col = if is_triple { cur_col + 3 } else { cur_col + 1 };
+    let mut newlines: usize = 0;
+    let mut out = String.new();
+
+    while i < len {
+        let b = bytes[i];
+        if b == 92 {
+            if i + 1 < len {
+                let next = bytes[i + 1];
+                if next == 10 {
+                    newlines += 1;
+                    col = 0;
+                    i += 2;
+                    continue;
+                }
+                if is_raw {
+                    out.push('\\');
+                    out.push(next as char);
+                } else if next == 110 {
+                    out.push('\n');
+                } else if next == 116 {
+                    out.push('\t');
+                } else if next == 114 {
+                    out.push('\r');
+                } else if next == 92 {
+                    out.push('\\');
+                } else if next == 39 {
+                    out.push('\'');
+                } else if next == 34 {
+                    out.push('"');
+                } else {
+                    out.push('\\');
+                    out.push(next as char);
+                }
+                i += 2;
+                col += 2;
+            } else {
+                out.push('\\');
+                i += 1;
+                col += 1;
+            }
+        } else if is_triple {
+            if b == q && i + 2 < len && bytes[i + 1] == q && bytes[i + 2] == q {
+                return LexStrRes { val: out, next_i: i + 3, newlines, last_col: col + 3 };
+            }
+            if b == 10 {
+                newlines += 1;
+                col = 0;
+            } else {
+                col += 1;
+            }
+            out.push(b as char);
+            i += 1;
+        } else {
+            if b == q {
+                return LexStrRes { val: out, next_i: i + 1, newlines, last_col: col + 1 };
+            }
+            if b == 10 {
+                // Unterminated single-line string; recover cleanly
+                return LexStrRes { val: out, next_i: i, newlines, last_col: col };
+            }
+            out.push(b as char);
+            i += 1;
+            col += 1;
+        }
+    }
+    LexStrRes { val: out, next_i: i, newlines, last_col: col }
+}
+
+pub fn tokenize_python(source: &str) -> Vec<PyToken> {
+    let bytes = source.as_bytes();
+    let len = bytes.len();
+    let mut raw_toks: Vec<PyToken> = Vec.new();
+    let mut i: usize = 0;
+    let mut line: usize = 1;
+    let mut col: usize = 0;
+    let mut bracket_depth: i32 = 0;
+
+    while i < len {
+        let b = bytes[i];
+        if b == 32 {
+            i += 1;
+            col += 1;
+        } else if b == 9 {
+            i += 1;
+            col += 4;
+        } else if b == 13 {
+            i += 1;
+        } else if b == 92 && i + 1 < len && bytes[i + 1] == 10 {
+            // Explicit line continuation
+            i += 2;
+            line += 1;
+            col = 0;
+        } else if b == 10 {
+            if bracket_depth == 0 && raw_toks.len() > 0 {
+                let prev_is_nl = match &raw_toks[raw_toks.len() - 1].kind {
+                    &PyTokKind.Newline => true,
+                    _ => false,
+                };
+                if !prev_is_nl {
+                    raw_toks.push(PyToken {
+                        kind: PyTokKind.Newline,
+                        text: str_util.make_string("\n"),
+                        line,
+                        col,
+                        start_byte: i,
+                        end_byte: i + 1,
+                    });
+                }
+            }
+            i += 1;
+            line += 1;
+            col = 0;
+        } else if b == 35 {
+            // Comment until '\n'
+            while i < len && bytes[i] != 10 {
+                i += 1;
+                col += 1;
+            }
+        } else if b == 64 {
+            raw_toks.push(PyToken { kind: PyTokKind.At, text: str_util.make_string("@"), line, col, start_byte: i, end_byte: i + 1 });
+            i += 1; col += 1;
+        } else if b == 46 {
+            raw_toks.push(PyToken { kind: PyTokKind.Dot, text: str_util.make_string("."), line, col, start_byte: i, end_byte: i + 1 });
+            i += 1; col += 1;
+        } else if b == 58 {
+            raw_toks.push(PyToken { kind: PyTokKind.Colon, text: str_util.make_string(":"), line, col, start_byte: i, end_byte: i + 1 });
+            i += 1; col += 1;
+        } else if b == 44 {
+            raw_toks.push(PyToken { kind: PyTokKind.Comma, text: str_util.make_string(","), line, col, start_byte: i, end_byte: i + 1 });
+            i += 1; col += 1;
+        } else if b == 61 {
+            // Distinguish `=` from `==`
+            if i + 1 < len && bytes[i + 1] == 61 {
+                raw_toks.push(PyToken { kind: PyTokKind.Other, text: str_util.make_string("=="), line, col, start_byte: i, end_byte: i + 2 });
+                i += 2; col += 2;
+            } else {
+                raw_toks.push(PyToken { kind: PyTokKind.Eq, text: str_util.make_string("="), line, col, start_byte: i, end_byte: i + 1 });
+                i += 1; col += 1;
+            }
+        } else if b == 40 {
+            bracket_depth += 1;
+            raw_toks.push(PyToken { kind: PyTokKind.LParen, text: str_util.make_string("("), line, col, start_byte: i, end_byte: i + 1 });
+            i += 1; col += 1;
+        } else if b == 41 {
+            if bracket_depth > 0 { bracket_depth -= 1; }
+            raw_toks.push(PyToken { kind: PyTokKind.RParen, text: str_util.make_string(")"), line, col, start_byte: i, end_byte: i + 1 });
+            i += 1; col += 1;
+        } else if b == 91 {
+            bracket_depth += 1;
+            raw_toks.push(PyToken { kind: PyTokKind.LBracket, text: str_util.make_string("["), line, col, start_byte: i, end_byte: i + 1 });
+            i += 1; col += 1;
+        } else if b == 93 {
+            if bracket_depth > 0 { bracket_depth -= 1; }
+            raw_toks.push(PyToken { kind: PyTokKind.RBracket, text: str_util.make_string("]"), line, col, start_byte: i, end_byte: i + 1 });
+            i += 1; col += 1;
+        } else if b == 123 {
+            bracket_depth += 1;
+            raw_toks.push(PyToken { kind: PyTokKind.LBrace, text: str_util.make_string("{"), line, col, start_byte: i, end_byte: i + 1 });
+            i += 1; col += 1;
+        } else if b == 125 {
+            if bracket_depth > 0 { bracket_depth -= 1; }
+            raw_toks.push(PyToken { kind: PyTokKind.RBrace, text: str_util.make_string("}"), line, col, start_byte: i, end_byte: i + 1 });
+            i += 1; col += 1;
+        } else if b == 34 || b == 39 {
+            let start_i = i;
+            let start_line = line;
+            let start_col = col;
+            let res = lex_py_string(bytes, i, false, col);
+            raw_toks.push(PyToken {
+                kind: PyTokKind.StrLit,
+                text: res.val,
+                line: start_line,
+                col: start_col,
+                start_byte: start_i,
+                end_byte: res.next_i,
+            });
+            i = res.next_i;
+            line += res.newlines;
+            col = res.last_col;
+        } else if is_ident_start(b) {
+            let start_i = i;
+            let start_line = line;
+            let start_col = col;
+            while i < len && is_ident_cont(bytes[i]) {
+                i += 1;
+                col += 1;
+            }
+            let plen = i - start_i;
+            if plen <= 2 && i < len && (bytes[i] == 34 || bytes[i] == 39) {
+                let mut all_p = true;
+                let mut is_raw = false;
+                for k in start_i..i {
+                    if !is_str_prefix_char(bytes[k]) {
+                        all_p = false;
+                    }
+                    if bytes[k] == 114 || bytes[k] == 82 {
+                        is_raw = true;
+                    }
+                }
+                if all_p {
+                    let res = lex_py_string(bytes, i, is_raw, col);
+                    raw_toks.push(PyToken {
+                        kind: PyTokKind.StrLit,
+                        text: res.val,
+                        line: start_line,
+                        col: start_col,
+                        start_byte: start_i,
+                        end_byte: res.next_i,
+                    });
+                    i = res.next_i;
+                    line += res.newlines;
+                    col = res.last_col;
+                    continue;
+                }
+            }
+            let ident = str_util.slice_str(source, start_i, i);
+            let kind = if str_eq(ident.as_str(), "True") || str_eq(ident.as_str(), "False") {
+                PyTokKind.BoolLit
+            } else {
+                PyTokKind.Ident
+            };
+            raw_toks.push(PyToken {
+                kind,
+                text: ident,
+                line: start_line,
+                col: start_col,
+                start_byte: start_i,
+                end_byte: i,
+            });
+        } else if b >= 48 && b <= 57 {
+            let start_i = i;
+            let start_col = col;
+            while i < len && ((bytes[i] >= 48 && bytes[i] <= 57) || bytes[i] == 46 || bytes[i] == 95 || bytes[i] == 120 || bytes[i] == 88) {
+                i += 1;
+                col += 1;
+            }
+            raw_toks.push(PyToken {
+                kind: PyTokKind.Number,
+                text: str_util.slice_str(source, start_i, i),
+                line,
+                col: start_col,
+                start_byte: start_i,
+                end_byte: i,
+            });
+        } else {
+            // Two-char operators like !=, <=, >=, +=, ->, etc.
+            let start_i = i;
+            let start_col = col;
+            if i + 1 < len && (bytes[i + 1] == 61 || (b == 45 && bytes[i + 1] == 62)) {
+                i += 2; col += 2;
+            } else {
+                i += 1; col += 1;
+            }
+            raw_toks.push(PyToken {
+                kind: PyTokKind.Other,
+                text: str_util.slice_str(source, start_i, i),
+                line,
+                col: start_col,
+                start_byte: start_i,
+                end_byte: i,
+            });
+        }
+    }
+
+    // Merge adjacent StrLit tokens (Python implicit string concatenation)
+    let mut merged: Vec<PyToken> = Vec.new();
+    let mut idx: usize = 0;
+    while idx < raw_toks.len() {
+        let is_str = match &raw_toks[idx].kind {
+            &PyTokKind.StrLit => true,
+            _ => false,
+        };
+        if is_str {
+            let mut combined = str_util.clone_string(&raw_toks[idx].text);
+            let sline = raw_toks[idx].line;
+            let scol = raw_toks[idx].col;
+            let sbyte = raw_toks[idx].start_byte;
+            let mut ebyte = raw_toks[idx].end_byte;
+            idx += 1;
+            let mut more = true;
+            while more && idx < raw_toks.len() {
+                match &raw_toks[idx].kind {
+                    &PyTokKind.StrLit => {
+                        combined.push_str(raw_toks[idx].text.as_str());
+                        ebyte = raw_toks[idx].end_byte;
+                        idx += 1;
+                    }
+                    _ => { more = false; }
+                }
+            }
+            merged.push(PyToken {
+                kind: PyTokKind.StrLit,
+                text: combined,
+                line: sline,
+                col: scol,
+                start_byte: sbyte,
+                end_byte: ebyte,
+            });
+        } else {
+            let k = clone_tok_kind(&raw_toks[idx].kind);
+            merged.push(PyToken {
+                kind: k,
+                text: str_util.clone_string(&raw_toks[idx].text),
+                line: raw_toks[idx].line,
+                col: raw_toks[idx].col,
+                start_byte: raw_toks[idx].start_byte,
+                end_byte: raw_toks[idx].end_byte,
+            });
+            idx += 1;
+        }
+    }
+    merged.push(PyToken {
+        kind: PyTokKind.Eof,
+        text: String.new(),
+        line,
+        col: 0,
+        start_byte: len,
+        end_byte: len,
+    });
+    merged
+}
+
+fn clone_tok_kind(k: &PyTokKind) -> PyTokKind {
+    match k {
+        &PyTokKind.Ident => PyTokKind.Ident,
+        &PyTokKind.StrLit => PyTokKind.StrLit,
+        &PyTokKind.BoolLit => PyTokKind.BoolLit,
+        &PyTokKind.Number => PyTokKind.Number,
+        &PyTokKind.At => PyTokKind.At,
+        &PyTokKind.Dot => PyTokKind.Dot,
+        &PyTokKind.Colon => PyTokKind.Colon,
+        &PyTokKind.Comma => PyTokKind.Comma,
+        &PyTokKind.Eq => PyTokKind.Eq,
+        &PyTokKind.LParen => PyTokKind.LParen,
+        &PyTokKind.RParen => PyTokKind.RParen,
+        &PyTokKind.LBracket => PyTokKind.LBracket,
+        &PyTokKind.RBracket => PyTokKind.RBracket,
+        &PyTokKind.LBrace => PyTokKind.LBrace,
+        &PyTokKind.RBrace => PyTokKind.RBrace,
+        &PyTokKind.Newline => PyTokKind.Newline,
+        &PyTokKind.Other => PyTokKind.Other,
+        &PyTokKind.Eof => PyTokKind.Eof,
+    }
+}
+
+fn is_tok_nl_or_eof(toks: &Vec<PyToken>, pos: usize) -> bool {
+    if pos >= toks.len() { return true; }
+    match &toks[pos].kind {
+        &PyTokKind.Newline => true,
+        &PyTokKind.Eof => true,
+        _ => false,
+    }
+}
+
+fn is_tok_kind_ident(toks: &Vec<PyToken>, pos: usize, name: &str) -> bool {
+    if pos >= toks.len() { return false; }
+    match &toks[pos].kind {
+        &PyTokKind.Ident => str_eq(toks[pos].text.as_str(), name),
+        _ => false,
+    }
+}
+
+fn is_tok_comma(toks: &Vec<PyToken>, pos: usize) -> bool {
+    if pos >= toks.len() { return false; }
+    match &toks[pos].kind {
+        &PyTokKind.Comma => true,
+        _ => false,
+    }
+}
+
+fn is_tok_colon(toks: &Vec<PyToken>, pos: usize) -> bool {
+    if pos >= toks.len() { return false; }
+    match &toks[pos].kind {
+        &PyTokKind.Colon => true,
+        _ => false,
+    }
+}
+
+fn is_tok_eq(toks: &Vec<PyToken>, pos: usize) -> bool {
+    if pos >= toks.len() { return false; }
+    match &toks[pos].kind {
+        &PyTokKind.Eq => true,
+        _ => false,
+    }
+}
+
+fn is_tok_lparen(toks: &Vec<PyToken>, pos: usize) -> bool {
+    if pos >= toks.len() { return false; }
+    match &toks[pos].kind {
+        &PyTokKind.LParen => true,
+        _ => false,
+    }
+}
+
+fn is_tok_rparen(toks: &Vec<PyToken>, pos: usize) -> bool {
+    if pos >= toks.len() { return false; }
+    match &toks[pos].kind {
+        &PyTokKind.RParen => true,
+        _ => false,
+    }
+}
+
+fn is_tok_rbracket(toks: &Vec<PyToken>, pos: usize) -> bool {
+    if pos >= toks.len() { return false; }
+    match &toks[pos].kind {
+        &PyTokKind.RBracket => true,
+        _ => false,
+    }
+}
+
+fn is_tok_rbrace(toks: &Vec<PyToken>, pos: usize) -> bool {
+    if pos >= toks.len() { return false; }
+    match &toks[pos].kind {
+        &PyTokKind.RBrace => true,
+        _ => false,
+    }
+}
+
+fn is_expr_delim(toks: &Vec<PyToken>, pos: usize) -> bool {
+    if pos >= toks.len() { return true; }
+    match &toks[pos].kind {
+        &PyTokKind.Comma => true,
+        &PyTokKind.RParen => true,
+        &PyTokKind.RBracket => true,
+        &PyTokKind.RBrace => true,
+        &PyTokKind.Colon => true,
+        &PyTokKind.Newline => true,
+        &PyTokKind.Eof => true,
+        _ => false,
+    }
+}
+
+fn skip_balanced(toks: &Vec<PyToken>, start: usize, end: usize) -> usize {
+    let mut pos = start;
+    let mut depth: i32 = 0;
+    while pos < end {
+        if depth == 0 && is_expr_delim(toks, pos) {
+            return pos;
+        }
+        match &toks[pos].kind {
+            &PyTokKind.LParen => { depth += 1; pos += 1; }
+            &PyTokKind.LBracket => { depth += 1; pos += 1; }
+            &PyTokKind.LBrace => { depth += 1; pos += 1; }
+            &PyTokKind.RParen => {
+                if depth == 0 { return pos; }
+                depth -= 1; pos += 1;
+            }
+            &PyTokKind.RBracket => {
+                if depth == 0 { return pos; }
+                depth -= 1; pos += 1;
+            }
+            &PyTokKind.RBrace => {
+                if depth == 0 { return pos; }
+                depth -= 1; pos += 1;
+            }
+            _ => { pos += 1; }
+        }
+    }
+    pos
+}
+
+fn skip_to_newline(toks: &Vec<PyToken>, start: usize, end: usize) -> usize {
+    let mut pos = start;
+    while pos < end && !is_tok_nl_or_eof(toks, pos) {
+        pos += 1;
+    }
+    if pos < end {
+        match &toks[pos].kind {
+            &PyTokKind.Newline => { pos += 1; }
+            _ => {}
+        }
+    }
+    pos
+}
+
+struct ExprRes {
+    expr: PyExpr,
+    next_pos: usize,
+}
+
+struct DottedNameRes {
+    name: String,
+    next_pos: usize,
+}
+
+fn read_dotted_name(toks: &Vec<PyToken>, start: usize, end: usize) -> Option<DottedNameRes> {
+    if start >= end {
+        return Option.None;
+    }
+    match &toks[start].kind {
+        &PyTokKind.Ident => {}
+        _ => return Option.None,
+    }
+    let mut name = str_util.clone_string(&toks[start].text);
+    let mut pos = start + 1;
+    while pos + 1 < end {
+        let is_dot = match &toks[pos].kind {
+            &PyTokKind.Dot => true,
+            _ => false,
+        };
+        if !is_dot {
+            break;
+        }
+        match &toks[pos + 1].kind {
+            &PyTokKind.Ident => {
+                name.push('.');
+                name.push_str(toks[pos + 1].text.as_str());
+                pos += 2;
+            }
+            _ => { break; }
+        }
+    }
+    Option.Some(DottedNameRes { name, next_pos: pos })
+}
+
+struct ArgsRes {
+    args: Vec<PyCallArg>,
+    next_pos: usize,
+}
+
+pub fn parse_call_args(toks: &Vec<PyToken>, lparen_pos: usize, end: usize) -> ArgsRes {
+    let mut pos = lparen_pos + 1;
+    let mut args: Vec<PyCallArg> = Vec.new();
+    while pos < end && !is_tok_rparen(toks, pos) {
+        // Check keyword argument: Ident '=' expr
+        let is_kw = pos + 1 < end
+            && is_tok_eq(toks, pos + 1)
+            && match &toks[pos].kind {
+                &PyTokKind.Ident => true,
+                _ => false,
+            };
+        if is_kw {
+            let kw_name = str_util.clone_string(&toks[pos].text);
+            let er = parse_expr(toks, pos + 2, end);
+            args.push(PyCallArg {
+                keyword: Option.Some(kw_name),
+                val: er.expr,
+            });
+            pos = er.next_pos;
+        } else {
+            let er = parse_expr(toks, pos, end);
+            args.push(PyCallArg {
+                keyword: Option.None,
+                val: er.expr,
+            });
+            pos = er.next_pos;
+        }
+        if pos < end && is_tok_comma(toks, pos) {
+            pos += 1;
+        } else {
+            break;
+        }
+    }
+    if pos < end && is_tok_rparen(toks, pos) {
+        pos += 1;
+    }
+    ArgsRes { args, next_pos: pos }
+}
+
+pub fn parse_expr(toks: &Vec<PyToken>, start: usize, end: usize) -> ExprRes {
+    if start >= end {
+        return ExprRes { expr: PyExpr.Other, next_pos: start };
+    }
+    let first_line = toks[start].line;
+    let res = match &toks[start].kind {
+        &PyTokKind.StrLit => ExprRes {
+            expr: PyExpr.Str(str_util.clone_string(&toks[start].text)),
+            next_pos: start + 1,
+        },
+        &PyTokKind.BoolLit => ExprRes {
+            expr: PyExpr.Bool(str_eq(toks[start].text.as_str(), "True")),
+            next_pos: start + 1,
+        },
+        &PyTokKind.LBracket => {
+            let mut pos = start + 1;
+            let mut items: Vec<PyExpr> = Vec.new();
+            while pos < end && !is_tok_rbracket(toks, pos) {
+                let er = parse_expr(toks, pos, end);
+                items.push(er.expr);
+                pos = er.next_pos;
+                if pos < end && is_tok_comma(toks, pos) {
+                    pos += 1;
+                } else {
+                    break;
+                }
+            }
+            if pos < end && is_tok_rbracket(toks, pos) {
+                pos += 1;
+            }
+            ExprRes { expr: PyExpr.List(items), next_pos: pos }
+        }
+        &PyTokKind.LParen => {
+            let mut pos = start + 1;
+            if pos < end && is_tok_rparen(toks, pos) {
+                ExprRes { expr: PyExpr.Tuple { items: Vec.new(), line: first_line }, next_pos: pos + 1 }
+            } else {
+                let first = parse_expr(toks, pos, end);
+                pos = first.next_pos;
+                if pos < end && is_tok_comma(toks, pos) {
+                    let mut items: Vec<PyExpr> = Vec.new();
+                    items.push(first.expr);
+                    while pos < end && is_tok_comma(toks, pos) {
+                        pos += 1;
+                        if pos >= end || is_tok_rparen(toks, pos) {
+                            break;
+                        }
+                        let er = parse_expr(toks, pos, end);
+                        items.push(er.expr);
+                        pos = er.next_pos;
+                    }
+                    if pos < end && is_tok_rparen(toks, pos) {
+                        pos += 1;
+                    }
+                    ExprRes { expr: PyExpr.Tuple { items, line: first_line }, next_pos: pos }
+                } else {
+                    if pos < end && is_tok_rparen(toks, pos) {
+                        pos += 1;
+                    }
+                    ExprRes { expr: first.expr, next_pos: pos }
+                }
+            }
+        }
+        &PyTokKind.LBrace => {
+            let mut pos = start + 1;
+            let mut pairs: Vec<PyDictPair> = Vec.new();
+            while pos < end && !is_tok_rbrace(toks, pos) {
+                let ke = parse_expr(toks, pos, end);
+                pos = ke.next_pos;
+                if pos < end && is_tok_colon(toks, pos) {
+                    pos += 1;
+                    let ve = parse_expr(toks, pos, end);
+                    pos = ve.next_pos;
+                    match ke.expr {
+                        PyExpr.Str(ks) => pairs.push(PyDictPair { key: ks, val: ve.expr }),
+                        _ => {}
+                    }
+                } else {
+                    pos = skip_balanced(toks, pos, end);
+                }
+                if pos < end && is_tok_comma(toks, pos) {
+                    pos += 1;
+                } else {
+                    break;
+                }
+            }
+            if pos < end && is_tok_rbrace(toks, pos) {
+                pos += 1;
+            }
+            ExprRes { expr: PyExpr.Dict(pairs), next_pos: pos }
+        }
+        &PyTokKind.Ident => {
+            match read_dotted_name(toks, start, end) {
+                Option.Some(dn) => {
+                    if dn.next_pos < end && is_tok_lparen(toks, dn.next_pos) {
+                        let ar = parse_call_args(toks, dn.next_pos, end);
+                        ExprRes {
+                            expr: PyExpr.Call {
+                                func: dn.name,
+                                args: ar.args,
+                                line: first_line,
+                            },
+                            next_pos: ar.next_pos,
+                        }
+                    } else {
+                        let np = skip_balanced(toks, dn.next_pos, end);
+                        ExprRes { expr: PyExpr.Other, next_pos: np }
+                    }
+                }
+                Option.None => {
+                    let np = skip_balanced(toks, start, end);
+                    ExprRes { expr: PyExpr.Other, next_pos: np }
+                }
+            }
+        }
+        _ => {
+            let np = skip_balanced(toks, start, end);
+            return ExprRes { expr: PyExpr.Other, next_pos: np };
+        }
+    };
+
+    if res.next_pos < end && !is_expr_delim(toks, res.next_pos) {
+        let np = skip_balanced(toks, res.next_pos, end);
+        return ExprRes { expr: PyExpr.Other, next_pos: np };
+    }
+    res
+}
+
+fn find_indented_block_end(toks: &Vec<PyToken>, body_start: usize, limit: usize, header_col: usize) -> usize {
+    let mut pos = body_start;
+    while pos < limit {
+        match &toks[pos].kind {
+            &PyTokKind.Eof => return pos,
+            &PyTokKind.Newline => { pos += 1; }
+            _ => {
+                if toks[pos].col <= header_col {
+                    return pos;
+                }
+                pos = skip_to_newline(toks, pos, limit);
+            }
+        }
+    }
+    pos
+}
+
+struct DecRes {
+    dec: PyDecorator,
+    next_pos: usize,
+}
+
+fn parse_decorator(source: &str, toks: &Vec<PyToken>, at_pos: usize, limit: usize) -> DecRes {
+    let line = toks[at_pos].line;
+    let start_byte = toks[at_pos].start_byte;
+    let mut pos = at_pos + 1;
+    let mut fn_name = String.new();
+    let mut args: Vec<PyCallArg> = Vec.new();
+
+    match read_dotted_name(toks, pos, limit) {
+        Option.Some(dn) => {
+            fn_name = dn.name;
+            pos = dn.next_pos;
+            if pos < limit && is_tok_lparen(toks, pos) {
+                let ar = parse_call_args(toks, pos, limit);
+                args = ar.args;
+                pos = ar.next_pos;
+            }
+        }
+        Option.None => {}
+    }
+
+    let line_end_tok = skip_to_newline(toks, pos, limit);
+    // Extract exact first line of decorator from source (from '@' up to '\n' or end of decorator)
+    let end_byte = if line_end_tok > at_pos {
+        toks[line_end_tok - 1].end_byte
+    } else {
+        toks[at_pos].end_byte
+    };
+    let sbytes = source.as_bytes();
+    let mut fl_end = start_byte;
+    let cap = if end_byte > sbytes.len() { sbytes.len() } else { end_byte };
+    while fl_end < cap && sbytes[fl_end] != 10 {
+        fl_end += 1;
+    }
+    let first_line_text = str_util.trim_str(str_util.slice_str(source, start_byte, fl_end).as_str());
+
+    DecRes {
+        dec: PyDecorator {
+            first_line_text,
+            fn_name,
+            args,
+            line,
+        },
+        next_pos: line_end_tok,
+    }
+}
+
+fn body_calls_super_tokens(toks: &Vec<PyToken>, start: usize, end: usize) -> bool {
+    let mut pos = start;
+    while pos < end {
+        // Do not descend into nested class definitions
+        if is_tok_kind_ident(toks, pos, "class") {
+            let cls_col = toks[pos].col;
+            let after_hdr = skip_to_newline(toks, pos, end);
+            pos = find_indented_block_end(toks, after_hdr, end, cls_col);
+            continue;
+        }
+        if is_tok_kind_ident(toks, pos, "super") && pos + 1 < end && is_tok_lparen(toks, pos + 1) {
+            // Ensure it's not an attribute like `foo.super(`
+            let is_attr = pos > start && match &toks[pos - 1].kind {
+                &PyTokKind.Dot => true,
+                _ => false,
+            };
+            if !is_attr {
+                return true;
+            }
+        }
+        pos += 1;
+    }
+    false
+}
+
+fn parse_class_body(
+    source: &str,
+    toks: &Vec<PyToken>,
+    body_start: usize,
+    body_end: usize,
+    class_col: usize,
+) -> (Vec<PyAssign>, Vec<PyMethod>) {
+    let mut assignments: Vec<PyAssign> = Vec.new();
+    let mut methods: Vec<PyMethod> = Vec.new();
+
+    // Find member indent column (first non-newline token inside body)
+    let mut pos = body_start;
+    while pos < body_end && is_tok_nl_or_eof(toks, pos) {
+        pos += 1;
+    }
+    if pos >= body_end || toks[pos].col <= class_col {
+        return (assignments, methods);
+    }
+    let member_col = toks[pos].col;
+
+    let mut pending_decs: Vec<PyDecorator> = Vec.new();
+
+    while pos < body_end {
+        if is_tok_nl_or_eof(toks, pos) {
+            pos += 1;
+            continue;
+        }
+        if toks[pos].col != member_col {
+            pending_decs = Vec.new();
+            pos = skip_to_newline(toks, pos, body_end);
+            continue;
+        }
+
+        let is_at = match &toks[pos].kind {
+            &PyTokKind.At => true,
+            _ => false,
+        };
+        if is_at {
+            let dr = parse_decorator(source, toks, pos, body_end);
+            pending_decs.push(dr.dec);
+            pos = dr.next_pos;
+            continue;
+        }
+
+        // Handle `def` or `async def`
+        let mut def_pos = pos;
+        if is_tok_kind_ident(toks, pos, "async") && pos + 1 < body_end && is_tok_kind_ident(toks, pos + 1, "def") {
+            def_pos = pos + 1;
+        }
+        if is_tok_kind_ident(toks, def_pos, "def") && def_pos + 1 < body_end {
+            let mline = toks[pos].line;
+            let mname = str_util.clone_string(&toks[def_pos + 1].text);
+            let mut scan = def_pos + 2;
+            let mut params = str_util.make_string("()");
+            if scan < body_end && is_tok_lparen(toks, scan) {
+                let p_start_byte = toks[scan].start_byte;
+                let mut depth: i32 = 1;
+                scan += 1;
+                while scan < body_end && depth > 0 {
+                    match &toks[scan].kind {
+                        &PyTokKind.LParen => { depth += 1; }
+                        &PyTokKind.RParen => { depth -= 1; }
+                        _ => {}
+                    }
+                    scan += 1;
+                }
+                let p_end_byte = toks[scan - 1].end_byte;
+                let raw_params = str_util.slice_str(source, p_start_byte, p_end_byte);
+                params = str_util.normalize_whitespace(raw_params.as_str());
+            }
+            // Check inline single-line body (`def foo(self): return super().foo()`)
+            let mut colon_pos = scan;
+            while colon_pos < body_end && !is_tok_colon(toks, colon_pos) && !is_tok_nl_or_eof(toks, colon_pos) {
+                colon_pos += 1;
+            }
+            let after_hdr = skip_to_newline(toks, colon_pos, body_end);
+            let m_end = if colon_pos + 1 < body_end && !is_tok_nl_or_eof(toks, colon_pos + 1) {
+                // Single-line body on same line
+                after_hdr
+            } else {
+                find_indented_block_end(toks, after_hdr, body_end, member_col)
+            };
+            let m_body_start = if colon_pos + 1 < after_hdr { colon_pos + 1 } else { after_hdr };
+            let calls_super = body_calls_super_tokens(toks, m_body_start, m_end);
+            let decs = pending_decs;
+            pending_decs = Vec.new();
+            methods.push(PyMethod {
+                name: mname,
+                params,
+                decorators: decs,
+                calls_super,
+                line: mline,
+                body_start_tok: m_body_start,
+                body_end_tok: m_end,
+            });
+            pos = m_end;
+            continue;
+        }
+
+        // Check nested class inside class (skip its body)
+        if is_tok_kind_ident(toks, pos, "class") {
+            pending_decs = Vec.new();
+            let after_hdr = skip_to_newline(toks, pos, body_end);
+            pos = find_indented_block_end(toks, after_hdr, body_end, member_col);
+            continue;
+        }
+
+        pending_decs = Vec.new();
+
+        // Check class-body assignment: `ident = expr` or PEP 526 annotated `ident: Type = expr`
+        let is_ident_start = match &toks[pos].kind {
+            &PyTokKind.Ident => true,
+            _ => false,
+        };
+        if is_ident_start && pos + 1 < body_end {
+            let mut rhs_start: Option<usize> = Option.None;
+            if is_tok_eq(toks, pos + 1) {
+                rhs_start = Option.Some(pos + 2);
+            } else if is_tok_colon(toks, pos + 1) {
+                // Scan forward through type annotation (respecting [], (), {} nesting) for top-level `=`
+                let mut scan = pos + 2;
+                let mut depth: i32 = 0;
+                while scan < body_end {
+                    if depth == 0 && is_tok_nl_or_eof(toks, scan) {
+                        break;
+                    }
+                    if depth == 0 && is_tok_eq(toks, scan) {
+                        rhs_start = Option.Some(scan + 1);
+                        break;
+                    }
+                    match &toks[scan].kind {
+                        &PyTokKind.LParen => { depth += 1; }
+                        &PyTokKind.LBracket => { depth += 1; }
+                        &PyTokKind.LBrace => { depth += 1; }
+                        &PyTokKind.RParen => { if depth > 0 { depth -= 1; } }
+                        &PyTokKind.RBracket => { if depth > 0 { depth -= 1; } }
+                        &PyTokKind.RBrace => { if depth > 0 { depth -= 1; } }
+                        _ => {}
+                    }
+                    scan += 1;
+                }
+            }
+            match rhs_start {
+                Option.Some(rs) => {
+                    let attr_name = str_util.clone_string(&toks[pos].text);
+                    let aline = toks[pos].line;
+                    let er = parse_expr(toks, rs, body_end);
+                    assignments.push(PyAssign {
+                        target: attr_name,
+                        line: aline,
+                        rhs: er.expr,
+                    });
+                    pos = skip_to_newline(toks, er.next_pos, body_end);
+                    continue;
+                }
+                Option.None => {}
+            }
+        }
+
+        pos = skip_to_newline(toks, pos, body_end);
+    }
+
+    (assignments, methods)
+}
+
+/// Parses all top-level classes in a Python source file.
+pub fn parse_top_level_classes(source: &str) -> Vec<PyClass> {
+    let toks = tokenize_python(source);
+    let len = toks.len();
+    let mut classes: Vec<PyClass> = Vec.new();
+    let mut pending_decs: Vec<PyDecorator> = Vec.new();
+    let mut pos: usize = 0;
+
+    while pos < len {
+        if is_tok_nl_or_eof(&toks, pos) {
+            pos += 1;
+            continue;
+        }
+        if toks[pos].col != 0 {
+            pending_decs = Vec.new();
+            pos = skip_to_newline(&toks, pos, len);
+            continue;
+        }
+
+        let is_at = match &toks[pos].kind {
+            &PyTokKind.At => true,
+            _ => false,
+        };
+        if is_at {
+            let dr = parse_decorator(source, &toks, pos, len);
+            pending_decs.push(dr.dec);
+            pos = dr.next_pos;
+            continue;
+        }
+
+        if is_tok_kind_ident(&toks, pos, "class") && pos + 1 < len {
+            let cline = toks[pos].line;
+            let cname = str_util.clone_string(&toks[pos + 1].text);
+            let mut scan = pos + 2;
+            let mut bases: Vec<String> = Vec.new();
+
+            if scan < len && is_tok_lparen(&toks, scan) {
+                scan += 1;
+                let mut arg_start_byte: usize = 0;
+                let mut have_arg = false;
+                let mut depth: i32 = 0;
+                while scan < len {
+                    if depth == 0 && (is_tok_comma(&toks, scan) || is_tok_rparen(&toks, scan)) {
+                        if have_arg {
+                            let arg_end_byte = toks[scan - 1].end_byte;
+                            let base_txt = str_util.trim_str(
+                                str_util.slice_str(source, arg_start_byte, arg_end_byte).as_str(),
+                            );
+                            if base_txt.len() > 0 {
+                                bases.push(base_txt);
+                            }
+                            have_arg = false;
+                        }
+                        if is_tok_rparen(&toks, scan) {
+                            scan += 1;
+                            break;
+                        }
+                        scan += 1;
+                        continue;
+                    }
+                    if !have_arg {
+                        arg_start_byte = toks[scan].start_byte;
+                        have_arg = true;
+                    }
+                    match &toks[scan].kind {
+                        &PyTokKind.LParen => { depth += 1; }
+                        &PyTokKind.LBracket => { depth += 1; }
+                        &PyTokKind.LBrace => { depth += 1; }
+                        &PyTokKind.RParen => { if depth > 0 { depth -= 1; } }
+                        &PyTokKind.RBracket => { if depth > 0 { depth -= 1; } }
+                        &PyTokKind.RBrace => { if depth > 0 { depth -= 1; } }
+                        _ => {}
+                    }
+                    scan += 1;
+                }
+            }
+
+            let body_start = skip_to_newline(&toks, scan, len);
+            let body_end = find_indented_block_end(&toks, body_start, len, 0);
+            let (assignments, methods) = parse_class_body(source, &toks, body_start, body_end, 0);
+            let decs = pending_decs;
+            pending_decs = Vec.new();
+
+            classes.push(PyClass {
+                name: cname,
+                line: cline,
+                base_classes: bases,
+                decorators: decs,
+                assignments,
+                methods,
+                body_start_tok: body_start,
+                body_end_tok: body_end,
+            });
+            pos = body_end;
+            continue;
+        }
+
+        pending_decs = Vec.new();
+        pos = skip_to_newline(&toks, pos, len);
+    }
+
+    classes
+}
+
+/// Scans all calls matching any suffix in `suffixes` (e.g. `".ref"`, `"get_param"`,
+/// `"set_param"`) across the entire Python source file.
+pub fn find_calls_by_method_name(source: &str, method_names: &Vec<String>) -> Vec<PyCallHit> {
+    let toks = tokenize_python(source);
+    let len = toks.len();
+    let mut hits: Vec<PyCallHit> = Vec.new();
+    let mut pos: usize = 0;
+
+    while pos < len {
+        let is_ident = match &toks[pos].kind {
+            &PyTokKind.Ident => true,
+            _ => false,
+        };
+        if is_ident && pos + 1 < len && is_tok_lparen(&toks, pos + 1) {
+            let mname = toks[pos].text.as_str();
+            if str_util.vec_contains_str(method_names, mname) {
+                // Reconstruct dotted receiver if preceded by `.`
+                let mut start = pos;
+                while start >= 2 {
+                    let prev_dot = match &toks[start - 1].kind {
+                        &PyTokKind.Dot => true,
+                        _ => false,
+                    };
+                    let prev_id = match &toks[start - 2].kind {
+                        &PyTokKind.Ident => true,
+                        _ => false,
+                    };
+                    if prev_dot && prev_id {
+                        start -= 2;
+                    } else {
+                        break;
+                    }
+                }
+                let mut full_fn = String.new();
+                let mut k = start;
+                while k <= pos {
+                    full_fn.push_str(toks[k].text.as_str());
+                    k += 1;
+                }
+                let ar = parse_call_args(&toks, pos + 1, len);
+                hits.push(PyCallHit {
+                    func: full_fn,
+                    args: ar.args,
+                    line: toks[pos].line,
+                });
+            }
+        }
+        pos += 1;
+    }
+    hits
+}
+
+pub fn expr_as_str(e: &PyExpr) -> Option<String> {
+    match e {
+        &PyExpr.Str(ref s) => Option.Some(str_util.clone_string(s)),
+        _ => Option.None,
+    }
+}
+
+pub fn expr_as_bool(e: &PyExpr) -> Option<bool> {
+    match e {
+        &PyExpr.Bool(b) => Option.Some(b),
+        _ => Option.None,
+    }
+}
+
+pub fn expr_as_str_list(e: &PyExpr) -> Vec<String> {
+    let mut out: Vec<String> = Vec.new();
+    match e {
+        &PyExpr.List(ref items) => {
+            for i in 0usize..items.len() {
+                match expr_as_str(&items[i]) {
+                    Option.Some(s) => out.push(s),
+                    Option.None => {}
+                }
+            }
+        }
+        &PyExpr.Tuple { ref items, line: _ } => {
+            for i in 0usize..items.len() {
+                match expr_as_str(&items[i]) {
+                    Option.Some(s) => out.push(s),
+                    Option.None => {}
+                }
+            }
+        }
+        _ => {}
+    }
+    out
+}

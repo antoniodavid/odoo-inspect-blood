@@ -55,7 +55,7 @@ struct DiscoveredAddon {
     path: String,
 }
 
-fn find_module_idx(modules: &Vec<ModuleInfo>, name: &str) -> Option<usize> {
+pub fn find_module_idx(modules: &Vec<ModuleInfo>, name: &str) -> Option<usize> {
     // Modules are kept sorted by name; binary search gives O(log N) lookup.
     let mut lo: usize = 0;
     let mut hi: usize = modules.len();
@@ -71,6 +71,110 @@ fn find_module_idx(modules: &Vec<ModuleInfo>, name: &str) -> Option<usize> {
         }
     }
     Option.None
+}
+
+pub fn has_local_modules(graph: &ModuleGraph) -> bool {
+    for i in 0usize..graph.modules.len() {
+        if graph.modules[i].is_local {
+            return true;
+        }
+    }
+    false
+}
+
+pub fn is_local_module(graph: &ModuleGraph, mod_name: &str) -> bool {
+    match find_module_idx(&graph.modules, mod_name) {
+        Option.Some(idx) => graph.modules[idx].is_local,
+        Option.None => false,
+    }
+}
+
+pub fn resolve_file_path(graph: &ModuleGraph, mod_name: &str, rel_file: &str) -> String / {effects.ReadOnlyAudit} {
+    match find_module_idx(&graph.modules, mod_name) {
+        Option.Some(idx) => {
+            let joined = str_util.path_join(graph.modules[idx].path.as_str(), rel_file);
+            posix.canonical_or_own(joined.as_str())
+        }
+        Option.None => str_util.make_string(rel_file),
+    }
+}
+
+pub fn order_index_of(graph: &ModuleGraph, mod_name: &str) -> usize {
+    for i in 0usize..graph.load_order.len() {
+        if str_eq(graph.load_order[i].as_str(), mod_name) {
+            return i;
+        }
+    }
+    graph.load_order.len()
+}
+
+pub fn transitive_depends_vec(graph: &ModuleGraph, mod_name: &str) -> Vec<String> {
+    let n = graph.modules.len();
+    let root_idx = match find_module_idx(&graph.modules, mod_name) {
+        Option.Some(idx) => idx,
+        Option.None => return Vec.new(),
+    };
+    let base_idx = find_module_idx(&graph.modules, "base");
+    let mut visited: Vec<bool> = Vec.new();
+    for step in 0usize..n {
+        visited.push(false);
+    }
+    let mut stack: Vec<usize> = Vec.new();
+    stack.push(root_idx);
+    while stack.len() > 0 {
+        let cur = match stack.pop() {
+            Option.Some(c) => c,
+            Option.None => { break; }
+        };
+        if visited[cur] {
+            continue;
+        }
+        visited[cur] = true;
+        let deps = &graph.modules[cur].manifest.depends;
+        for j in 0usize..deps.len() {
+            match find_module_idx(&graph.modules, deps[j].as_str()) {
+                Option.Some(didx) => {
+                    if !visited[didx] {
+                        stack.push(didx);
+                    }
+                }
+                Option.None => {}
+            }
+        }
+        match base_idx {
+            Option.Some(bidx) => {
+                if cur != bidx && !visited[bidx] {
+                    stack.push(bidx);
+                }
+            }
+            Option.None => {}
+        }
+    }
+    let mut out: Vec<String> = Vec.new();
+    for i in 0usize..n {
+        if visited[i] {
+            out.push(str_util.clone_string(&graph.modules[i].name));
+        }
+    }
+    out
+}
+
+pub fn scope_module_names(graph: &ModuleGraph, scope_mod: &Option<String>) -> Result<Vec<String>, String> {
+    match scope_mod {
+        &Option.Some(ref scope) => {
+            match deps_report(graph, scope.as_str()) {
+                Result.Ok(r) => {
+                    let mut names: Vec<String> = Vec.new();
+                    for i in 0usize..r.search_universe.len() {
+                        names.push(str_util.clone_string(&r.search_universe[i].name));
+                    }
+                    Result.Ok(names)
+                }
+                Result.Err(e) => Result.Err(e),
+            }
+        }
+        &Option.None => Result.Ok(str_util.clone_vec_string(&graph.load_order)),
+    }
 }
 
 fn sort_modules_by_name(modules: &mut Vec<ModuleInfo>) {
