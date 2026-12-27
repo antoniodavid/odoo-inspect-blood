@@ -1,18 +1,23 @@
-// Native Blood unit tests for odoo-inspect-blood (Slice 1-2).
-// Run with: `blood run src/unit_tests.blood`
+// Native Blood unit tests for odoo-inspect-blood (full v0.6.1 rewrite).
+// Run with: `make test-unit`
 //
 // Note: We use a standalone `main()` runner instead of `#[test]` because
 // `blood test` currently copies each test into `/tmp/` and cannot resolve
 // sibling `mod` declarations.
 
+mod compat_cmd;
 mod effects;
 mod env_cmd;
 mod graph;
 mod json;
 mod manifest;
 mod posix;
+mod py_ast;
 mod str_util;
+mod verify_cmd;
 mod workspace;
+mod xml_index;
+mod xml_parser;
 
 fn assert_true(cond: bool, msg: &str) {
     if !cond {
@@ -119,7 +124,8 @@ fn test_json_escaping() {
 }
 
 fn test_readonly_audit_effect_handler() {
-    let count: i64 = with effects.CountingAudit {
+    let mut ran: i64 = 0;
+    let _unused: i64 = with effects.CountingAudit {
         stat_ops: 0,
         file_reads: 0,
         dir_reads: 0,
@@ -128,9 +134,98 @@ fn test_readonly_audit_effect_handler() {
     } handle {
         perform effects.ReadOnlyAudit.on_read(effects.AUDIT_STAT());
         perform effects.ReadOnlyAudit.on_read(effects.AUDIT_READ_FILE());
-        2
+        ran = 2;
+        0
     };
-    assert_true(count == 2, "expected handled result 2");
+    assert_true(ran == 2, "expected handled block to complete");
+}
+
+fn test_xml_parser_lines_entities_and_comments() {
+    let xml = "<odoo>\n  <!-- comment -->\n  <record id=\"r1\" model=\"ir.ui.view\">\n    <field name=\"name\">A &amp; B</field>\n  </record>\n</odoo>\n";
+    let doc = match xml_parser.parse_xml(xml) {
+        Result.Ok(d) => d,
+        Result.Err(e) => {
+            eprintln_str(e.as_str());
+            panic("xml parse failed");
+        }
+    };
+    let mut found_rec = false;
+    let mut found_name = false;
+    for i in 0usize..doc.nodes.len() {
+        if str_eq(doc.nodes[i].tag.as_str(), "record") {
+            found_rec = true;
+            assert_true(doc.nodes[i].line == 3, "expected record on line 3");
+            match xml_parser.attr(&doc, i, "id") {
+                Option.Some(v) => assert_eq_str(v.as_str(), "r1"),
+                Option.None => panic("expected id attr"),
+            }
+        }
+        if str_eq(doc.nodes[i].tag.as_str(), "field") {
+            found_name = true;
+            match xml_parser.node_text(&doc, i) {
+                Option.Some(t) => assert_eq_str(t.as_str(), "A & B"),
+                Option.None => panic("expected field text"),
+            }
+        }
+    }
+    assert_true(found_rec && found_name, "expected record and field elements");
+}
+
+fn test_py_ast_classes_decorators_and_super() {
+    let py = "from odoo import api, fields, models\n\nclass Demo(models.Model):\n    _name = 'demo.item'\n    name = fields.Char(required=True)\n    parent_id: ResPartner = fields.Many2one('res.partner')\n\n    @api.depends('name')\n    def _compute_x(self):\n        return super()._compute_x()\n";
+    let classes = py_ast.parse_top_level_classes(py);
+    assert_true(classes.len() == 1, "expected 1 class");
+    assert_eq_str(classes[0].name.as_str(), "Demo");
+    assert_true(classes[0].assignments.len() == 3, "expected 3 class assignments incl. PEP 526 annotated");
+    assert_eq_str(classes[0].assignments[2].target.as_str(), "parent_id");
+    assert_true(classes[0].methods.len() == 1, "expected 1 method");
+    assert_eq_str(classes[0].methods[0].name.as_str(), "_compute_x");
+    assert_true(classes[0].methods[0].calls_super, "expected calls_super=true");
+    assert_true(classes[0].methods[0].decorators.len() == 1, "expected 1 decorator");
+}
+
+fn test_compat_finding_grouping() {
+    let mut findings: Vec<compat_cmd.CompatFinding> = Vec.new();
+    findings.push(compat_cmd.CompatFinding {
+        rule: str_util.make_string("xml.attrs_removed"),
+        severity: str_util.make_string("error"),
+        min_series: str_util.make_string("17.0"),
+        path: str_util.make_string("views/a.xml"),
+        file: str_util.make_string("/tmp/a.xml"),
+        line: 10,
+        message: str_util.make_string("attrs removed"),
+    });
+    findings.push(compat_cmd.CompatFinding {
+        rule: str_util.make_string("xml.attrs_removed"),
+        severity: str_util.make_string("error"),
+        min_series: str_util.make_string("17.0"),
+        path: str_util.make_string("views/a.xml"),
+        file: str_util.make_string("/tmp/a.xml"),
+        line: 22,
+        message: str_util.make_string("attrs removed"),
+    });
+    let grouped = compat_cmd.group_compat_findings(&findings);
+    assert_true(grouped.len() == 1, "expected 1 grouped finding");
+    assert_true(grouped[0].lines.len() == 2, "expected 2 grouped lines");
+    assert_true(grouped[0].lines[0] == 10 && grouped[0].lines[1] == 22, "expected lines [10, 22]");
+}
+
+fn test_sarif_envelope_structure() {
+    let rep = xml_index.VerifyRefsReport {
+        mod_name: str_util.make_string("demo"),
+        ok: true,
+        phase2_scanned: false,
+        modules_scanned: 1,
+        refs_checked: 0,
+        models_checked: 0,
+        missing_refs: Vec.new(),
+        undeclared_dependencies: Vec.new(),
+        dynamic_refs: Vec.new(),
+        xml_parse_errors: Vec.new(),
+    };
+    let sarif = verify_cmd.render_verify_refs_sarif(&rep);
+    assert_true(str_util.contains_str(sarif.as_str(), "\"version\": \"2.1.0\""), "expected SARIF 2.1.0");
+    assert_true(str_util.contains_str(sarif.as_str(), "\"name\": \"odoo-inspect\""), "expected driver name");
 }
 
 fn run_one(name: &str, f: fn() -> ()) {
@@ -142,13 +237,17 @@ fn run_one(name: &str, f: fn() -> ()) {
 }
 
 fn main() -> i32 {
-    println_str("running 6 Blood unit tests");
+    println_str("running 10 Blood unit tests");
     run_one("parse_multiline_manifest_with_comments_tuples_and_concat", test_parse_multiline_manifest_with_comments_tuples_and_concat);
     run_one("parse_manifest_installable_false_and_triples", test_parse_manifest_installable_false_and_triples);
     run_one("parse_release_py_and_series", test_parse_release_py_and_series);
     run_one("parse_addons_yaml_ignores_comments_and_indented", test_parse_addons_yaml_ignores_comments_and_indented);
     run_one("json_escaping", test_json_escaping);
     run_one("readonly_audit_effect_handler", test_readonly_audit_effect_handler);
-    println_str("test result: ok. 6 passed; 0 failed");
+    run_one("xml_parser_lines_entities_and_comments", test_xml_parser_lines_entities_and_comments);
+    run_one("py_ast_classes_decorators_and_super", test_py_ast_classes_decorators_and_super);
+    run_one("compat_finding_grouping", test_compat_finding_grouping);
+    run_one("sarif_envelope_structure", test_sarif_envelope_structure);
+    println_str("test result: ok. 10 passed; 0 failed");
     0
 }

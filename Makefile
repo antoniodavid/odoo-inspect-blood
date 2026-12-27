@@ -11,18 +11,18 @@ check:
 
 build:
 	@mkdir -p build
-	$(BLOOD) build src/main.blood -o $(BIN)
+	$(BLOOD) build --no-cache src/main.blood -o $(BIN)
 
 release:
 	@mkdir -p build
-	$(BLOOD) build --release src/main.blood -o $(BIN)
+	$(BLOOD) build --release --no-cache src/main.blood -o $(BIN)
 
 test-unit:
 	@mkdir -p build
 	$(BLOOD) build --no-cache src/unit_tests.blood -o build/unit_tests
 	./build/unit_tests
 
-test-parity: build
+test-parity: release
 	python3 tests/parity_e2e.py --blood ./$(BIN) --rust $(RUST_BIN)
 
 test: check test-unit test-parity
