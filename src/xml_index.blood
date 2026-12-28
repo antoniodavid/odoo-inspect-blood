@@ -502,11 +502,36 @@ priv fn build_descendant_tree(
     out
 }
 
+priv fn scan_modules_xml_parallel(
+    g: odoo_inspect.graph.ModuleGraph,
+    module_names: Vec<str>,
+    resolve_paths: bool,
+) -> Vec<(str, ModuleXmlScan)> needs { std.sys.Fs, std.tasks.Tasks } {
+    let workers = odoo_inspect.util.eff_workers(g.jobs, module_names.len())
+    std.tasks.for_n_bounded(module_names.len(), workers, { i =>
+        let mname = module_names[i]
+        let idx = match g.name_to_idx.lookup(mname) {
+            .Some(v) => v,
+            .None => return (mname.clone(), ModuleXmlScan { defs: [], extra_xmlids: [], refs: [], parse_errors: [] }),
+        }
+        let m = g.modules[idx]
+        let scan = scan_module_xml(m.name, m.path, m.manifest.data, m.manifest.demo)
+        if resolve_paths {
+            let is_loc = m.is_local
+            for di in 0..scan.defs.len() {
+                scan.defs[di].is_local = is_loc
+                scan.defs[di].path = odoo_inspect.graph.resolve_file_path(g, scan.defs[di].mod_name, scan.defs[di].file)
+            }
+        }
+        (mname.clone(), scan)
+    })
+}
+
 pub fn inspect_xml_chain(
     g: odoo_inspect.graph.ModuleGraph,
     xmlid_input: str,
     scope_module: Option<str>,
-) -> XmlChainReport needs { std.sys.Fs } fails { odoo_inspect.util.AppError } {
+) -> XmlChainReport needs { std.sys.Fs, std.tasks.Tasks } fails { odoo_inspect.util.AppError } {
     let qualified_query: str = if xmlid_input.contains(".") {
         xmlid_input.clone()
     } else if scope_module is .Some(m) {
@@ -545,15 +570,9 @@ pub fn inspect_xml_chain(
     let children_map: Map<str, Vec<XmlDef>> = Map.new()
     let t_calls_in_map: Map<str, Set<str>> = Map.new()
 
-    for mname in module_names {
-        let idx = match g.name_to_idx.lookup(mname) { .Some(i) => i, .None => continue }
-        let m = g.modules[idx]
-        let scan = scan_module_xml(m.name, m.path, m.manifest.data, m.manifest.demo)
-        for def in move scan.defs {
-            let is_loc = odoo_inspect.graph.is_local_module(g, def.mod_name)
-            let full_path = odoo_inspect.graph.resolve_file_path(g, def.mod_name, def.file)
-            def.is_local = is_loc
-            def.path = full_path
+    let scans = scan_modules_xml_parallel(g, module_names, true)
+    for pair in move scans {
+        for def in move pair.1.defs {
             if def.inherit_id is .Some(parent) {
                 let list = match children_map.remove(parent) { .Some(v) => v, .None => [] }
                 list.push(clone_xmldef(def))
@@ -658,18 +677,14 @@ pub fn inspect_model_views(
     model: str,
     scope_module: Option<str>,
     only_local: bool,
-) -> ModelViewsReport needs { std.sys.Fs } fails { odoo_inspect.util.AppError } {
+) -> ModelViewsReport needs { std.sys.Fs, std.tasks.Tasks } fails { odoo_inspect.util.AppError } {
     let module_names = odoo_inspect.graph.scope_module_names(g, scope_module)?
     let by_xmlid: Map<str, XmlDef> = Map.new()
     let children_map: Map<str, Vec<XmlDef>> = Map.new()
 
-    for mname in module_names {
-        let idx = match g.name_to_idx.lookup(mname) { .Some(i) => i, .None => continue }
-        let m = g.modules[idx]
-        let scan = scan_module_xml(m.name, m.path, m.manifest.data, m.manifest.demo)
-        for def in move scan.defs {
-            def.is_local = odoo_inspect.graph.is_local_module(g, def.mod_name)
-            def.path = odoo_inspect.graph.resolve_file_path(g, def.mod_name, def.file)
+    let scans = scan_modules_xml_parallel(g, module_names, true)
+    for pair in move scans {
+        for def in move pair.1.defs {
             if def.inherit_id is .Some(parent) {
                 let list = match children_map.remove(parent) { .Some(v) => v, .None => [] }
                 list.push(clone_xmldef(def))
@@ -775,23 +790,22 @@ pub fn inspect_model_views(
     }
 }
 
-priv fn index_xmlids_for_modules(g: odoo_inspect.graph.ModuleGraph, module_names: Vec<str>) -> Map<str, str> needs { std.sys.Fs } {
+priv fn index_xmlids_for_modules(g: odoo_inspect.graph.ModuleGraph, module_names: Vec<str>) -> Map<str, str> needs { std.sys.Fs, std.tasks.Tasks } {
+    let scans = scan_modules_xml_parallel(g, module_names, false)
     let owners: Map<str, str> = Map.new()
-    for name in module_names {
-        let idx = match g.name_to_idx.lookup(name) { .Some(i) => i, .None => continue }
-        let m = g.modules[idx]
-        let scan = scan_module_xml(m.name, m.path, m.manifest.data, m.manifest.demo)
-        for def in scan.defs {
-            if !owners.contains(def.xmlid) { owners.insert(def.xmlid.clone(), name.clone()) }
+    for pair in move scans {
+        let name = pair.0
+        for def in move pair.1.defs {
+            if !owners.contains(def.xmlid) { owners.insert(def.xmlid, name.clone()) }
         }
-        for xid in scan.extra_xmlids {
-            if !owners.contains(xid) { owners.insert(xid.clone(), name.clone()) }
+        for xid in move pair.1.extra_xmlids {
+            if !owners.contains(xid) { owners.insert(xid, name.clone()) }
         }
     }
     owners
 }
 
-pub fn verify_refs(g: odoo_inspect.graph.ModuleGraph, mod_name: str) -> VerifyRefsReport needs { std.sys.Fs } fails { odoo_inspect.util.AppError } {
+pub fn verify_refs(g: odoo_inspect.graph.ModuleGraph, mod_name: str) -> VerifyRefsReport needs { std.sys.Fs, std.tasks.Tasks } fails { odoo_inspect.util.AppError } {
     verify_refs_with_models(g, mod_name, .None)?
 }
 
@@ -799,7 +813,7 @@ pub fn verify_refs_with_models(
     g: odoo_inspect.graph.ModuleGraph,
     mod_name: str,
     precomputed_models: Option<Set<str>>,
-) -> VerifyRefsReport needs { std.sys.Fs } fails { odoo_inspect.util.AppError } {
+) -> VerifyRefsReport needs { std.sys.Fs, std.tasks.Tasks } fails { odoo_inspect.util.AppError } {
     let info_idx = match g.name_to_idx.lookup(mod_name) {
         .Some(i) => i,
         .None => fail odoo_inspect.util.err("module '$mod_name' not found in resolved addons_path"),

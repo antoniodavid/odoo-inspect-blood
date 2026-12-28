@@ -249,26 +249,39 @@ priv fn resolve_view_model(xmlid: str, model_map: Map<str, str>, parent_map: Map
     .None
 }
 
+priv struct ViewHeaderHit {
+    xmlid: str
+    model: Option<str>
+    inherit_id: Option<str>
+}
+
 priv fn scan_field_view_usages(
     g: odoo_inspect.graph.ModuleGraph,
     module_names: Vec<str>,
     target_model: str,
     field: str,
-) -> Vec<FieldViewUsage> needs { std.sys.Fs } {
-    let entries: Vec<ViewUsageEntry> = []
-    for mod_name in module_names {
-        let idx = match g.name_to_idx.lookup(mod_name) { .Some(i) => i, .None => continue }
+) -> Vec<FieldViewUsage> needs { std.sys.Fs, std.tasks.Tasks } {
+    let workers = odoo_inspect.util.eff_workers(g.jobs, module_names.len())
+    let per_mod: Vec<Vec<ViewUsageEntry>> = std.tasks.for_n_bounded(module_names.len(), workers, { i =>
+        let mod_name = module_names[i]
+        let idx = match g.name_to_idx.lookup(mod_name) { .Some(v) => v, .None => return [] }
         let m = g.modules[idx]
         let xml_files = odoo_inspect.xml_index.manifest_xml_files(m.path, m.manifest.data, m.manifest.demo)
+        let local: Vec<ViewUsageEntry> = []
         for full in xml_files {
             let text = match odoo_inspect.util.read_file_lossy(full) { .Some(t) => t, .None => continue }
             if !text.contains(field) { continue }
             let doc = match odoo_inspect.xml_dom.parse_xml(text) { .Ok(d) => d, .Err(_) => continue }
             let rel = odoo_inspect.util.rel_path(full, m.path)
             for ve in move extract_view_field_usages(mod_name, rel, doc, field) {
-                entries.push(move ve)
+                local.push(move ve)
             }
         }
+        local
+    })
+    let entries: Vec<ViewUsageEntry> = []
+    for batch in move per_mod {
+        for ve in move batch { entries.push(move ve) }
     }
 
     let model_map: Map<str, str> = Map.new()
@@ -278,19 +291,19 @@ priv fn scan_field_view_usages(
         if e.inherit_id is .Some(ih) { parent_map.insert(e.xmlid.clone(), ih.clone()) }
     }
 
-    let need_headers = false
-    for e in entries {
+    let need_headers = for e in entries {
         if e.kind == "view" && e.target_model.is_none() {
             if e.inherit_id is .Some(pid) && !model_map.contains(pid) {
-                need_headers = true
-                break
+                break true
             }
         }
-    }
+    } else { false }
     if need_headers {
-        for mod_name in module_names {
-            let idx = match g.name_to_idx.lookup(mod_name) { .Some(i) => i, .None => continue }
+        let per_hdr: Vec<Vec<ViewHeaderHit>> = std.tasks.for_n_bounded(module_names.len(), workers, { i =>
+            let mod_name = module_names[i]
+            let idx = match g.name_to_idx.lookup(mod_name) { .Some(v) => v, .None => return [] }
             let m = g.modules[idx]
+            let local: Vec<ViewHeaderHit> = []
             for full in odoo_inspect.xml_index.manifest_xml_files(m.path, m.manifest.data, m.manifest.demo) {
                 let text = match odoo_inspect.util.read_file_lossy(full) { .Some(t) => t, .None => continue }
                 if !text.contains("ir.ui.view") { continue }
@@ -301,20 +314,36 @@ priv fn scan_field_view_usages(
                     let id = (odoo_inspect.xml_dom.attr(doc, nid, "id") ?? "").trim()
                     if id.is_empty() { continue }
                     let xmlid = odoo_inspect.xml_index.qualify_id(mod_name, id)
+                    let hm: Option<str> = .None
+                    let hp: Option<str> = .None
                     for cid in doc.nodes[nid].children {
                         if doc.nodes[cid].tag != "field" { continue }
                         let fnm = odoo_inspect.xml_dom.attr(doc, cid, "name") ?? ""
-                        if fnm == "model" && !model_map.contains(xmlid) {
+                        if fnm == "model" && hm.is_none() {
                             if odoo_inspect.xml_dom.node_text(doc, cid) is .Some(t) {
                                 let tt = t.trim()
-                                if !tt.is_empty() { model_map.insert(xmlid.clone(), tt) }
+                                if !tt.is_empty() { hm = .Some(tt) }
                             }
-                        } else if fnm == "inherit_id" && !parent_map.contains(xmlid) {
+                        } else if fnm == "inherit_id" && hp.is_none() {
                             if odoo_inspect.xml_dom.attr(doc, cid, "ref") is .Some(r) {
-                                parent_map.insert(xmlid.clone(), odoo_inspect.xml_index.qualify_id(mod_name, r.trim()))
+                                hp = .Some(odoo_inspect.xml_index.qualify_id(mod_name, r.trim()))
                             }
                         }
                     }
+                    if hm.is_some() || hp.is_some() {
+                        local.push(ViewHeaderHit { xmlid, model: hm, inherit_id: hp })
+                    }
+                }
+            }
+            local
+        })
+        for batch in move per_hdr {
+            for h in move batch {
+                if h.model is .Some(tm) && !model_map.contains(h.xmlid) {
+                    model_map.insert(h.xmlid.clone(), tm)
+                }
+                if h.inherit_id is .Some(ih) && !parent_map.contains(h.xmlid) {
+                    parent_map.insert(h.xmlid.clone(), ih)
                 }
             }
         }
@@ -329,11 +358,9 @@ priv fn scan_field_view_usages(
                 .None => false,
             }
         } else {
-            let ok = false
             for u in e.usages {
-                if u.1.starts_with("t-") || u.1.contains(dot_field) { ok = true; break }
-            }
-            ok
+                if u.1.starts_with("t-") || u.1.contains(dot_field) { break true }
+            } else { false }
         }
         if !include { continue }
         let is_loc = odoo_inspect.graph.is_local_module(g, e.mod_name)
@@ -378,7 +405,7 @@ pub fn inspect_field(
     target: str,
     scope_module: Option<str>,
     only_local: bool,
-) -> FieldReport needs { std.sys.Fs } fails { odoo_inspect.util.AppError } {
+) -> FieldReport needs { std.sys.Fs, std.tasks.Tasks } fails { odoo_inspect.util.AppError } {
     let (model, field) = split_model_symbol(target, "field")?
 
     let module_names: Vec<str> = match scope_module {
@@ -575,7 +602,7 @@ pub fn inspect_method(
     target: str,
     scope_module: Option<str>,
     only_local: bool,
-) -> MethodReport needs { std.sys.Fs } fails { odoo_inspect.util.AppError } {
+) -> MethodReport needs { std.sys.Fs, std.tasks.Tasks } fails { odoo_inspect.util.AppError } {
     let (model, method) = split_model_symbol(target, "method")?
     let q = odoo_inspect.model_cmd.ModelQuery {
         model: model.clone(),

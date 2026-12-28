@@ -260,12 +260,12 @@ priv fn parse_assets_dict(toks: Vec<Tok>, mut pos: u64) -> Vec<AssetEntry> {
             .None => { skip_value(toks, mut pos); continue },
         }
         if pos < toks.len() && toks[pos].kind is .Colon { pos += 1 }
-        if pos < toks.len() && (toks[pos].kind is .LBracket || toks[pos].kind is .LParen) {
+        if pos < toks.len() && (toks[pos].kind is .LBracket || toks[pos].kind is .LParen || toks[pos].kind is .LBrace) {
             pos += 1
             while pos < toks.len() {
                 let ik = toks[pos].kind
                 if ik is .Eof { break }
-                if ik is .RBracket || ik is .RParen { pos += 1; break }
+                if ik is .RBracket || ik is .RParen || ik is .RBrace { pos += 1; break }
                 if ik is .Comma { pos += 1; continue }
                 if ik is .Str {
                     if parse_concat_str(toks, mut pos) is .Some(p) {
@@ -278,7 +278,14 @@ priv fn parse_assets_dict(toks: Vec<Tok>, mut pos: u64) -> Vec<AssetEntry> {
                     }
                 } else if ik is .LParen || ik is .LBracket {
                     let parts = parse_str_list(toks, mut pos)
-                    if parts.len() == 2 {
+                    if parts.len() == 1 {
+                        out.push(AssetEntry {
+                            bundle: bundle.clone(),
+                            directive: .None,
+                            target: .None,
+                            path: parts[0].clone(),
+                        })
+                    } else if parts.len() == 2 {
                         out.push(AssetEntry {
                             bundle: bundle.clone(),
                             directive: .Some(parts[0].clone()),

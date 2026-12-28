@@ -307,6 +307,17 @@ pub fn tokenize_python(src: str) -> Vec<PyToken> {
     toks
 }
 
+priv fn is_dynamic_str_cont(toks: Vec<PyToken>, p: u64, end: u64) -> bool {
+    if p >= end { return false }
+    let tk = toks[p].kind
+    if tk is .Dot { return true }
+    if tk is .Other {
+        let tx = toks[p].text
+        if tx == "%" || tx == "+" || tx == "*" { return true }
+    }
+    false
+}
+
 priv fn is_nl_or_eof(toks: Vec<PyToken>, p: u64) -> bool {
     p >= toks.len() || toks[p].kind is .Newline || toks[p].kind is .Eof
 }
@@ -367,12 +378,15 @@ pub fn parse_expr(toks: Vec<PyToken>, start: u64, end: u64) -> (PyExpr, u64) {
     while p < end && toks[p].kind is .Newline { p += 1 }
     if p >= end || toks[p].kind is .Eof { return (.Other(""), p) }
 
-    // String (with implicit adjacent concatenation)
+    // String (with implicit adjacent concatenation; reject dynamic trailing %, +, *, .format(...))
     if toks[p].kind is .Str {
         let out = std.bytes.Bytes.new()
         while p < end && toks[p].kind is .Str {
             out.push_str(toks[p].text)
             p += 1
+        }
+        if is_dynamic_str_cont(toks, p, end) {
+            return (.Other(""), p)
         }
         return (.Str(std.text.from_utf8_lossy(out.view_of())), p)
     }
@@ -412,6 +426,9 @@ pub fn parse_expr(toks: Vec<PyToken>, start: u64, end: u64) -> (PyExpr, u64) {
                 p += 1
                 if !saw_comma && items.len() == 1 {
                     let only = items.pop() catch { std.NotFound { .. } => PyExpr.Other("") }
+                    if only is .Str(_) && is_dynamic_str_cont(toks, p, end) {
+                        return (.Other(""), p)
+                    }
                     return (only, p)
                 }
                 return (.Tuple { items, line: tline }, p)

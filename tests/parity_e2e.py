@@ -930,6 +930,45 @@ export class OldComp extends Component {
     check("cli_bad_subcommand", ["no-such-command"], expect_code=2)
     check("cli_bad_root", ["--root", "/nonexistent_odoo_inspect_root_xyz", "env"], expect_code=2)
     check("cli_sarif_rejected_on_env", ["--format", "sarif", "env"], expect_code=2)
+    check("cli_mismatched_flag_on_env", ["env", "--bundle", "web.assets_backend"], expect_code=2)
+
+    # 19. Real-world edge-case regressions: set-literal assets, dynamic config keys, parallel determinism
+    with tempfile.TemporaryDirectory() as td:
+        root = Path(td)
+        loc = root / "loc"
+        write_file(
+            loc / "edge_mod/__manifest__.py",
+            """{
+    'name': 'Edge Mod',
+    'version': '19.0.1.0.0',
+    'depends': [],
+    'assets': {
+        'web.assets_backend': {
+            'edge_mod/static/src/core/*',
+        },
+    },
+}
+""",
+        )
+        write_file(
+            loc / "edge_mod/models/cfg.py",
+            """from odoo import models
+
+class Cfg(models.Model):
+    _name = 'edge.cfg'
+    def demo(self):
+        icp = self.env['ir.config_parameter'].sudo()
+        icp.get_param('edge.static_key', False)
+        icp.get_param('%s.dynamic_pct' % self._name, False)
+        icp.set_param('edge.' + self._name, '1')
+        icp.get_param('edge.{}'.format(self._name))
+""",
+        )
+        e_args = ["--root", str(loc), "--addons-path", str(loc)]
+        check("owl_set_literal_assets", [*e_args, "owl"])
+        check("config_rejects_dynamic_keys", [*e_args, "config"])
+        check("config_jobs_1_parity", [*e_args, "-j", "1", "config"])
+        check("config_jobs_4_parity", [*e_args, "-j", "4", "config"])
 
     print(f"\nALL {passed} E2E PARITY CHECKS PASSED (100% byte-identical JSON, text & SARIF output)!")
     return 0

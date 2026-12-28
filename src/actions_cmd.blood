@@ -154,23 +154,36 @@ priv fn cmp_loc(g: odoo_inspect.graph.ModuleGraph, am: str, af: str, al: u64, bm
     if al < bl { .Less } else if al > bl { .Greater } else { .Equal }
 }
 
+priv struct ModuleActionsScan {
+    act_windows: Vec<ActWindowInfo>
+    reports: Vec<ReportActionInfo>
+    server_actions: Vec<ServerActionInfo>
+    client_actions: Vec<ClientActionInfo>
+    all_menus: Vec<MenuEntryInfo>
+}
+
 pub fn inspect_actions(
     g: odoo_inspect.graph.ModuleGraph,
     model: str,
     scope_module: Option<str>,
     only_local: bool,
-) -> ActionsReport needs { std.sys.Fs } fails { odoo_inspect.util.AppError } {
+) -> ActionsReport needs { std.sys.Fs, std.tasks.Tasks } fails { odoo_inspect.util.AppError } {
     let module_names = odoo_inspect.graph.scope_module_names(g, scope_module)?
     let model_xml_suffix = "model_${model.replace(".", "_")}"
 
-    let act_windows: Vec<ActWindowInfo> = []
-    let reports: Vec<ReportActionInfo> = []
-    let server_actions: Vec<ServerActionInfo> = []
-    let client_actions: Vec<ClientActionInfo> = []
-    let all_menus: Vec<MenuEntryInfo> = []
+    let workers = odoo_inspect.util.eff_workers(g.jobs, module_names.len())
+    let per_mod: Vec<ModuleActionsScan> = std.tasks.for_n_bounded(module_names.len(), workers, { i =>
+        let mod_name = module_names[i]
+        let act_windows: Vec<ActWindowInfo> = []
+        let reports: Vec<ReportActionInfo> = []
+        let server_actions: Vec<ServerActionInfo> = []
+        let client_actions: Vec<ClientActionInfo> = []
+        let all_menus: Vec<MenuEntryInfo> = []
 
-    for mod_name in module_names {
-        let idx = match g.name_to_idx.lookup(mod_name) { .Some(i) => i, .None => continue }
+        let idx = match g.name_to_idx.lookup(mod_name) {
+            .Some(v) => v,
+            .None => return ModuleActionsScan { act_windows, reports, server_actions, client_actions, all_menus },
+        }
         let m = g.modules[idx]
         let is_local = m.is_local
 
@@ -442,6 +455,20 @@ pub fn inspect_actions(
                 }
             }
         }
+        ModuleActionsScan { act_windows, reports, server_actions, client_actions, all_menus }
+    })
+
+    let act_windows: Vec<ActWindowInfo> = []
+    let reports: Vec<ReportActionInfo> = []
+    let server_actions: Vec<ServerActionInfo> = []
+    let client_actions: Vec<ClientActionInfo> = []
+    let all_menus: Vec<MenuEntryInfo> = []
+    for pm in move per_mod {
+        for x in move pm.act_windows { act_windows.push(move x) }
+        for x in move pm.reports { reports.push(move x) }
+        for x in move pm.server_actions { server_actions.push(move x) }
+        for x in move pm.client_actions { client_actions.push(move x) }
+        for x in move pm.all_menus { all_menus.push(move x) }
     }
 
     let menu_lookup: Map<str, (Option<str>, Option<str>)> = Map.new()

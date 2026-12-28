@@ -274,7 +274,15 @@ priv fn parse_client_xml(
     }
 }
 
-pub fn inspect_owl(g: odoo_inspect.graph.ModuleGraph, query: OwlQuery) -> OwlReport needs { std.sys.Fs } fails { odoo_inspect.util.AppError } {
+priv struct ModuleOwlScan {
+    asset_entries: Vec<AssetBundleEntry>
+    components: Vec<OwlComponentInfo>
+    registries: Vec<RegistryEntryInfo>
+    patches: Vec<JsPatchInfo>
+    templates: Vec<ClientTemplateInfo>
+}
+
+pub fn inspect_owl(g: odoo_inspect.graph.ModuleGraph, query: OwlQuery) -> OwlReport needs { std.sys.Fs, std.tasks.Tasks } fails { odoo_inspect.util.AppError } {
     let module_names: Vec<str> = match query.scope_module {
         .Some(scope) => odoo_inspect.graph.scope_module_names(g, .Some(scope.clone()))?,
         .None => {
@@ -290,14 +298,19 @@ pub fn inspect_owl(g: odoo_inspect.graph.ModuleGraph, query: OwlQuery) -> OwlRep
         },
     }
 
-    let asset_entries: Vec<AssetBundleEntry> = []
-    let components: Vec<OwlComponentInfo> = []
-    let registries: Vec<RegistryEntryInfo> = []
-    let patches: Vec<JsPatchInfo> = []
-    let templates: Vec<ClientTemplateInfo> = []
+    let workers = odoo_inspect.util.eff_workers(g.jobs, module_names.len())
+    let per_mod: Vec<ModuleOwlScan> = std.tasks.for_n_bounded(module_names.len(), workers, { i =>
+        let mod_name = module_names[i]
+        let asset_entries: Vec<AssetBundleEntry> = []
+        let components: Vec<OwlComponentInfo> = []
+        let registries: Vec<RegistryEntryInfo> = []
+        let patches: Vec<JsPatchInfo> = []
+        let templates: Vec<ClientTemplateInfo> = []
 
-    for mod_name in module_names {
-        let idx = match g.name_to_idx.lookup(mod_name) { .Some(i) => i, .None => continue }
+        let idx = match g.name_to_idx.lookup(mod_name) {
+            .Some(v) => v,
+            .None => return ModuleOwlScan { asset_entries, components, registries, patches, templates },
+        }
         let m = g.modules[idx]
         let mf_path = odoo_inspect.graph.resolve_file_path(g, mod_name, "__manifest__.py")
         for ae in m.manifest.assets {
@@ -327,6 +340,20 @@ pub fn inspect_owl(g: odoo_inspect.graph.ModuleGraph, query: OwlQuery) -> OwlRep
                 }
             }
         }
+        ModuleOwlScan { asset_entries, components, registries, patches, templates }
+    })
+
+    let asset_entries: Vec<AssetBundleEntry> = []
+    let components: Vec<OwlComponentInfo> = []
+    let registries: Vec<RegistryEntryInfo> = []
+    let patches: Vec<JsPatchInfo> = []
+    let templates: Vec<ClientTemplateInfo> = []
+    for pm in move per_mod {
+        for x in move pm.asset_entries { asset_entries.push(move x) }
+        for x in move pm.components { components.push(move x) }
+        for x in move pm.registries { registries.push(move x) }
+        for x in move pm.patches { patches.push(move x) }
+        for x in move pm.templates { templates.push(move x) }
     }
 
     let tmpl_paths: Map<str, str> = Map.new()

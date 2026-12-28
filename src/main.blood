@@ -35,7 +35,7 @@ priv enum Command {
     CheckCompat { target_mod: str, target_series: str }
     Config { scope_mod: Option<str>, key_filter: Option<str>, only_local: bool, all: bool }
     InitOdools
-    Help
+    Help { topic: Option<str> }
     Version
 }
 
@@ -45,6 +45,7 @@ priv struct Cli {
     addons_path: Vec<str>
     odoo_src: Option<str>
     format: OutputFormat
+    jobs: Option<u64>
     command: Command
 }
 
@@ -60,8 +61,62 @@ priv fn write_line(s: str) needs { std.sys.Stdio } {
     }
 }
 
-priv fn print_help() needs { std.sys.Stdio } {
-    write_line("Fast, static, read-only CLI for inspecting Odoo 16-20 codebases (AnomalyCo Blood edition)\n\nUsage: odoo-inspect [OPTIONS] <COMMAND>\n\nCommands:\n  env               Detect Odoo version, edition, addons_path, Doodba remaps, and discrepancies\n  deps <MODULE>     Show transitive depends, auto_install bridges, and reverse dependents\n  model <MODEL>     Inspect an Odoo model across its inheritance chain\n  xml <XMLID>       Trace full view/QWeb template inheritance tree\n  verify <MODULE>   Run verify-refs + verify-views (and optional check-compat) in one CI gate\n  verify-refs <MOD> Verify ref, inherit_id, t-call, model, and ACL CSV references in a module\n  verify-views <M>  Verify view <field> and simple <xpath>/position= targets against depends closure\n  field <M.F>       Trace a field's overrides, reactive decorators, and view usages\n  method <M.M>      Trace a method's topological override chain and super() calls\n  views <MODEL>     List all views for a model grouped by view type with inheritance trees\n  security <MODEL>  Show ACL rows, ir.rule record rules, and field groups= for a model\n  actions <MODEL>   Show menus, window/server/client actions, and reports for a model\n  owl               Inspect asset bundles, OWL components, registries, patches, and QWeb templates\n  routes            Inventory HTTP/JSON-RPC controller routes, security flags, and collisions\n  automations       Inventory ir.cron, mail.template, base.automation, and TransientModel wizards\n  check-compat <M>  Check module compatibility against a target Odoo series\n  config            Inventory ir.config_parameter XML records, settings fields, and param calls\n  init-odools       Print a ready-to-use odools.toml configuration resolved from the workspace\n\nOptions:\n      --root <ROOT>               Target workspace or addon directory [default: .]\n      --config <CONFIG>           Explicit odoo.conf path\n      --addons-path <PATH>        Explicit addons_path entry (repeatable)\n      --odoo-src <ODOO_SRC>       Explicit Odoo core source directory\n      --format <FORMAT>           Output format: json-compact, json, text, sarif [default: json-compact]\n  -j, --jobs <N>                  Worker threads (accepted for CLI compatibility)\n  -h, --help                      Print help\n  -V, --version                   Print version")
+priv fn global_options_help() -> str {
+    "      --root <ROOT>               Target workspace or addon directory [default: .]\n      --config <CONFIG>           Explicit odoo.conf path\n      --addons-path <PATH>        Explicit addons_path entry (repeatable)\n      --odoo-src <ODOO_SRC>       Explicit Odoo core source directory\n      --format <FORMAT>           Output format: json-compact, json, text, sarif [default: json-compact]\n  -j, --jobs <N>                  Maximum worker threads (overrides ODOO_INSPECT_JOBS)\n  -h, --help                      Print help"
+}
+
+priv fn subcommand_help(cmd: str) -> Option<str> {
+    let g = global_options_help()
+    if cmd == "env" {
+        .Some("Detect Odoo version, edition, addons_path, Doodba remaps, and discrepancies\n\nUsage: odoo-inspect env [OPTIONS]\n\nOptions:\n$g")
+    } else if cmd == "deps" {
+        .Some("Show transitive depends, auto_install bridges, and reverse dependents for a module\n\nUsage: odoo-inspect deps [OPTIONS] <MODULE>\n\nArguments:\n  <MODULE>  Target Odoo module technical name\n\nOptions:\n      --with-universe             Include the full search_universe array\n$g")
+    } else if cmd == "model" {
+        .Some("Trace _name/_inherit/_inherits chain, fields, methods, constraints, and ACLs for a model\n\nUsage: odoo-inspect model [OPTIONS] <MODEL>\n\nArguments:\n  <MODEL>  Odoo model name (e.g. stock.move, sale.order)\n\nOptions:\n      --module <MODULE>           Limit scan to the search universe of this module\n      --limit <LIMIT>             Maximum model contributions to return [default: 50]\n      --include-tests             Include files under tests/\n      --only-local                Show only contributions belonging to modules under --root\n      --section <SECTION>         Sections: fields, methods, constraints, acls (comma-separated or repeatable)\n      --summary                   Return inheritance chain and member counts without listing members\n$g")
+    } else if cmd == "xml" {
+        .Some("Trace full view/QWeb template inheritance tree (ancestors, descendants, xpath, t-call)\n\nUsage: odoo-inspect xml [OPTIONS] <XMLID>\n\nArguments:\n  <XMLID>  XML ID (module.xml_id, or xml_id with --module)\n\nOptions:\n      --module <MODULE>           Limit scan to the search universe of this module\n$g")
+    } else if cmd == "views" {
+        .Some("List all views for a model grouped by view type with full inheritance trees\n\nUsage: odoo-inspect views [OPTIONS] <MODEL>\n\nArguments:\n  <MODEL>  Odoo model name (e.g. sale.order, stock.picking)\n\nOptions:\n      --module <MODULE>           Limit scan to the search universe of this module\n      --only-local                Keep only views under --root and their required parent chains\n$g")
+    } else if cmd == "verify" {
+        .Some("Run verify-refs + verify-views (and optional check-compat) in one CI gate (exit 1 on errors)\n\nUsage: odoo-inspect verify [OPTIONS] <MODULE>\n\nArguments:\n  <MODULE>  Target Odoo module technical name\n\nOptions:\n      --target <TARGET>           Optional target Odoo series to also run check-compat (e.g. 20.0)\n$g")
+    } else if cmd == "verify-refs" {
+        .Some("Verify ref, inherit_id, t-call, model, and ACL CSV references in a module (exit 1 on errors)\n\nUsage: odoo-inspect verify-refs [OPTIONS] <MODULE>\n\nArguments:\n  <MODULE>  Target Odoo module technical name\n\nOptions:\n$g")
+    } else if cmd == "verify-views" {
+        .Some("Verify view <field> and simple <xpath>/position= targets against depends closure (exit 1 on errors)\n\nUsage: odoo-inspect verify-views [OPTIONS] <MODULE>\n\nArguments:\n  <MODULE>  Target Odoo module technical name\n\nOptions:\n$g")
+    } else if cmd == "field" {
+        .Some("Trace a field's overrides, reactive decorators (@api.depends/constrains/onchange), and view usages\n\nUsage: odoo-inspect field [OPTIONS] <TARGET>\n\nArguments:\n  <TARGET>  Target field formatted as <model>.<field>\n\nOptions:\n      --module <MODULE>           Limit scan to the search universe of this module\n      --only-local                Show only definitions, reactive methods, and view usages under --root\n$g")
+    } else if cmd == "method" {
+        .Some("Trace a method's topological override chain and super() calls\n\nUsage: odoo-inspect method [OPTIONS] <TARGET>\n\nArguments:\n  <TARGET>  Target method formatted as <model>.<method>\n\nOptions:\n      --module <MODULE>           Limit scan to the search universe of this module\n      --only-local                Show only overrides under --root (preserving full-chain super() checks)\n$g")
+    } else if cmd == "security" {
+        .Some("Show ACL rows, ir.rule record rules, and field groups= for a model\n\nUsage: odoo-inspect security [OPTIONS] <MODEL>\n\nArguments:\n  <MODEL>  Odoo model name (e.g. res.partner, stock.picking)\n\nOptions:\n      --module <MODULE>           Limit scan to the search universe of this module\n      --only-local                Show only ACLs, record rules, and field groups under --root\n$g")
+    } else if cmd == "actions" {
+        .Some("Show menus (breadcrumbs), window/server/client actions, and reports for a model\n\nUsage: odoo-inspect actions [OPTIONS] <MODEL>\n\nArguments:\n  <MODEL>  Odoo model name (e.g. stock.picking, sale.order)\n\nOptions:\n      --module <MODULE>           Limit scan to the search universe of this module\n      --only-local                Show only local menus/actions/reports\n$g")
+    } else if cmd == "owl" {
+        .Some("Inspect asset bundles, OWL components, registry entries, patches, and client QWeb templates\n\nUsage: odoo-inspect owl [OPTIONS]\n\nOptions:\n      --module <MODULE>           Limit scan to the search universe of this module\n      --bundle <BUNDLE>           Filter asset entries by bundle name (e.g. web.assets_backend)\n      --symbol <SYMBOL>           Filter components, registries, patches, and templates by substring\n      --only-local                Show only entries belonging to modules under --root\n      --all                       Scan the full workspace instead of defaulting to local addons\n$g")
+    } else if cmd == "routes" {
+        .Some("Inventory HTTP/JSON-RPC controller routes, security flags, and route overrides/collisions\n\nUsage: odoo-inspect routes [OPTIONS]\n\nOptions:\n      --module <MODULE>           Limit scan to the search universe of this module\n      --path <PATH>               Filter routes by URL path prefix or substring\n      --only-local                Show only local routes (preserving collision detection)\n      --all                       Scan the full workspace instead of defaulting to local addons\n$g")
+    } else if cmd == "automations" {
+        .Some("Inventory ir.cron, mail.template, base.automation, and TransientModel wizards\n\nUsage: odoo-inspect automations [OPTIONS]\n\nOptions:\n      --model <MODEL>             Filter entries associated with this model\n      --module <MODULE>           Limit scan to the search universe of this module\n      --only-local                Show only entries belonging to modules under --root\n      --all                       Scan the full workspace instead of defaulting to local addons\n$g")
+    } else if cmd == "check-compat" {
+        .Some("Check module compatibility against a target Odoo series (exit 1 on breaking errors)\n\nUsage: odoo-inspect check-compat [OPTIONS] <MODULE>\n\nArguments:\n  <MODULE>  Target Odoo module technical name\n\nOptions:\n      --target <TARGET>           Target Odoo series (e.g. 17.0, 18.0, 19.0, 20.0) [default: 20.0]\n$g")
+    } else if cmd == "config" {
+        .Some("Inventory ir.config_parameter XML records, res.config.settings fields, and get_param/set_param calls\n\nUsage: odoo-inspect config [OPTIONS]\n\nOptions:\n      --module <MODULE>           Limit scan to the search universe of this module\n      --key <KEY>                 Filter occurrences by key substring\n      --only-local                Show only entries belonging to modules under --root\n      --all                       Scan the full workspace instead of defaulting to local addons\n$g")
+    } else if cmd == "init-odools" {
+        .Some("Print a ready-to-use odools.toml configuration resolved from the current workspace\n\nUsage: odoo-inspect init-odools [OPTIONS]\n\nOptions:\n$g")
+    } else {
+        .None
+    }
+}
+
+priv fn print_help(topic: Option<str>) needs { std.sys.Stdio } fails { odoo_inspect.util.AppError } {
+    if topic is .Some(t) {
+        match subcommand_help(t) {
+            .Some(text) => { write_line(text); return },
+            .None => fail odoo_inspect.util.err("unrecognized subcommand '$t'"),
+        }
+    }
+    let g = global_options_help()
+    write_line("Fast, static, read-only CLI for inspecting Odoo 16-20 codebases (AnomalyCo Blood edition)\n\nUsage: odoo-inspect [OPTIONS] <COMMAND>\n\nCommands:\n  env               Detect Odoo version, edition, addons_path, Doodba remaps, and discrepancies\n  deps <MODULE>     Show transitive depends, auto_install bridges, and reverse dependents\n  model <MODEL>     Inspect an Odoo model across its inheritance chain\n  xml <XMLID>       Trace full view/QWeb template inheritance tree\n  verify <MODULE>   Run verify-refs + verify-views (and optional check-compat) in one CI gate\n  verify-refs <MOD> Verify ref, inherit_id, t-call, model, and ACL CSV references in a module\n  verify-views <M>  Verify view <field> and simple <xpath>/position= targets against depends closure\n  field <M.F>       Trace a field's overrides, reactive decorators, and view usages\n  method <M.M>      Trace a method's topological override chain and super() calls\n  views <MODEL>     List all views for a model grouped by view type with inheritance trees\n  security <MODEL>  Show ACL rows, ir.rule record rules, and field groups= for a model\n  actions <MODEL>   Show menus, window/server/client actions, and reports for a model\n  owl               Inspect asset bundles, OWL components, registries, patches, and QWeb templates\n  routes            Inventory HTTP/JSON-RPC controller routes, security flags, and collisions\n  automations       Inventory ir.cron, mail.template, base.automation, and TransientModel wizards\n  check-compat <M>  Check module compatibility against a target Odoo series\n  config            Inventory ir.config_parameter XML records, settings fields, and param calls\n  init-odools       Print a ready-to-use odools.toml configuration resolved from the workspace\n  help [COMMAND]    Print this message or the help of the given subcommand\n\nOptions:\n$g\n  -V, --version                   Print version")
 }
 
 priv fn parse_format(val: str) -> OutputFormat fails { odoo_inspect.util.AppError } {
@@ -70,6 +125,39 @@ priv fn parse_format(val: str) -> OutputFormat fails { odoo_inspect.util.AppErro
     else if val == "text" { .Text }
     else if val == "sarif" { .Sarif }
     else { fail odoo_inspect.util.err("invalid value '$val' for '--format <FORMAT>'") }
+}
+
+priv fn parse_jobs_val(val: str) -> u64 fails { odoo_inspect.util.AppError } {
+    match odoo_inspect.util.parse_u64_opt(val) {
+        .Some(v) => v,
+        .None => fail odoo_inspect.util.err("invalid integer '$val' for '--jobs'"),
+    }
+}
+
+priv fn flag_allowed_for(sub: str, flag: str) -> bool {
+    if flag == "--with-universe" { return sub == "deps" }
+    if flag == "--module" {
+        return sub == "model" || sub == "xml" || sub == "views" || sub == "field" || sub == "method"
+            || sub == "security" || sub == "actions" || sub == "owl" || sub == "routes"
+            || sub == "automations" || sub == "config"
+    }
+    if flag == "--limit" || flag == "--include-tests" || flag == "--section" || flag == "--summary" {
+        return sub == "model"
+    }
+    if flag == "--only-local" {
+        return sub == "model" || sub == "views" || sub == "field" || sub == "method"
+            || sub == "security" || sub == "actions" || sub == "owl" || sub == "routes"
+            || sub == "automations" || sub == "config"
+    }
+    if flag == "--all" {
+        return sub == "owl" || sub == "routes" || sub == "automations" || sub == "config"
+    }
+    if flag == "--bundle" || flag == "--symbol" { return sub == "owl" }
+    if flag == "--path" { return sub == "routes" }
+    if flag == "--model" { return sub == "automations" }
+    if flag == "--key" { return sub == "config" }
+    if flag == "--target" { return sub == "verify" || sub == "check-compat" }
+    false
 }
 
 priv fn parse_sections(val: str, mut out: Vec<odoo_inspect.model_cmd.ModelSection>) fails { odoo_inspect.util.AppError } {
@@ -89,6 +177,7 @@ priv fn parse_cli(args: Vec<str>) -> Cli fails { odoo_inspect.util.AppError } {
     let addons_path: Vec<str> = []
     let odoo_src: Option<str> = .None
     let format: OutputFormat = .JsonCompact
+    let jobs: Option<u64> = .None
     let with_universe = false
     let scope_mod: Option<str> = .None
     let limit: u64 = 50
@@ -103,16 +192,18 @@ priv fn parse_cli(args: Vec<str>) -> Cli fails { odoo_inspect.util.AppError } {
     let model_filter: Option<str> = .None
     let key_filter: Option<str> = .None
     let target_series: Option<str> = .None
+    let used_sub_flags: Vec<str> = []
     let positionals: Vec<str> = []
+    let want_help = false
 
     let i: u64 = 0
     let n = args.len()
     while i < n {
         let arg = args[i]
         if arg == "-h" || arg == "--help" {
-            return Cli { root, config, addons_path, odoo_src, format, command: .Help }
+            want_help = true
         } else if arg == "-V" || arg == "--version" {
-            return Cli { root, config, addons_path, odoo_src, format, command: .Version }
+            return Cli { root, config, addons_path, odoo_src, format, jobs, command: .Version }
         } else if arg == "--root" {
             if i + 1 >= n { fail odoo_inspect.util.err("missing value for '--root'") }
             i += 1; root = args[i].clone()
@@ -140,16 +231,16 @@ priv fn parse_cli(args: Vec<str>) -> Cli fails { odoo_inspect.util.AppError } {
             format = parse_format(arg[9..arg.len()])?
         } else if arg == "-j" || arg == "--jobs" {
             if i + 1 >= n { fail odoo_inspect.util.err("missing value for '--jobs'") }
-            i += 1
+            i += 1; jobs = .Some(parse_jobs_val(args[i])?)
         } else if arg.starts_with("--jobs=") {
-            // accepted
+            jobs = .Some(parse_jobs_val(arg[7..arg.len()])?)
         } else if arg == "--with-universe" {
-            with_universe = true
+            with_universe = true; used_sub_flags.push("--with-universe")
         } else if arg == "--module" {
             if i + 1 >= n { fail odoo_inspect.util.err("missing value for '--module'") }
-            i += 1; scope_mod = .Some(args[i].clone())
+            i += 1; scope_mod = .Some(args[i].clone()); used_sub_flags.push("--module")
         } else if arg.starts_with("--module=") {
-            scope_mod = .Some(arg[9..arg.len()].clone())
+            scope_mod = .Some(arg[9..arg.len()].clone()); used_sub_flags.push("--module")
         } else if arg == "--limit" {
             if i + 1 >= n { fail odoo_inspect.util.err("missing value for '--limit'") }
             i += 1
@@ -157,54 +248,56 @@ priv fn parse_cli(args: Vec<str>) -> Cli fails { odoo_inspect.util.AppError } {
                 .Some(v) => v,
                 .None => fail odoo_inspect.util.err("invalid integer for '--limit'"),
             }
+            used_sub_flags.push("--limit")
         } else if arg.starts_with("--limit=") {
             limit = match odoo_inspect.util.parse_u64_opt(arg[8..arg.len()]) {
                 .Some(v) => v,
                 .None => fail odoo_inspect.util.err("invalid integer for '--limit'"),
             }
+            used_sub_flags.push("--limit")
         } else if arg == "--include-tests" {
-            include_tests = true
+            include_tests = true; used_sub_flags.push("--include-tests")
         } else if arg == "--only-local" {
-            only_local = true
+            only_local = true; used_sub_flags.push("--only-local")
         } else if arg == "--all" {
-            all_flag = true
+            all_flag = true; used_sub_flags.push("--all")
         } else if arg == "--summary" {
-            summary = true
+            summary = true; used_sub_flags.push("--summary")
         } else if arg == "--section" {
             if i + 1 >= n { fail odoo_inspect.util.err("missing value for '--section'") }
-            i += 1; parse_sections(args[i], mut sections)?
+            i += 1; parse_sections(args[i], mut sections)?; used_sub_flags.push("--section")
         } else if arg.starts_with("--section=") {
-            parse_sections(arg[10..arg.len()], mut sections)?
+            parse_sections(arg[10..arg.len()], mut sections)?; used_sub_flags.push("--section")
         } else if arg == "--bundle" {
             if i + 1 >= n { fail odoo_inspect.util.err("missing value for '--bundle'") }
-            i += 1; bundle = .Some(args[i].clone())
+            i += 1; bundle = .Some(args[i].clone()); used_sub_flags.push("--bundle")
         } else if arg.starts_with("--bundle=") {
-            bundle = .Some(arg[9..arg.len()].clone())
+            bundle = .Some(arg[9..arg.len()].clone()); used_sub_flags.push("--bundle")
         } else if arg == "--symbol" {
             if i + 1 >= n { fail odoo_inspect.util.err("missing value for '--symbol'") }
-            i += 1; symbol = .Some(args[i].clone())
+            i += 1; symbol = .Some(args[i].clone()); used_sub_flags.push("--symbol")
         } else if arg.starts_with("--symbol=") {
-            symbol = .Some(arg[9..arg.len()].clone())
+            symbol = .Some(arg[9..arg.len()].clone()); used_sub_flags.push("--symbol")
         } else if arg == "--path" {
             if i + 1 >= n { fail odoo_inspect.util.err("missing value for '--path'") }
-            i += 1; path_filter = .Some(args[i].clone())
+            i += 1; path_filter = .Some(args[i].clone()); used_sub_flags.push("--path")
         } else if arg.starts_with("--path=") {
-            path_filter = .Some(arg[7..arg.len()].clone())
+            path_filter = .Some(arg[7..arg.len()].clone()); used_sub_flags.push("--path")
         } else if arg == "--model" {
             if i + 1 >= n { fail odoo_inspect.util.err("missing value for '--model'") }
-            i += 1; model_filter = .Some(args[i].clone())
+            i += 1; model_filter = .Some(args[i].clone()); used_sub_flags.push("--model")
         } else if arg.starts_with("--model=") {
-            model_filter = .Some(arg[8..arg.len()].clone())
+            model_filter = .Some(arg[8..arg.len()].clone()); used_sub_flags.push("--model")
         } else if arg == "--key" {
             if i + 1 >= n { fail odoo_inspect.util.err("missing value for '--key'") }
-            i += 1; key_filter = .Some(args[i].clone())
+            i += 1; key_filter = .Some(args[i].clone()); used_sub_flags.push("--key")
         } else if arg.starts_with("--key=") {
-            key_filter = .Some(arg[6..arg.len()].clone())
+            key_filter = .Some(arg[6..arg.len()].clone()); used_sub_flags.push("--key")
         } else if arg == "--target" {
             if i + 1 >= n { fail odoo_inspect.util.err("missing value for '--target'") }
-            i += 1; target_series = .Some(args[i].clone())
+            i += 1; target_series = .Some(args[i].clone()); used_sub_flags.push("--target")
         } else if arg.starts_with("--target=") {
-            target_series = .Some(arg[9..arg.len()].clone())
+            target_series = .Some(arg[9..arg.len()].clone()); used_sub_flags.push("--target")
         } else if arg.starts_with("-") {
             fail odoo_inspect.util.err("unexpected argument '$arg'")
         } else {
@@ -213,68 +306,105 @@ priv fn parse_cli(args: Vec<str>) -> Cli fails { odoo_inspect.util.AppError } {
         i += 1
     }
 
+    if want_help {
+        let topic: Option<str> = if !positionals.is_empty() && positionals[0] != "help" {
+            .Some(positionals[0].clone())
+        } else if positionals.len() >= 2 {
+            .Some(positionals[1].clone())
+        } else {
+            .None
+        }
+        return Cli { root, config, addons_path, odoo_src, format, jobs, command: .Help { topic } }
+    }
+
     if positionals.is_empty() {
         fail odoo_inspect.util.err("missing subcommand (try 'env', 'deps <module>', or '--help')")
     }
 
     let sub = positionals[0]
-    let command: Command = if sub == "help" {
-        .Help
-    } else if sub == "env" {
-        if positionals.len() > 1 { fail odoo_inspect.util.err("unexpected argument for 'env'") }
+    if sub == "help" {
+        let topic: Option<str> = if positionals.len() >= 2 { .Some(positionals[1].clone()) } else { .None }
+        return Cli { root, config, addons_path, odoo_src, format, jobs, command: .Help { topic } }
+    }
+
+    for fl in used_sub_flags {
+        if !flag_allowed_for(sub, fl) {
+            fail odoo_inspect.util.err("unexpected argument '$fl' for subcommand '$sub'")
+        }
+    }
+
+    let command: Command = if sub == "env" {
+        if positionals.len() > 1 { fail odoo_inspect.util.err("unexpected argument '${positionals[1]}' for 'env'") }
         .Env
     } else if sub == "deps" {
         if positionals.len() < 2 { fail odoo_inspect.util.err("missing required argument '<MODULE>' for 'deps'") }
+        if positionals.len() > 2 { fail odoo_inspect.util.err("unexpected argument '${positionals[2]}' for 'deps'") }
         .Deps { target_mod: positionals[1].clone(), with_universe }
     } else if sub == "model" {
         if positionals.len() < 2 { fail odoo_inspect.util.err("missing required argument '<MODEL>' for 'model'") }
+        if positionals.len() > 2 { fail odoo_inspect.util.err("unexpected argument '${positionals[2]}' for 'model'") }
         .Model { target_model: positionals[1].clone(), scope_mod, limit, include_tests, only_local, sections, summary }
     } else if sub == "xml" {
         if positionals.len() < 2 { fail odoo_inspect.util.err("missing required argument '<XMLID>' for 'xml'") }
+        if positionals.len() > 2 { fail odoo_inspect.util.err("unexpected argument '${positionals[2]}' for 'xml'") }
         .Xml { xmlid: positionals[1].clone(), scope_mod }
     } else if sub == "views" {
         if positionals.len() < 2 { fail odoo_inspect.util.err("missing required argument '<MODEL>' for 'views'") }
+        if positionals.len() > 2 { fail odoo_inspect.util.err("unexpected argument '${positionals[2]}' for 'views'") }
         .Views { target_model: positionals[1].clone(), scope_mod, only_local }
     } else if sub == "verify" {
         if positionals.len() < 2 { fail odoo_inspect.util.err("missing required argument '<MODULE>' for 'verify'") }
+        if positionals.len() > 2 { fail odoo_inspect.util.err("unexpected argument '${positionals[2]}' for 'verify'") }
         .Verify { target_mod: positionals[1].clone(), target_series }
     } else if sub == "verify-refs" {
         if positionals.len() < 2 { fail odoo_inspect.util.err("missing required argument '<MODULE>' for 'verify-refs'") }
+        if positionals.len() > 2 { fail odoo_inspect.util.err("unexpected argument '${positionals[2]}' for 'verify-refs'") }
         .VerifyRefs { target_mod: positionals[1].clone() }
     } else if sub == "verify-views" {
         if positionals.len() < 2 { fail odoo_inspect.util.err("missing required argument '<MODULE>' for 'verify-views'") }
+        if positionals.len() > 2 { fail odoo_inspect.util.err("unexpected argument '${positionals[2]}' for 'verify-views'") }
         .VerifyViews { target_mod: positionals[1].clone() }
     } else if sub == "field" {
         if positionals.len() < 2 { fail odoo_inspect.util.err("missing required argument '<TARGET>' for 'field'") }
+        if positionals.len() > 2 { fail odoo_inspect.util.err("unexpected argument '${positionals[2]}' for 'field'") }
         .Field { target: positionals[1].clone(), scope_mod, only_local }
     } else if sub == "method" {
         if positionals.len() < 2 { fail odoo_inspect.util.err("missing required argument '<TARGET>' for 'method'") }
+        if positionals.len() > 2 { fail odoo_inspect.util.err("unexpected argument '${positionals[2]}' for 'method'") }
         .Method { target: positionals[1].clone(), scope_mod, only_local }
     } else if sub == "security" {
         if positionals.len() < 2 { fail odoo_inspect.util.err("missing required argument '<MODEL>' for 'security'") }
+        if positionals.len() > 2 { fail odoo_inspect.util.err("unexpected argument '${positionals[2]}' for 'security'") }
         .Security { target_model: positionals[1].clone(), scope_mod, only_local }
     } else if sub == "actions" {
         if positionals.len() < 2 { fail odoo_inspect.util.err("missing required argument '<MODEL>' for 'actions'") }
+        if positionals.len() > 2 { fail odoo_inspect.util.err("unexpected argument '${positionals[2]}' for 'actions'") }
         .Actions { target_model: positionals[1].clone(), scope_mod, only_local }
     } else if sub == "owl" {
+        if positionals.len() > 1 { fail odoo_inspect.util.err("unexpected argument '${positionals[1]}' for 'owl'") }
         .Owl { scope_mod, bundle, symbol, only_local, all: all_flag }
     } else if sub == "routes" {
+        if positionals.len() > 1 { fail odoo_inspect.util.err("unexpected argument '${positionals[1]}' for 'routes'") }
         .Routes { scope_mod, path_filter, only_local, all: all_flag }
     } else if sub == "automations" {
+        if positionals.len() > 1 { fail odoo_inspect.util.err("unexpected argument '${positionals[1]}' for 'automations'") }
         .Automations { model_filter, scope_mod, only_local, all: all_flag }
     } else if sub == "check-compat" {
         if positionals.len() < 2 { fail odoo_inspect.util.err("missing required argument '<MODULE>' for 'check-compat'") }
+        if positionals.len() > 2 { fail odoo_inspect.util.err("unexpected argument '${positionals[2]}' for 'check-compat'") }
         let tgt = target_series ?? "20.0"
         .CheckCompat { target_mod: positionals[1].clone(), target_series: tgt }
     } else if sub == "config" {
+        if positionals.len() > 1 { fail odoo_inspect.util.err("unexpected argument '${positionals[1]}' for 'config'") }
         .Config { scope_mod, key_filter, only_local, all: all_flag }
     } else if sub == "init-odools" {
+        if positionals.len() > 1 { fail odoo_inspect.util.err("unexpected argument '${positionals[1]}' for 'init-odools'") }
         .InitOdools
     } else {
         fail odoo_inspect.util.err("unrecognized subcommand '$sub'")
     }
 
-    Cli { root, config, addons_path, odoo_src, format, command }
+    Cli { root, config, addons_path, odoo_src, format, jobs, command }
 }
 
 priv fn resolve_inv_local(g: odoo_inspect.graph.ModuleGraph, scope_mod: Option<str>, only_local: bool, all: bool) -> bool {
@@ -283,9 +413,11 @@ priv fn resolve_inv_local(g: odoo_inspect.graph.ModuleGraph, scope_mod: Option<s
     else { scope_mod.is_none() && odoo_inspect.graph.has_local_modules(g) }
 }
 
-priv fn run_cli(cli: Cli) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Process } fails { odoo_inspect.util.AppError } {
-    if cli.command is .Help { print_help(); return 0 }
+priv fn run_cli(cli: Cli) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.tasks.Tasks } fails { odoo_inspect.util.AppError } {
+    if cli.command is .Help { topic } { print_help(topic)?; return 0 }
     if cli.command is .Version { write_line("odoo-inspect 0.6.1-blood"); return 0 }
+
+    let jobs = odoo_inspect.util.resolve_jobs(cli.jobs)
 
     let supports_sarif = cli.command is .Verify { .. } | .VerifyRefs { .. } | .VerifyViews { .. } | .CheckCompat { .. }
     if cli.format is .Sarif && !supports_sarif {
@@ -311,18 +443,18 @@ priv fn run_cli(cli: Cli) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Proce
             write_line(out); 0
         },
         .Deps { target_mod, with_universe } => {
-            let g = odoo_inspect.graph.build_graph(ws)
+            let g = odoo_inspect.graph.build_graph_with_jobs(ws, jobs)
             let r = odoo_inspect.graph.deps_report(g, target_mod)?
             let out = match cli.format {
-                .Json => odoo_inspect.graph.render_deps_json(r, with_universe, true),
-                .JsonCompact => odoo_inspect.graph.render_deps_json(r, with_universe, false),
+                .Json => odoo_inspect.graph.render_deps_json(r, odoo_inspect.graph.DepsJsonOptions { with_universe, pretty: true }),
+                .JsonCompact => odoo_inspect.graph.render_deps_json(r, odoo_inspect.graph.DepsJsonOptions { with_universe, pretty: false }),
                 .Text => odoo_inspect.graph.render_deps_text(r),
                 .Sarif => "",
             }
             write_line(out); 0
         },
         .Model { target_model, scope_mod, limit, include_tests, only_local, sections, summary } => {
-            let g = odoo_inspect.graph.build_graph(ws)
+            let g = odoo_inspect.graph.build_graph_with_jobs(ws, jobs)
             let q = odoo_inspect.model_cmd.ModelQuery {
                 model: target_model.clone(),
                 scope_module: scope_mod.clone(),
@@ -341,7 +473,7 @@ priv fn run_cli(cli: Cli) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Proce
             write_line(out); 0
         },
         .Xml { xmlid, scope_mod } => {
-            let g = odoo_inspect.graph.build_graph(ws)
+            let g = odoo_inspect.graph.build_graph_with_jobs(ws, jobs)
             let r = odoo_inspect.xml_index.inspect_xml_chain(g, xmlid, scope_mod)?
             let found = r.found
             let out = match cli.format {
@@ -354,7 +486,7 @@ priv fn run_cli(cli: Cli) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Proce
             if found { 0 } else { 1 }
         },
         .Views { target_model, scope_mod, only_local } => {
-            let g = odoo_inspect.graph.build_graph(ws)
+            let g = odoo_inspect.graph.build_graph_with_jobs(ws, jobs)
             let r = odoo_inspect.xml_index.inspect_model_views(g, target_model, scope_mod, only_local)?
             let out = match cli.format {
                 .Json => odoo_inspect.xml_index.render_views_json(r, true),
@@ -365,7 +497,7 @@ priv fn run_cli(cli: Cli) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Proce
             write_line(out); 0
         },
         .Verify { target_mod, target_series } => {
-            let g = odoo_inspect.graph.build_graph(ws)
+            let g = odoo_inspect.graph.build_graph_with_jobs(ws, jobs)
             let r = odoo_inspect.verify_cmd.run_verify(g, target_mod, target_series)?
             let ok = r.ok
             let out = match cli.format {
@@ -378,7 +510,7 @@ priv fn run_cli(cli: Cli) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Proce
             if ok { 0 } else { 1 }
         },
         .VerifyRefs { target_mod } => {
-            let g = odoo_inspect.graph.build_graph(ws)
+            let g = odoo_inspect.graph.build_graph_with_jobs(ws, jobs)
             let r = odoo_inspect.xml_index.verify_refs(g, target_mod)?
             let ok = r.ok
             let out = match cli.format {
@@ -391,7 +523,7 @@ priv fn run_cli(cli: Cli) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Proce
             if ok { 0 } else { 1 }
         },
         .VerifyViews { target_mod } => {
-            let g = odoo_inspect.graph.build_graph(ws)
+            let g = odoo_inspect.graph.build_graph_with_jobs(ws, jobs)
             let r = odoo_inspect.verify_views_cmd.verify_views(g, target_mod)?
             let ok = r.ok
             let out = match cli.format {
@@ -404,7 +536,7 @@ priv fn run_cli(cli: Cli) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Proce
             if ok { 0 } else { 1 }
         },
         .Field { target, scope_mod, only_local } => {
-            let g = odoo_inspect.graph.build_graph(ws)
+            let g = odoo_inspect.graph.build_graph_with_jobs(ws, jobs)
             let r = odoo_inspect.symbol_cmd.inspect_field(g, target, scope_mod, only_local)?
             let out = match cli.format {
                 .Json => odoo_inspect.symbol_cmd.render_field_json(r, true),
@@ -415,7 +547,7 @@ priv fn run_cli(cli: Cli) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Proce
             write_line(out); 0
         },
         .Method { target, scope_mod, only_local } => {
-            let g = odoo_inspect.graph.build_graph(ws)
+            let g = odoo_inspect.graph.build_graph_with_jobs(ws, jobs)
             let r = odoo_inspect.symbol_cmd.inspect_method(g, target, scope_mod, only_local)?
             let out = match cli.format {
                 .Json => odoo_inspect.symbol_cmd.render_method_json(r, true),
@@ -426,7 +558,7 @@ priv fn run_cli(cli: Cli) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Proce
             write_line(out); 0
         },
         .Security { target_model, scope_mod, only_local } => {
-            let g = odoo_inspect.graph.build_graph(ws)
+            let g = odoo_inspect.graph.build_graph_with_jobs(ws, jobs)
             let r = odoo_inspect.security_cmd.inspect_security(g, target_model, scope_mod, only_local)?
             let out = match cli.format {
                 .Json => odoo_inspect.security_cmd.render_security_json(r, true),
@@ -437,7 +569,7 @@ priv fn run_cli(cli: Cli) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Proce
             write_line(out); 0
         },
         .Actions { target_model, scope_mod, only_local } => {
-            let g = odoo_inspect.graph.build_graph(ws)
+            let g = odoo_inspect.graph.build_graph_with_jobs(ws, jobs)
             let r = odoo_inspect.actions_cmd.inspect_actions(g, target_model, scope_mod, only_local)?
             let out = match cli.format {
                 .Json => odoo_inspect.actions_cmd.render_actions_json(r, true),
@@ -448,7 +580,7 @@ priv fn run_cli(cli: Cli) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Proce
             write_line(out); 0
         },
         .Owl { scope_mod, bundle, symbol, only_local, all } => {
-            let g = odoo_inspect.graph.build_graph(ws)
+            let g = odoo_inspect.graph.build_graph_with_jobs(ws, jobs)
             let eff = resolve_inv_local(g, scope_mod, only_local, all)
             let q = odoo_inspect.owl_cmd.OwlQuery {
                 scope_module: scope_mod.clone(),
@@ -466,7 +598,7 @@ priv fn run_cli(cli: Cli) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Proce
             write_line(out); 0
         },
         .Routes { scope_mod, path_filter, only_local, all } => {
-            let g = odoo_inspect.graph.build_graph(ws)
+            let g = odoo_inspect.graph.build_graph_with_jobs(ws, jobs)
             let eff = resolve_inv_local(g, scope_mod, only_local, all)
             let q = odoo_inspect.routes_cmd.RoutesQuery {
                 scope_module: scope_mod.clone(),
@@ -483,7 +615,7 @@ priv fn run_cli(cli: Cli) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Proce
             write_line(out); 0
         },
         .Automations { model_filter, scope_mod, only_local, all } => {
-            let g = odoo_inspect.graph.build_graph(ws)
+            let g = odoo_inspect.graph.build_graph_with_jobs(ws, jobs)
             let eff = resolve_inv_local(g, scope_mod, only_local, all)
             let q = odoo_inspect.automations_cmd.AutomationsQuery {
                 model: model_filter.clone(),
@@ -500,7 +632,7 @@ priv fn run_cli(cli: Cli) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Proce
             write_line(out); 0
         },
         .CheckCompat { target_mod, target_series } => {
-            let g = odoo_inspect.graph.build_graph(ws)
+            let g = odoo_inspect.graph.build_graph_with_jobs(ws, jobs)
             let r = odoo_inspect.compat_cmd.check_compat(g, target_mod, target_series)?
             let ok = r.ok
             let out = match cli.format {
@@ -513,7 +645,7 @@ priv fn run_cli(cli: Cli) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Proce
             if ok { 0 } else { 1 }
         },
         .Config { scope_mod, key_filter, only_local, all } => {
-            let g = odoo_inspect.graph.build_graph(ws)
+            let g = odoo_inspect.graph.build_graph_with_jobs(ws, jobs)
             let eff = resolve_inv_local(g, scope_mod, only_local, all)
             let q = odoo_inspect.config_cmd.ConfigQuery {
                 scope_module: scope_mod.clone(),
@@ -538,14 +670,16 @@ priv fn run_cli(cli: Cli) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Proce
 }
 
 pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process } {
-    try {
-        let args = std.os.args()
-        let cli = parse_cli(args)?
-        run_cli(cli)?
-    } catch {
-        odoo_inspect.util.AppError { msg } => {
-            std.sys.Stdio.eprintln("error: $msg")
-            2
+    provide { std.tasks.PoolTasks } {
+        try {
+            let args = std.os.args()
+            let cli = parse_cli(args)?
+            run_cli(cli)?
+        } catch {
+            odoo_inspect.util.AppError { msg } => {
+                std.sys.Stdio.eprintln("error: $msg")
+                2
+            }
         }
     }
 }

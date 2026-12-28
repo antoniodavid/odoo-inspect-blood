@@ -185,10 +185,18 @@ pub fn is_file_follow(path: str) -> bool needs { std.sys.Fs } {
 }
 
 pub fn read_file_lossy(path: str) -> Option<str> needs { std.sys.Fs } {
-    let res = try std.sys.Fs.read(path)
-    match res {
-        .Ok(bytes) => .Some(std.text.from_utf8_lossy(bytes.view_of())),
-        .Err(_) => .None,
+    try {
+        .Some(std.sys.Fs.read_text(path)?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+        std.Malformed { .. } => {
+            try {
+                let bytes = std.sys.Fs.read(path)?
+                .Some(std.text.from_utf8_lossy(bytes.view_of()))
+            } catch {
+                std.sys.IoError { .. } => .None,
+            }
+        },
     }
 }
 
@@ -246,6 +254,14 @@ pub fn walk_files(root: str, ext: str, skip_tests: bool) -> Vec<str> needs { std
     out
 }
 
+priv fn has_dot_ext(name: str, ext: str) -> bool {
+    let nl = name.len()
+    let el = ext.len()
+    if nl <= el { return false }
+    if name.byte(nl - el - 1) != '.' { return false }
+    name.ends_with(ext)
+}
+
 priv fn walk_fast_rec(dir: str, skip_dirs: Vec<str>, exts: Vec<str>, skip_files: Vec<str>, mut out: Vec<str>) needs { std.sys.Fs } {
     let entries = match list_dir_opt(dir) {
         .Some(es) => es,
@@ -265,11 +281,9 @@ priv fn walk_fast_rec(dir: str, skip_dirs: Vec<str>, exts: Vec<str>, skip_files:
             let ext_ok = if exts.is_empty() {
                 true
             } else {
-                let matched = false
                 for ext in exts {
-                    if e.name.ends_with(".$ext") { matched = true; break }
-                }
-                matched
+                    if has_dot_ext(e.name, ext) { break true }
+                } else { false }
             }
             if ext_ok { out.push(full) }
         }
@@ -327,4 +341,21 @@ pub fn sort_unique_strs(mut xs: Vec<str>) -> Vec<str> {
         }
     }
     out
+}
+
+pub fn resolve_jobs(cli_jobs: Option<u64>) -> u64 needs { std.sys.Env, std.tasks.Tasks } {
+    if cli_jobs is .Some(n) && n > 0 { return n }
+    if std.sys.Env.var("ODOO_INSPECT_JOBS") is .Some(v) {
+        if parse_u64_opt(v) is .Some(n) && n > 0 { return n }
+    }
+    if std.sys.Env.var("RAYON_NUM_THREADS") is .Some(v) {
+        if parse_u64_opt(v) is .Some(n) && n > 0 { return n }
+    }
+    let w = std.tasks.Tasks.width()
+    if w > 0 { w } else { 1 }
+}
+
+pub fn eff_workers(jobs: u64, n: u64) -> u64 {
+    if jobs <= 1 || n <= 1 { return 1 }
+    if jobs < n { jobs } else { n }
 }

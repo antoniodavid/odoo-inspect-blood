@@ -166,7 +166,7 @@ pub fn inspect_security(
     model: str,
     scope_module: Option<str>,
     only_local: bool,
-) -> SecurityReport needs { std.sys.Fs } fails { odoo_inspect.util.AppError } {
+) -> SecurityReport needs { std.sys.Fs, std.tasks.Tasks } fails { odoo_inspect.util.AppError } {
     let q = odoo_inspect.model_cmd.ModelQuery {
         model: model.clone(),
         scope_module: scope_module.clone(),
@@ -195,12 +195,14 @@ pub fn inspect_security(
 
     let module_names = odoo_inspect.graph.scope_module_names(g, scope_module)?
     let model_xml_suffix = "model_${model.replace(".", "_")}"
-    let record_rules: Vec<RecordRuleInfo> = []
-
-    for mod_name in module_names {
-        let idx = match g.name_to_idx.lookup(mod_name) { .Some(i) => i, .None => continue }
+    let workers = odoo_inspect.util.eff_workers(g.jobs, module_names.len())
+    let per_mod: Vec<Vec<RecordRuleInfo>> = std.tasks.for_n_bounded(module_names.len(), workers, { i =>
+        let mod_name = module_names[i]
+        let idx = match g.name_to_idx.lookup(mod_name) { .Some(v) => v, .None => return [] }
         let m = g.modules[idx]
         let is_loc = m.is_local
+        if only_local && !is_loc { return [] }
+        let local_rules: Vec<RecordRuleInfo> = []
         let xml_files = odoo_inspect.xml_index.manifest_xml_files(m.path, m.manifest.data, m.manifest.demo)
         for full in xml_files {
             let text = match odoo_inspect.util.read_file_lossy(full) { .Some(t) => t, .None => continue }
@@ -212,8 +214,7 @@ pub fn inspect_security(
                 if doc.nodes[nid].tag != "record" { continue }
                 if (odoo_inspect.xml_dom.attr(doc, nid, "model") ?? "") != "ir.rule" { continue }
                 if parse_ir_rule(mod_name, rel, doc, nid, model_xml_suffix) is .Some(rule) {
-                    if only_local && !is_loc { continue }
-                    record_rules.push(RecordRuleInfo {
+                    local_rules.push(RecordRuleInfo {
                         mod_name: rule.mod_name,
                         is_local: is_loc,
                         xmlid: rule.xmlid,
@@ -229,6 +230,12 @@ pub fn inspect_security(
                 }
             }
         }
+        local_rules
+    })
+
+    let record_rules: Vec<RecordRuleInfo> = []
+    for batch in move per_mod {
+        for rr in move batch { record_rules.push(move rr) }
     }
 
     let acl_rows = model_report.acl_rows

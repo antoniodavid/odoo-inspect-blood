@@ -3,6 +3,6 @@ Package {
     version: "0.6.1"
     src: "src"
     entry: "odoo_inspect.main"
-    caps: [.Fs, .Env, .Stdio, .Process]
-    deps: [Dep { name: "xml", source: .Blood }, Dep { name: "csv", source: .Blood }]
+    caps: [.Fs, .Env, .Stdio, .Process, .Scheduler]
+    deps: [Dep { name: "xml", source: .Blood }]
 }

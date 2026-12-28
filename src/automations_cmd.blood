@@ -128,7 +128,14 @@ priv fn cmp_loc(g: odoo_inspect.graph.ModuleGraph, am: str, af: str, al: u64, bm
     if al < bl { .Less } else if al > bl { .Greater } else { .Equal }
 }
 
-pub fn inspect_automations(g: odoo_inspect.graph.ModuleGraph, query: AutomationsQuery) -> AutomationsReport needs { std.sys.Fs } fails { odoo_inspect.util.AppError } {
+priv struct ModuleAutoScan {
+    crons: Vec<CronInfo>
+    mail_templates: Vec<MailTemplateInfo>
+    base_automations: Vec<BaseAutomationInfo>
+    wizards: Vec<WizardInfo>
+}
+
+pub fn inspect_automations(g: odoo_inspect.graph.ModuleGraph, query: AutomationsQuery) -> AutomationsReport needs { std.sys.Fs, std.tasks.Tasks } fails { odoo_inspect.util.AppError } {
     let module_names: Vec<str> = match query.scope_module {
         .Some(scope) => odoo_inspect.graph.scope_module_names(g, .Some(scope.clone()))?,
         .None => {
@@ -149,15 +156,23 @@ pub fn inspect_automations(g: odoo_inspect.graph.ModuleGraph, query: Automations
         .None => .None,
     }
 
-    let crons: Vec<CronInfo> = []
-    let mail_templates: Vec<MailTemplateInfo> = []
-    let base_automations: Vec<BaseAutomationInfo> = []
-    let wizards: Vec<WizardInfo> = []
+    let workers = odoo_inspect.util.eff_workers(g.jobs, module_names.len())
+    let per_mod: Vec<ModuleAutoScan> = std.tasks.for_n_bounded(module_names.len(), workers, { i =>
+        let mod_name = module_names[i]
+        let crons: Vec<CronInfo> = []
+        let mail_templates: Vec<MailTemplateInfo> = []
+        let base_automations: Vec<BaseAutomationInfo> = []
+        let wizards: Vec<WizardInfo> = []
 
-    for mod_name in module_names {
-        let idx = match g.name_to_idx.lookup(mod_name) { .Some(i) => i, .None => continue }
+        let idx = match g.name_to_idx.lookup(mod_name) {
+            .Some(v) => v,
+            .None => return ModuleAutoScan { crons, mail_templates, base_automations, wizards },
+        }
         let m = g.modules[idx]
         let is_local = m.is_local
+        if query.only_local && !is_local {
+            return ModuleAutoScan { crons, mail_templates, base_automations, wizards }
+        }
 
         for full in odoo_inspect.xml_index.manifest_xml_files(m.path, m.manifest.data, m.manifest.demo) {
             let text = match odoo_inspect.util.read_file_lossy(full) { .Some(t) => t, .None => continue }
@@ -283,10 +298,9 @@ pub fn inspect_automations(g: odoo_inspect.graph.ModuleGraph, query: Automations
             let rel = odoo_inspect.util.rel_path(py_file, m.path)
             let canon = odoo_inspect.graph.resolve_file_path(g, mod_name, rel)
             for cls in odoo_inspect.py_ast.parse_top_level_classes(src) {
-                let is_transient = false
-                for b in cls.base_classes {
-                    if b.contains("TransientModel") { is_transient = true; break }
-                }
+                let is_transient = for b in cls.base_classes {
+                    if b.contains("TransientModel") { break true }
+                } else { false }
                 if !is_transient { continue }
                 let model_name: Option<str> = .None
                 let description: Option<str> = .None
@@ -328,6 +342,18 @@ pub fn inspect_automations(g: odoo_inspect.graph.ModuleGraph, query: Automations
                 }
             }
         }
+        ModuleAutoScan { crons, mail_templates, base_automations, wizards }
+    })
+
+    let crons: Vec<CronInfo> = []
+    let mail_templates: Vec<MailTemplateInfo> = []
+    let base_automations: Vec<BaseAutomationInfo> = []
+    let wizards: Vec<WizardInfo> = []
+    for pm in move per_mod {
+        for x in move pm.crons { crons.push(move x) }
+        for x in move pm.mail_templates { mail_templates.push(move x) }
+        for x in move pm.base_automations { base_automations.push(move x) }
+        for x in move pm.wizards { wizards.push(move x) }
     }
 
     crons.sort_by { a, b => cmp_loc(g, a.mod_name, a.file, a.line, b.mod_name, b.file, b.line) }

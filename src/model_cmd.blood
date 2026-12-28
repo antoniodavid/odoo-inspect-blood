@@ -336,14 +336,25 @@ priv fn find_header_col(headers: Vec<str>, candidates: Vec<str>) -> Option<u64> 
     .None
 }
 
-priv fn scan_module_acls(mod_name: str, mod_path: str, model_name: str, model_xml_suffix: str) -> Vec<AclRow> needs { std.sys.Fs } {
+priv struct AclScanTarget {
+    mod_name: str
+    mod_path: str
+    model_name: str
+    model_xml_suffix: str
+}
+
+priv fn scan_module_acls(t: AclScanTarget) -> Vec<AclRow> needs { std.sys.Fs } {
+    let mod_name = t.mod_name
+    let mod_path = t.mod_path
+    let model_name = t.model_name
+    let model_xml_suffix = t.model_xml_suffix
     let rows: Vec<AclRow> = []
     let files: Vec<str> = ["security/ir.access.csv", "security/ir.model.access.csv"]
     let dot_suffix = ".$model_xml_suffix"
     for rel in files {
         let full = std.path.join(mod_path, rel)
         let text = match odoo_inspect.util.read_file_lossy(full) {
-            .Some(t) => t,
+            .Some(txt) => txt,
             .None => continue,
         }
         let lines = text.lines()
@@ -443,10 +454,9 @@ priv fn scan_module_models(mod_name: str, mod_path: str, target_model: str, incl
             let (mname, inherits, delegates) = read_class_model_meta(cls)
             let matches_name = mname is .Some(n) && n == target_model
             let matches_inh = inherits.contains(target_model)
-            let matches_del = false
-            for pr in delegates {
-                if pr.key == target_model { matches_del = true; break }
-            }
+            let matches_del = for pr in delegates {
+                if pr.key == target_model { break true }
+            } else { false }
             if !matches_name && !matches_inh && !matches_del { continue }
             let kind = if matches_name && matches_inh {
                 "prototype"
@@ -479,62 +489,83 @@ priv fn scan_module_models(mod_name: str, mod_path: str, target_model: str, incl
     out
 }
 
+priv struct ModuleModelScan {
+    scanned: bool
+    contribs: Vec<ModelContribution>
+    acls: Vec<AclRow>
+}
+
 pub fn inspect_model_in_modules(
     g: odoo_inspect.graph.ModuleGraph,
     query: ModelQuery,
     module_names: Vec<str>,
-) -> ModelReport needs { std.sys.Fs } {
+) -> ModelReport needs { std.sys.Fs, std.tasks.Tasks } {
     let model_xml_suffix = "model_${query.model.replace(".", "_")}"
-    let contributions: Vec<ModelContribution> = []
-    let acl_rows: Vec<AclRow> = []
-    let scanned: u64 = 0
-
-    for name in module_names {
+    let workers = odoo_inspect.util.eff_workers(g.jobs, module_names.len())
+    let per_mod: Vec<ModuleModelScan> = std.tasks.for_n_bounded(module_names.len(), workers, { i =>
+        let name = module_names[i]
         let idx = match g.name_to_idx.lookup(name) {
-            .Some(i) => i,
-            .None => continue,
+            .Some(v) => v,
+            .None => return ModuleModelScan { scanned: false, contribs: [], acls: [] },
         }
-        scanned += 1
         let m = g.modules[idx]
         let is_loc = m.is_local
+        if query.only_local && !is_loc {
+            return ModuleModelScan { scanned: true, contribs: [], acls: [] }
+        }
         let cs = scan_module_models(m.name, m.path, query.model, query.include_tests)
-        for c in cs {
-            if query.only_local && !is_loc { continue }
+        let contribs: Vec<ModelContribution> = Vec.with_capacity(cs.len())
+        for c in move cs {
             let full_path = odoo_inspect.graph.resolve_file_path(g, c.mod_name, c.file)
-            contributions.push(ModelContribution {
-                mod_name: c.mod_name.clone(),
+            contribs.push(ModelContribution {
+                mod_name: c.mod_name,
                 is_local: is_loc,
                 path: full_path,
-                file: c.file.clone(),
+                file: c.file,
                 line: c.line,
-                class_name: c.class_name.clone(),
-                base_classes: c.base_classes.clone(),
-                kind: c.kind.clone(),
+                class_name: c.class_name,
+                base_classes: c.base_classes,
+                kind: c.kind,
                 fields_count: c.fields_count,
                 methods_count: c.methods_count,
                 constraints_count: c.constraints_count,
-                fields: clone_fields(c.fields),
-                methods: clone_methods(c.methods),
-                constraints: clone_constraints(c.constraints),
+                fields: c.fields,
+                methods: c.methods,
+                constraints: c.constraints,
             })
         }
-        let acls = scan_module_acls(m.name, m.path, query.model, model_xml_suffix)
-        for a in acls {
-            if query.only_local && !is_loc { continue }
+        let raw_acls = scan_module_acls(AclScanTarget {
+            mod_name: m.name.clone(),
+            mod_path: m.path.clone(),
+            model_name: query.model.clone(),
+            model_xml_suffix: model_xml_suffix.clone(),
+        })
+        let acls: Vec<AclRow> = Vec.with_capacity(raw_acls.len())
+        for a in move raw_acls {
             let full_path = odoo_inspect.graph.resolve_file_path(g, a.mod_name, a.file)
-            acl_rows.push(AclRow {
-                mod_name: a.mod_name.clone(),
+            acls.push(AclRow {
+                mod_name: a.mod_name,
                 is_local: is_loc,
                 path: full_path,
-                file: a.file.clone(),
+                file: a.file,
                 line: a.line,
-                id: a.id.clone(),
-                model_id: a.model_id.clone(),
-                group_id: a.group_id.clone(),
-                permissions: a.permissions.clone(),
-                domain: a.domain.clone(),
+                id: a.id,
+                model_id: a.model_id,
+                group_id: a.group_id,
+                permissions: a.permissions,
+                domain: a.domain,
             })
         }
+        ModuleModelScan { scanned: true, contribs, acls }
+    })
+
+    let contributions: Vec<ModelContribution> = []
+    let acl_rows: Vec<AclRow> = []
+    let scanned: u64 = 0
+    for pm in move per_mod {
+        if pm.scanned { scanned += 1 }
+        for c in move pm.contribs { contributions.push(move c) }
+        for a in move pm.acls { acl_rows.push(move a) }
     }
 
     contributions.sort_by { a, b =>
@@ -574,79 +605,48 @@ pub fn inspect_model_in_modules(
     }
 }
 
-pub fn inspect_model(g: odoo_inspect.graph.ModuleGraph, query: ModelQuery) -> ModelReport needs { std.sys.Fs } fails { odoo_inspect.util.AppError } {
+pub fn inspect_model(g: odoo_inspect.graph.ModuleGraph, query: ModelQuery) -> ModelReport needs { std.sys.Fs, std.tasks.Tasks } fails { odoo_inspect.util.AppError } {
     let module_names = odoo_inspect.graph.scope_module_names(g, query.scope_module)?
     inspect_model_in_modules(g, query, module_names)
 }
 
-priv fn clone_fields(xs: Vec<FieldInfo>) -> Vec<FieldInfo> {
-    let out: Vec<FieldInfo> = Vec.with_capacity(xs.len())
-    for f in xs {
-        out.push(FieldInfo {
-            name: f.name.clone(),
-            field_type: f.field_type.clone(),
-            comodel_name: f.comodel_name.clone(),
-            compute: f.compute.clone(),
-            inverse: f.inverse.clone(),
-            search: f.search.clone(),
-            related: f.related.clone(),
-            store: f.store,
-            required: f.required,
-            readonly: f.readonly,
-            groups: f.groups.clone(),
-            selection_add: f.selection_add,
-            tracking: f.tracking,
-            check_company: f.check_company,
-            line: f.line,
-        })
-    }
-    out
-}
-
-priv fn clone_methods(xs: Vec<MethodInfo>) -> Vec<MethodInfo> {
-    let out: Vec<MethodInfo> = Vec.with_capacity(xs.len())
-    for m in xs {
-        out.push(MethodInfo {
-            name: m.name.clone(),
-            params: m.params.clone(),
-            decorators: m.decorators.clone(),
-            decorator_targets: m.decorator_targets.clone(),
-            calls_super: m.calls_super,
-            line: m.line,
-        })
-    }
-    out
-}
-
-priv fn clone_constraints(xs: Vec<ConstraintInfo>) -> Vec<ConstraintInfo> {
-    let out: Vec<ConstraintInfo> = Vec.with_capacity(xs.len())
-    for c in xs {
-        out.push(ConstraintInfo { name: c.name.clone(), kind: c.kind.clone(), line: c.line })
-    }
-    out
-}
-
-pub fn collect_all_model_names(g: odoo_inspect.graph.ModuleGraph, module_names: Vec<str>) -> Set<str> needs { std.sys.Fs } {
-    let found: Set<str> = Set.new()
-    for name in module_names {
-        let idx = match g.name_to_idx.lookup(name) { .Some(i) => i, .None => continue }
+pub fn collect_all_model_names(g: odoo_inspect.graph.ModuleGraph, module_names: Vec<str>) -> Set<str> needs { std.sys.Fs, std.tasks.Tasks } {
+    let workers = odoo_inspect.util.eff_workers(g.jobs, module_names.len())
+    let per_mod: Vec<Vec<str>> = std.tasks.for_n_bounded(module_names.len(), workers, { i =>
+        let name = module_names[i]
+        let idx = match g.name_to_idx.lookup(name) { .Some(v) => v, .None => return [] }
+        let local: Vec<str> = []
         for py_file in odoo_inspect.util.walk_py_files(g.modules[idx].path, false) {
             let src = match odoo_inspect.util.read_file_lossy(py_file) { .Some(s) => s, .None => continue }
             if !src.contains("_name") && !src.contains("_inherit") { continue }
             for cls in odoo_inspect.py_ast.parse_top_level_classes(src) {
                 let (mname, inherits, _) = read_class_model_meta(cls)
-                if mname is .Some(n) { let _ = found.insert(n) }
-                for inh in move inherits { let _ = found.insert(move inh) }
+                if mname is .Some(n) { local.push(n) }
+                for inh in move inherits { local.push(move inh) }
             }
         }
+        local
+    })
+    let found: Set<str> = Set.new()
+    for batch in move per_mod {
+        for n in move batch { let _ = found.insert(move n) }
     }
     found
 }
 
-pub fn collect_model_schemas(g: odoo_inspect.graph.ModuleGraph, module_names: Vec<str>) -> Map<str, ModelSchema> needs { std.sys.Fs } {
-    let schemas: Map<str, ModelSchema> = Map.new()
-    for name in module_names {
-        let idx = match g.name_to_idx.lookup(name) { .Some(i) => i, .None => continue }
+priv struct RawClassSchema {
+    models: Vec<str>
+    fields: Vec<(str, Option<str>)>
+    inherits: Vec<str>
+    delegates: Vec<odoo_inspect.py_ast.PyDictPair>
+}
+
+pub fn collect_model_schemas(g: odoo_inspect.graph.ModuleGraph, module_names: Vec<str>) -> Map<str, ModelSchema> needs { std.sys.Fs, std.tasks.Tasks } {
+    let workers = odoo_inspect.util.eff_workers(g.jobs, module_names.len())
+    let per_mod: Vec<Vec<RawClassSchema>> = std.tasks.for_n_bounded(module_names.len(), workers, { i =>
+        let name = module_names[i]
+        let idx = match g.name_to_idx.lookup(name) { .Some(v) => v, .None => return [] }
+        let local: Vec<RawClassSchema> = []
         for py_file in odoo_inspect.util.walk_py_files(g.modules[idx].path, false) {
             let src = match odoo_inspect.util.read_file_lossy(py_file) { .Some(s) => s, .None => continue }
             if !src.contains("_name") && !src.contains("_inherit") { continue }
@@ -658,38 +658,47 @@ pub fn collect_model_schemas(g: odoo_inspect.graph.ModuleGraph, module_names: Ve
                 }
                 if cls_models.is_empty() { continue }
                 let (fields, _, _) = read_class_members(cls)
-                for m in cls_models {
-                    let existing = match schemas.remove(m) {
-                        .Some(s) => s,
-                        .None => ModelSchema { fields: Map.new(), inherits: Set.new(), delegates: [] },
-                    }
-                    for f in fields {
-                        let prev = existing.fields.lookup(f.name)
-                        match prev {
-                            .Some(prev_cm) => {
-                                if prev_cm.is_none() && f.comodel_name.is_some() {
-                                    existing.fields.insert(f.name.clone(), f.comodel_name.clone())
-                                }
-                            },
-                            .None => {
-                                existing.fields.insert(f.name.clone(), f.comodel_name.clone())
-                            },
-                        }
-                    }
-                    for inh in inherits {
-                        if inh != m { let _ = existing.inherits.insert(inh.clone()) }
-                    }
-                    for d in delegates {
-                        let has = false
-                        for ed in existing.delegates {
-                            if ed.key == d.key && ed.val == d.val { has = true; break }
-                        }
-                        if !has {
-                            existing.delegates.push(odoo_inspect.py_ast.PyDictPair { key: d.key.clone(), val: d.val.clone() })
-                        }
-                    }
-                    schemas.insert(m.clone(), move existing)
+                let fpairs: Vec<(str, Option<str>)> = Vec.with_capacity(fields.len())
+                for f in move fields { fpairs.push((f.name, f.comodel_name)) }
+                local.push(RawClassSchema { models: cls_models, fields: fpairs, inherits, delegates })
+            }
+        }
+        local
+    })
+
+    let schemas: Map<str, ModelSchema> = Map.new()
+    for batch in move per_mod {
+        for rcs in move batch {
+            for m in rcs.models {
+                let existing = match schemas.remove(m) {
+                    .Some(s) => s,
+                    .None => ModelSchema { fields: Map.new(), inherits: Set.new(), delegates: [] },
                 }
+                for fp in rcs.fields {
+                    let prev = existing.fields.lookup(fp.0)
+                    match prev {
+                        .Some(prev_cm) => {
+                            if prev_cm.is_none() && fp.1.is_some() {
+                                existing.fields.insert(fp.0.clone(), fp.1.clone())
+                            }
+                        },
+                        .None => {
+                            existing.fields.insert(fp.0.clone(), fp.1.clone())
+                        },
+                    }
+                }
+                for inh in rcs.inherits {
+                    if inh != m { let _ = existing.inherits.insert(inh.clone()) }
+                }
+                for d in rcs.delegates {
+                    let has = for ed in existing.delegates {
+                        if ed.key == d.key && ed.val == d.val { break true }
+                    } else { false }
+                    if !has {
+                        existing.delegates.push(odoo_inspect.py_ast.PyDictPair { key: d.key.clone(), val: d.val.clone() })
+                    }
+                }
+                schemas.insert(m.clone(), move existing)
             }
         }
     }
@@ -734,10 +743,12 @@ pub fn collect_relational_fields_to_model(
     g: odoo_inspect.graph.ModuleGraph,
     module_names: Vec<str>,
     target_model: str,
-) -> Map<str, Set<str>> needs { std.sys.Fs } {
-    let out: Map<str, Set<str>> = Map.new()
-    for name in module_names {
-        let idx = match g.name_to_idx.lookup(name) { .Some(i) => i, .None => continue }
+) -> Map<str, Set<str>> needs { std.sys.Fs, std.tasks.Tasks } {
+    let workers = odoo_inspect.util.eff_workers(g.jobs, module_names.len())
+    let per_mod: Vec<Vec<(str, str)>> = std.tasks.for_n_bounded(module_names.len(), workers, { i =>
+        let name = module_names[i]
+        let idx = match g.name_to_idx.lookup(name) { .Some(v) => v, .None => return [] }
+        let local: Vec<(str, str)> = []
         for py_file in odoo_inspect.util.walk_py_files(g.modules[idx].path, false) {
             let src = match odoo_inspect.util.read_file_lossy(py_file) { .Some(s) => s, .None => continue }
             if !src.contains(target_model) || !src.contains("fields.") { continue }
@@ -750,13 +761,20 @@ pub fn collect_relational_fields_to_model(
                 for f in fields {
                     if f.comodel_name is .Some(cm) && cm == target_model {
                         for m in cls_models {
-                            let set = match out.remove(m) { .Some(s) => s, .None => Set.new() }
-                            let _ = set.insert(f.name.clone())
-                            out.insert(m.clone(), move set)
+                            local.push((m.clone(), f.name.clone()))
                         }
                     }
                 }
             }
+        }
+        local
+    })
+    let out: Map<str, Set<str>> = Map.new()
+    for batch in move per_mod {
+        for pair in move batch {
+            let set = match out.remove(pair.0) { .Some(s) => s, .None => Set.new() }
+            let _ = set.insert(pair.1)
+            out.insert(pair.0, move set)
         }
     }
     out
@@ -768,7 +786,7 @@ pub fn collect_cross_model_reactives(
     target_model: str,
     field: str,
     rel_fields_by_model: Map<str, Set<str>>,
-) -> Vec<CrossModelReactiveHit> needs { std.sys.Fs } {
+) -> Vec<CrossModelReactiveHit> needs { std.sys.Fs, std.tasks.Tasks } {
     let all_rel: Set<str> = Set.new()
     for k in rel_fields_by_model.keys_view() {
         if rel_fields_by_model.get_view(k) is .Some(s) {
@@ -778,10 +796,12 @@ pub fn collect_cross_model_reactives(
     if all_rel.len() == 0 { return [] }
 
     let needle = ".$field"
-    let hits: Vec<CrossModelReactiveHit> = []
-    for name in module_names {
-        let idx = match g.name_to_idx.lookup(name) { .Some(i) => i, .None => continue }
+    let workers = odoo_inspect.util.eff_workers(g.jobs, module_names.len())
+    let per_mod: Vec<Vec<CrossModelReactiveHit>> = std.tasks.for_n_bounded(module_names.len(), workers, { i =>
+        let name = module_names[i]
+        let idx = match g.name_to_idx.lookup(name) { .Some(v) => v, .None => return [] }
         let mod_path = g.modules[idx].path
+        let local: Vec<CrossModelReactiveHit> = []
         for py_file in odoo_inspect.util.walk_py_files(mod_path, false) {
             let src = match odoo_inspect.util.read_file_lossy(py_file) { .Some(s) => s, .None => continue }
             if !src.contains(needle) { continue }
@@ -823,7 +843,7 @@ pub fn collect_cross_model_reactives(
                     }
                     if !reasons.is_empty() {
                         let uniq = odoo_inspect.util.sort_unique_strs(mut reasons)
-                        hits.push(CrossModelReactiveHit {
+                        local.push(CrossModelReactiveHit {
                             mod_name: name.clone(),
                             model: primary_model.clone(),
                             file: rel.clone(),
@@ -837,6 +857,11 @@ pub fn collect_cross_model_reactives(
                 }
             }
         }
+        local
+    })
+    let hits: Vec<CrossModelReactiveHit> = []
+    for batch in move per_mod {
+        for h in move batch { hits.push(move h) }
     }
     hits
 }

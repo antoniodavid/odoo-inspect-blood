@@ -20,7 +20,7 @@ pub fn run_verify(
     g: odoo_inspect.graph.ModuleGraph,
     mod_name: str,
     compat_target: Option<str>,
-) -> VerifyReport needs { std.sys.Fs } fails { odoo_inspect.util.AppError } {
+) -> VerifyReport needs { std.sys.Fs, std.tasks.Tasks } fails { odoo_inspect.util.AppError } {
     if !g.name_to_idx.contains(mod_name) {
         fail odoo_inspect.util.err("module '$mod_name' not found in resolved addons_path")
     }
@@ -38,7 +38,7 @@ pub fn run_verify(
     }
 
     let refs = odoo_inspect.xml_index.verify_refs_with_models(g, mod_name, .Some(known_models))?
-    let views = odoo_inspect.verify_views_cmd.verify_views_with_schemas(g, mod_name, .Some(schemas))?
+    let views = odoo_inspect.verify_views_cmd.verify_views_with_schemas(g, mod_name, schemas)?
     let compat: Option<odoo_inspect.compat_cmd.CompatReport> = match compat_target {
         .Some(tgt) => .Some(odoo_inspect.compat_cmd.check_compat(g, mod_name, tgt)?),
         .None => .None,

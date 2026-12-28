@@ -110,3 +110,75 @@ test "verify_cmd emits SARIF 2.1.0 envelope" {
     assert sarif.contains("\"$$schema\": \"https://json.schemastore.org/sarif-2.1.0.json\"")
     assert sarif.contains("\"version\": \"2.1.0\"")
 }
+
+test "manifest parses Python set literal bundles and parenthesized string assets" {
+    let src = "{'name': 'CRM Livechat', 'depends': ['crm'], 'assets': {'web.assets_backend': {'crm_livechat/static/src/core/*'}, 'web.assets_frontend': [('a/' 'b.js')]}}"
+    let m = match odoo_inspect.manifest.parse_manifest_str(src) {
+        .Ok(v) => v,
+        .Err(_) => { assert false; return },
+    }
+    assert m.assets.len() == 2
+    assert m.assets[0].bundle == "web.assets_backend"
+    assert m.assets[0].path == "crm_livechat/static/src/core/*"
+    assert m.assets[1].bundle == "web.assets_frontend"
+    assert m.assets[1].directive.is_none()
+    assert m.assets[1].path == "a/b.js"
+}
+
+test "py_ast rejects dynamic string expressions (%, +, *, .format) while keeping static concat" {
+    let src = "a = ('foo.' 'bar')\nb = '%s.warn' % x\nc = 'a.' + b\nd = 'k.{}'.format(x)\ne = 'x' * 3\n"
+    let toks = odoo_inspect.py_ast.tokenize_python(src)
+    let p: u64 = 0
+    let vals: Vec<Option<str>> = []
+    while p < toks.len() {
+        if toks[p].kind is .Eq {
+            let (e, nx) = odoo_inspect.py_ast.parse_expr(toks, p + 1, toks.len())
+            vals.push(odoo_inspect.py_ast.expr_as_str(e))
+            p = nx
+        } else {
+            p += 1
+        }
+    }
+    assert vals.len() == 5
+    assert vals[0] == .Some("foo.bar")
+    assert vals[1].is_none()
+    assert vals[2].is_none()
+    assert vals[3].is_none()
+    assert vals[4].is_none()
+}
+
+test "graph min-heap topological sort orders dependencies deterministically" {
+    provide { std.sys.MemFs, std.tasks.Tasks.Deterministic } {
+        std.sys.Fs.make_dir_all("/ws/addons/base")?
+        std.sys.Fs.make_dir_all("/ws/addons/zebra")?
+        std.sys.Fs.make_dir_all("/ws/addons/alpha")?
+        std.sys.Fs.make_dir_all("/ws/addons/middle")?
+        std.sys.write_text("/ws/addons/base/__manifest__.py", "{'name': 'Base', 'depends': []}\n")?
+        std.sys.write_text("/ws/addons/zebra/__manifest__.py", "{'name': 'Zebra', 'depends': ['base']}\n")?
+        std.sys.write_text("/ws/addons/middle/__manifest__.py", "{'name': 'Middle', 'depends': ['zebra']}\n")?
+        std.sys.write_text("/ws/addons/alpha/__manifest__.py", "{'name': 'Alpha', 'depends': ['middle']}\n")?
+        let ws = odoo_inspect.workspace.resolve_workspace(odoo_inspect.workspace.WorkspaceOptions {
+            root: "/ws/addons",
+            config: .None,
+            addons_path: ["/ws/addons"],
+            odoo_src: .None,
+        })?
+        let g = odoo_inspect.graph.build_graph_with_jobs(ws, 4)
+        assert g.load_order.len() == 4
+        assert g.load_order[0] == "base"
+        assert g.load_order[1] == "zebra"
+        assert g.load_order[2] == "middle"
+        assert g.load_order[3] == "alpha"
+    }
+}
+
+test "cli supports per-subcommand help and rejects mismatched flags" {
+    let h1 = parse_cli(["deps", "--help"])?
+    assert h1.command is .Help { topic: .Some("deps") }
+    let h2 = parse_cli(["help", "owl"])?
+    assert h2.command is .Help { topic: .Some("owl") }
+    let bad_flag = try parse_cli(["env", "--bundle", "web.assets_backend"])
+    assert bad_flag.is_err()
+    let bad_pos = try parse_cli(["env", "extra_arg"])
+    assert bad_pos.is_err()
+}

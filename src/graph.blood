@@ -9,6 +9,7 @@ pub struct ModuleInfo {
 
 pub struct ModuleGraph {
     pub root: str
+    pub jobs: u64
     pub modules: Vec<ModuleInfo>
     pub name_to_idx: Map<str, u64>
     pub non_installable_modules: Vec<str>
@@ -39,15 +40,23 @@ pub struct DepsReport {
     pub search_universe: Vec<ModuleEntry>
 }
 
-priv struct DiscoveredAddon {
+priv struct CandidateAddon {
     name: str
-    path: str
+    raw_path: str
 }
 
-pub fn build_graph(ws: odoo_inspect.workspace.ResolvedWorkspace) -> ModuleGraph needs { std.sys.Fs } {
-    let discovered: Vec<DiscoveredAddon> = []
-    let seen: Set<str> = Set.new()
+priv struct ParsedAddon {
+    name: str
+    path: str
+    result: Result<odoo_inspect.manifest.Manifest, str>
+}
 
+pub fn build_graph(ws: odoo_inspect.workspace.ResolvedWorkspace) -> ModuleGraph needs { std.sys.Fs, std.tasks.Tasks } {
+    build_graph_with_jobs(ws, 1)
+}
+
+pub fn build_graph_with_jobs(ws: odoo_inspect.workspace.ResolvedWorkspace, jobs: u64) -> ModuleGraph needs { std.sys.Fs, std.tasks.Tasks } {
+    let candidates: Vec<CandidateAddon> = []
     for ap in ws.addons_paths {
         let entries = match odoo_inspect.util.list_dir_opt(ap) {
             .Some(es) => es,
@@ -55,43 +64,62 @@ pub fn build_graph(ws: odoo_inspect.workspace.ResolvedWorkspace) -> ModuleGraph 
         }
         for e in entries {
             if e.name.starts_with(".") || e.name == "__pycache__" { continue }
-            let p = std.path.join(ap, e.name)
-            let mf = std.path.join(p, "__manifest__.py")
-            if odoo_inspect.util.is_file_follow(mf) {
-                if seen.insert(e.name.clone()) {
-                    let resolved = odoo_inspect.util.canonical_or_own(p)
-                    discovered.push(DiscoveredAddon { name: e.name.clone(), path: resolved })
-                }
-            }
+            if !(e.kind is .Dir || e.kind is .Symlink) { continue }
+            candidates.push(CandidateAddon {
+                name: e.name.clone(),
+                raw_path: std.path.join(ap, e.name),
+            })
         }
     }
 
-    discovered.sort_by { a, b => std.text.cmp(a.name, b.name) }
+    let workers = odoo_inspect.util.eff_workers(jobs, candidates.len())
+    let parsed_all: Vec<Option<ParsedAddon>> = std.tasks.for_n_bounded(candidates.len(), workers, { i =>
+        let c = candidates[i]
+        let mf = std.path.join(c.raw_path, "__manifest__.py")
+        if !odoo_inspect.util.is_file_follow(mf) {
+            return .None
+        }
+        let resolved = odoo_inspect.util.canonical_or_own(c.raw_path)
+        let mf_path = std.path.join(resolved, "__manifest__.py")
+        let res = odoo_inspect.manifest.parse_manifest(mf_path)
+        .Some(ParsedAddon { name: c.name.clone(), path: resolved, result: res })
+    })
 
-    let modules: Vec<ModuleInfo> = []
+    // Preserve exact addons_path precedence (first occurrence wins)
+    let seen: Set<str> = Set.new()
+    let unique: Vec<ParsedAddon> = []
+    for opt in move parsed_all {
+        if opt is .Some(pa) {
+            if seen.insert(pa.name.clone()) {
+                unique.push(move pa)
+            }
+        }
+    }
+    unique.sort_by { a, b => std.text.cmp(a.name, b.name) }
+
+    let modules: Vec<ModuleInfo> = Vec.with_capacity(unique.len())
     let name_to_idx: Map<str, u64> = Map.new()
     let non_installable: Vec<str> = []
     let parse_errors: Vec<str> = []
 
-    for d in discovered {
-        let mf_path = std.path.join(d.path, "__manifest__.py")
-        match odoo_inspect.manifest.parse_manifest(mf_path) {
+    for pa in move unique {
+        match pa.result {
             .Ok(m) => {
                 if !m.installable {
-                    non_installable.push(d.name.clone())
+                    non_installable.push(pa.name)
                 } else {
                     let idx = modules.len()
-                    let is_local = odoo_inspect.util.path_starts_with(d.path, ws.root)
-                    name_to_idx.insert(d.name.clone(), idx)
+                    let is_local = odoo_inspect.util.path_starts_with(pa.path, ws.root)
+                    name_to_idx.insert(pa.name.clone(), idx)
                     modules.push(ModuleInfo {
-                        name: d.name.clone(),
-                        path: d.path.clone(),
+                        name: pa.name,
+                        path: pa.path,
                         is_local,
                         manifest: m,
                     })
                 }
             },
-            .Err(e) => parse_errors.push("${d.name}: $e"),
+            .Err(e) => parse_errors.push("${pa.name}: $e"),
         }
     }
     non_installable.sort()
@@ -104,6 +132,7 @@ pub fn build_graph(ws: odoo_inspect.workspace.ResolvedWorkspace) -> ModuleGraph 
 
     ModuleGraph {
         root: ws.root.clone(),
+        jobs: if jobs > 0 { jobs } else { 1 },
         modules,
         name_to_idx,
         non_installable_modules: non_installable,
@@ -111,6 +140,42 @@ pub fn build_graph(ws: odoo_inspect.workspace.ResolvedWorkspace) -> ModuleGraph 
         order_index,
         parse_errors,
     }
+}
+
+priv fn heap_push(mut h: Vec<u64>, val: u64) {
+    h.push(val)
+    let i = h.len() - 1
+    while i > 0 {
+        let p = (i - 1) / 2
+        if h[p] <= h[i] { break }
+        let tmp = h[p]
+        h[p] = h[i]
+        h[i] = tmp
+        i = p
+    }
+}
+
+priv fn heap_pop(mut h: Vec<u64>) -> Option<u64> {
+    if h.is_empty() { return .None }
+    let top = h[0]
+    let last = h.pop() catch { std.NotFound { .. } => return .Some(top) }
+    if !h.is_empty() {
+        h[0] = last
+        let n = h.len()
+        let i: u64 = 0
+        loop {
+            let l = 2 * i + 1
+            if l >= n { break }
+            let r = l + 1
+            let smallest = if r < n && h[r] < h[l] { r } else { l }
+            if h[i] <= h[smallest] { break }
+            let tmp = h[i]
+            h[i] = h[smallest]
+            h[smallest] = tmp
+            i = smallest
+        }
+    }
+    .Some(top)
 }
 
 priv fn topological_sort(modules: Vec<ModuleInfo>, name_to_idx: Map<str, u64>) -> Vec<str> {
@@ -139,26 +204,26 @@ priv fn topological_sort(modules: Vec<ModuleInfo>, name_to_idx: Map<str, u64>) -
         }
     }
 
-    // Min-heap / sorted ready scan: modules[] is already strictly sorted by name,
-    // so smallest index == lexicographically smallest name!
+    // Binary min-heap of ready indices: modules[] is strictly sorted by name,
+    // so popping the smallest u64 index yields the lexicographically smallest ready module in O(log V).
+    let ready: Vec<u64> = Vec.with_capacity(n)
+    for i in 0..n {
+        if in_degree[i] == 0 { heap_push(mut ready, i) }
+    }
+
     let visited: Vec<bool> = Vec.filled(n, false)
     let order: Vec<str> = Vec.with_capacity(n)
-    loop {
-        let pick: Option<u64> = .None
-        for i in 0..n {
-            if !visited[i] && in_degree[i] == 0 {
-                pick = .Some(i)
-                break
-            }
-        }
-        let cur = match pick {
-            .Some(c) => c,
-            .None => break,
-        }
+    while heap_pop(mut ready) is .Some(cur) {
+        if visited[cur] { continue }
         visited[cur] = true
         order.push(modules[cur].name.clone())
         for ch in dependents[cur] {
-            if in_degree[ch] > 0 { in_degree[ch] -= 1 }
+            if in_degree[ch] > 0 {
+                in_degree[ch] -= 1
+                if in_degree[ch] == 0 {
+                    heap_push(mut ready, ch)
+                }
+            }
         }
     }
 
@@ -282,22 +347,18 @@ pub fn deps_report(g: ModuleGraph, mod_name: str) -> DepsReport fails { odoo_ins
                     if !is_auto || cand.manifest.depends.is_empty() {
                         false
                     } else {
-                        let ok = true
                         for d in cand.manifest.depends {
-                            if !closure.contains(d) { ok = false; break }
-                        }
-                        ok
+                            if !closure.contains(d) { break false }
+                        } else { true }
                     }
                 },
                 .Modules(mods) => {
                     if mods.is_empty() {
                         false
                     } else {
-                        let ok = true
                         for d in mods {
-                            if !closure.contains(d) { ok = false; break }
-                        }
-                        ok
+                            if !closure.contains(d) { break false }
+                        } else { true }
                     }
                 },
             }
@@ -386,8 +447,14 @@ pub fn deps_report(g: ModuleGraph, mod_name: str) -> DepsReport fails { odoo_ins
     }
 }
 
-pub fn render_deps_json(r: DepsReport, with_universe: bool, pretty: bool) -> str {
-    let w = odoo_inspect.json.Writer.new(pretty)
+@derive(Copy)
+pub struct DepsJsonOptions {
+    pub with_universe: bool
+    pub pretty: bool
+}
+
+pub fn render_deps_json(r: DepsReport, opts: DepsJsonOptions) -> str {
+    let w = odoo_inspect.json.Writer.new(opts.pretty)
     w.begin_object()
     w.field_str("module", r.mod_name)
     w.field_opt_str("version", r.version)
@@ -400,7 +467,7 @@ pub fn render_deps_json(r: DepsReport, with_universe: bool, pretty: bool) -> str
     w.field_str_vec_nonempty("reverse_depends_direct", r.reverse_depends_direct)
     w.field_str_vec_nonempty("reverse_depends_transitive", r.reverse_depends_transitive)
     w.field_u64("search_universe_count", r.search_universe_count)
-    if with_universe && !r.search_universe.is_empty() {
+    if opts.with_universe && !r.search_universe.is_empty() {
         w.key("search_universe")
         w.begin_array()
         for e in r.search_universe {

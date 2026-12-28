@@ -282,10 +282,9 @@ pub fn check_compat(
                 for cid in doc.nodes[nid].children {
                     if doc.nodes[cid].tag == "field" && (odoo_inspect.xml_dom.attr(doc, cid, "name") ?? "") == "view_mode" {
                         if odoo_inspect.xml_dom.node_text(doc, cid) is .Some(txt) {
-                            let has_tree = false
-                            for part in odoo_inspect.util.split_byte(txt, ',') {
-                                if part.trim() == "tree" { has_tree = true; break }
-                            }
+                            let has_tree = for part in odoo_inspect.util.split_byte(txt, ',') {
+                                if part.trim() == "tree" { break true }
+                            } else { false }
                             if has_tree {
                                 findings.push(CompatFinding {
                                     rule: "xml_tree_to_list",

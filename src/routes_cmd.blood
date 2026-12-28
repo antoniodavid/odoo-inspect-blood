@@ -40,13 +40,14 @@ pub struct RoutesQuery {
     pub only_local: bool
 }
 
-pub fn inspect_routes(g: odoo_inspect.graph.ModuleGraph, query: RoutesQuery) -> RoutesReport needs { std.sys.Fs } fails { odoo_inspect.util.AppError } {
+pub fn inspect_routes(g: odoo_inspect.graph.ModuleGraph, query: RoutesQuery) -> RoutesReport needs { std.sys.Fs, std.tasks.Tasks } fails { odoo_inspect.util.AppError } {
     let module_names = odoo_inspect.graph.scope_module_names(g, query.scope_module)?
-    let routes: Vec<RouteInfo> = []
-
-    for mod_name in module_names {
-        let idx = match g.name_to_idx.lookup(mod_name) { .Some(i) => i, .None => continue }
+    let workers = odoo_inspect.util.eff_workers(g.jobs, module_names.len())
+    let per_mod: Vec<Vec<RouteInfo>> = std.tasks.for_n_bounded(module_names.len(), workers, { i =>
+        let mod_name = module_names[i]
+        let idx = match g.name_to_idx.lookup(mod_name) { .Some(v) => v, .None => return [] }
         let m = g.modules[idx]
+        let local_routes: Vec<RouteInfo> = []
         for py_file in odoo_inspect.util.walk_py_files(m.path, false) {
             let src = match odoo_inspect.util.read_file_lossy(py_file) { .Some(s) => s, .None => continue }
             if !src.contains("route") { continue }
@@ -90,7 +91,7 @@ pub fn inspect_routes(g: odoo_inspect.graph.ModuleGraph, query: RoutesQuery) -> 
                         if auth == "public" || auth == "none" { security_flags.push("public_auth") }
                         if csrf is .Some(false) { security_flags.push("csrf_disabled") }
 
-                        routes.push(RouteInfo {
+                        local_routes.push(RouteInfo {
                             mod_name: mod_name.clone(),
                             is_local: m.is_local,
                             path: canon.clone(),
@@ -111,6 +112,12 @@ pub fn inspect_routes(g: odoo_inspect.graph.ModuleGraph, query: RoutesQuery) -> 
                 }
             }
         }
+        local_routes
+    })
+
+    let routes: Vec<RouteInfo> = []
+    for batch in move per_mod {
+        for r in move batch { routes.push(move r) }
     }
 
     routes.sort_by { a, b =>
@@ -142,10 +149,9 @@ pub fn inspect_routes(g: odoo_inspect.graph.ModuleGraph, query: RoutesQuery) -> 
     if query.path_prefix is .Some(pref) {
         let kept: Vec<RouteInfo> = []
         for r in move routes {
-            let matched = false
-            for u in r.routes {
-                if u.starts_with(pref) || u.contains(pref) { matched = true; break }
-            }
+            let matched = for u in r.routes {
+                if u.starts_with(pref) || u.contains(pref) { break true }
+            } else { false }
             if matched { kept.push(move r) }
         }
         routes = kept

@@ -251,18 +251,26 @@ priv fn model_field_comodel(schemas: Map<str, odoo_inspect.model_cmd.ModelSchema
     }
 }
 
+priv struct ArchViewCtx {
+    view_xmlid: str
+    root_model: str
+    path: str
+    file: str
+}
+
 priv fn walk_arch_node(
     doc: odoo_inspect.xml_dom.XmlDoc,
     nid: u64,
     current_model: str,
-    view_xmlid: str,
-    root_model: str,
-    path: str,
-    file: str,
+    ctx: ArchViewCtx,
     schemas: Map<str, odoo_inspect.model_cmd.ModelSchema>,
     other_nodes: Set<str>,
     mut st: CheckState,
 ) {
+    let view_xmlid = ctx.view_xmlid
+    let root_model = ctx.root_model
+    let path = ctx.path
+    let file = ctx.file
     let tag = doc.nodes[nid].tag
     if tag == "templates" { return }
     let line = doc.nodes[nid].line
@@ -311,7 +319,7 @@ priv fn walk_arch_node(
         }
         if child_model is .Some(cm) {
             for cid in doc.nodes[nid].children {
-                walk_arch_node(doc, cid, cm, view_xmlid, root_model, path, file, schemas, other_nodes, mut st)
+                walk_arch_node(doc, cid, cm, ctx, schemas, other_nodes, mut st)
             }
         }
         return
@@ -359,7 +367,7 @@ priv fn walk_arch_node(
             current_model.clone()
         }
         for cid in doc.nodes[nid].children {
-            walk_arch_node(doc, cid, child_model, view_xmlid, root_model, path, file, schemas, other_nodes, mut st)
+            walk_arch_node(doc, cid, child_model, ctx, schemas, other_nodes, mut st)
         }
         return
     }
@@ -387,7 +395,7 @@ priv fn walk_arch_node(
             if !doc.nodes[nid].children.is_empty() {
                 if model_field_comodel(schemas, mut st, current_model, fname) is .Some(cm) {
                     for cid in doc.nodes[nid].children {
-                        walk_arch_node(doc, cid, cm, view_xmlid, root_model, path, file, schemas, other_nodes, mut st)
+                        walk_arch_node(doc, cid, cm, ctx, schemas, other_nodes, mut st)
                     }
                 }
                 return
@@ -396,19 +404,26 @@ priv fn walk_arch_node(
     }
 
     for cid in doc.nodes[nid].children {
-        walk_arch_node(doc, cid, current_model, view_xmlid, root_model, path, file, schemas, other_nodes, mut st)
+        walk_arch_node(doc, cid, current_model, ctx, schemas, other_nodes, mut st)
     }
 }
 
-pub fn verify_views(g: odoo_inspect.graph.ModuleGraph, mod_name: str) -> VerifyViewsReport needs { std.sys.Fs } fails { odoo_inspect.util.AppError } {
-    verify_views_with_schemas(g, mod_name, .None)?
+pub fn verify_views(g: odoo_inspect.graph.ModuleGraph, mod_name: str) -> VerifyViewsReport needs { std.sys.Fs, std.tasks.Tasks } fails { odoo_inspect.util.AppError } {
+    if !g.name_to_idx.contains(mod_name) {
+        fail odoo_inspect.util.err("module '$mod_name' not found in resolved addons_path")
+    }
+    let deps_set = odoo_inspect.graph.transitive_depends_set(g, mod_name)
+    let deps_closure: Vec<str> = []
+    for n in deps_set.items_view() { deps_closure.push(n.clone()) }
+    let schemas = odoo_inspect.model_cmd.collect_model_schemas(g, deps_closure)
+    verify_views_with_schemas(g, mod_name, schemas)?
 }
 
 pub fn verify_views_with_schemas(
     g: odoo_inspect.graph.ModuleGraph,
     mod_name: str,
-    precomputed: Option<view Map<str, odoo_inspect.model_cmd.ModelSchema>>,
-) -> VerifyViewsReport needs { std.sys.Fs } fails { odoo_inspect.util.AppError } {
+    schemas_ref: Map<str, odoo_inspect.model_cmd.ModelSchema>,
+) -> VerifyViewsReport needs { std.sys.Fs, std.tasks.Tasks } fails { odoo_inspect.util.AppError } {
     let info_idx = match g.name_to_idx.lookup(mod_name) {
         .Some(i) => i,
         .None => fail odoo_inspect.util.err("module '$mod_name' not found in resolved addons_path"),
@@ -417,21 +432,13 @@ pub fn verify_views_with_schemas(
     let deps_closure: Vec<str> = []
     for n in deps_set.items_view() { deps_closure.push(n.clone()) }
 
-    let owned_schemas: Option<Map<str, odoo_inspect.model_cmd.ModelSchema>> = match precomputed {
-        .Some(_) => .None,
-        .None => .Some(odoo_inspect.model_cmd.collect_model_schemas(g, deps_closure)),
-    }
-    let schemas_ref: view Map<str, odoo_inspect.model_cmd.ModelSchema> = match precomputed {
-        .Some(ps) => ps,
-        .None => match owned_schemas {
-            .Some(os) => os,
-            .None => unreachable(),
-        },
-    }
-
+    let workers = odoo_inspect.util.eff_workers(g.jobs, deps_closure.len())
+    let per_mod_views: Vec<Vec<ScannedView>> = std.tasks.for_n_bounded(deps_closure.len(), workers, { i =>
+        scan_module_views(g, deps_closure[i])
+    })
     let all_views: Vec<ScannedView> = []
-    for m in deps_closure {
-        for sv in move scan_module_views(g, m) { all_views.push(move sv) }
+    for batch in move per_mod_views {
+        for sv in move batch { all_views.push(move sv) }
     }
 
     let model_map: Map<str, str> = Map.new()
@@ -528,8 +535,14 @@ pub fn verify_views_with_schemas(
             }
 
             views_checked += 1
+            let ctx = ArchViewCtx {
+                view_xmlid: xmlid.clone(),
+                root_model: view_model.clone(),
+                path: canon_path.clone(),
+                file: rel.clone(),
+            }
             for ch in doc.nodes[arch].children {
-                walk_arch_node(doc, ch, view_model, xmlid, view_model, canon_path, rel, schemas_ref, other_nodes, mut st)
+                walk_arch_node(doc, ch, view_model, ctx, schemas_ref, other_nodes, mut st)
             }
         }
     }
