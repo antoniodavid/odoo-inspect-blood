@@ -62,7 +62,7 @@ priv fn write_line(s: str) needs { std.sys.Stdio } {
 }
 
 priv fn global_options_help() -> str {
-    "      --root <ROOT>               Target workspace or addon directory [default: .]\n      --config <CONFIG>           Explicit odoo.conf path\n      --addons-path <PATH>        Explicit addons_path entry (repeatable)\n      --odoo-src <ODOO_SRC>       Explicit Odoo core source directory\n      --format <FORMAT>           Output format: json-compact, json, text, sarif [default: json-compact]\n  -j, --jobs <N>                  Maximum worker threads (overrides ODOO_INSPECT_JOBS)\n  -h, --help                      Print help"
+    "      --root <ROOT>               Target workspace or addon directory [default: .]\n      --config <CONFIG>           Explicit odoo.conf path\n      --addons-path <PATH>        Explicit addons_path entry (repeatable)\n      --odoo-src <ODOO_SRC>       Explicit Odoo core source directory\n      --format <FORMAT>           Output format: json-compact, json, text, sarif [default: json-compact]\n  -j, --jobs <N>                  Maximum worker threads (default: min(CPUs, 4); overrides ODOO_INSPECT_JOBS)\n  -h, --help                      Print help"
 }
 
 priv fn subcommand_help(cmd: str) -> Option<str> {

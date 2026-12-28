@@ -182,3 +182,12 @@ test "cli supports per-subcommand help and rejects mismatched flags" {
     let bad_pos = try parse_cli(["env", "extra_arg"])
     assert bad_pos.is_err()
 }
+
+test "resolve_jobs honors explicit cli_jobs and caps default at 4" {
+    provide { std.sys.Host, std.tasks.Tasks.Deterministic } {
+        assert odoo_inspect.util.resolve_jobs(.Some(8)) == 8
+        assert odoo_inspect.util.resolve_jobs(.Some(1)) == 1
+        let def = odoo_inspect.util.resolve_jobs(.None)
+        assert def >= 1 && def <= 4
+    }
+}
