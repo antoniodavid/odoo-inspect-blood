@@ -49,6 +49,7 @@ pub struct ModelContribution {
     pub line: u64
     pub class_name: str
     pub base_classes: Vec<str>
+    pub inherits: Vec<str>
     pub kind: str
     pub fields_count: Option<u64>
     pub methods_count: Option<u64>
@@ -467,6 +468,12 @@ priv fn scan_module_models(mod_name: str, mod_path: str, target_model: str, incl
             } else {
                 "delegation"
             }
+            let other_inherits: Vec<str> = []
+            for inh in inherits {
+                if inh != target_model && !other_inherits.contains(inh) {
+                    other_inherits.push(inh.clone())
+                }
+            }
             let (fields, methods, constraints) = read_class_members(cls)
             out.push(ModelContribution {
                 mod_name: mod_name.clone(),
@@ -476,6 +483,7 @@ priv fn scan_module_models(mod_name: str, mod_path: str, target_model: str, incl
                 line: cls.line,
                 class_name: cls.name.clone(),
                 base_classes: cls.base_classes.clone(),
+                inherits: other_inherits,
                 kind,
                 fields_count: .None,
                 methods_count: .None,
@@ -525,6 +533,7 @@ pub fn inspect_model_in_modules(
                 line: c.line,
                 class_name: c.class_name,
                 base_classes: c.base_classes,
+                inherits: c.inherits,
                 kind: c.kind,
                 fields_count: c.fields_count,
                 methods_count: c.methods_count,
@@ -887,6 +896,7 @@ pub fn render_model_json(r: ModelReport, pretty: bool) -> str {
             w.field_u64("line", c.line)
             w.field_str("class_name", c.class_name)
             w.field_str_vec_nonempty("base_classes", c.base_classes)
+            w.field_str_vec_nonempty("inherits", c.inherits)
             w.field_str("kind", c.kind)
             w.field_opt_u64("fields_count", c.fields_count)
             w.field_opt_u64("methods_count", c.methods_count)
@@ -984,7 +994,8 @@ pub fn render_model_text(r: ModelReport) -> str {
         if c.constraints_count is .Some(n) { counts.push("constraints=$n") }
         let counts_note = if counts.is_empty() { "" } else { " (${std.text.join(counts, ", ")})" }
         let bases = std.text.join(c.base_classes, ", ")
-        lines.push("\n[${c.mod_name}]$tag ${c.kind} (${c.path}:${c.line}) class ${c.class_name} [$bases]$counts_note")
+        let inh_note = if c.inherits.is_empty() { "" } else { " [inherits: ${std.text.join(c.inherits, ", ")}]" }
+        lines.push("\n[${c.mod_name}]$tag ${c.kind} (${c.path}:${c.line}) class ${c.class_name} [$bases]$inh_note$counts_note")
         if !c.fields.is_empty() {
             lines.push("  Fields (${c.fields.len()}):")
             for f in c.fields {

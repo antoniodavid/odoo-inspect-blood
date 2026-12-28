@@ -10,6 +10,7 @@ pub struct ModuleInfo {
 pub struct ModuleGraph {
     pub root: str
     pub jobs: u64
+    pub odoo_major: Option<u64>
     pub modules: Vec<ModuleInfo>
     pub name_to_idx: Map<str, u64>
     pub non_installable_modules: Vec<str>
@@ -129,10 +130,12 @@ pub fn build_graph_with_jobs(ws: odoo_inspect.workspace.ResolvedWorkspace, jobs:
     for i in 0..load_order.len() {
         order_index.insert(load_order[i].clone(), i)
     }
+    let odoo_major = detect_odoo_major(ws, modules)
 
     ModuleGraph {
         root: ws.root.clone(),
         jobs: if jobs > 0 { jobs } else { 1 },
+        odoo_major,
         modules,
         name_to_idx,
         non_installable_modules: non_installable,
@@ -140,6 +143,57 @@ pub fn build_graph_with_jobs(ws: odoo_inspect.workspace.ResolvedWorkspace, jobs:
         order_index,
         parse_errors,
     }
+}
+
+priv fn parse_major_from_series(series: str) -> Option<u64> {
+    let parts = odoo_inspect.util.split_byte(series, '.')
+    if parts.is_empty() { return .None }
+    match odoo_inspect.util.parse_u64_opt(parts[0]) {
+        .Some(v) => if v >= 12 && v <= 30 { .Some(v) } else { .None },
+        .None => .None,
+    }
+}
+
+priv fn detect_odoo_major(ws: odoo_inspect.workspace.ResolvedWorkspace, modules: Vec<ModuleInfo>) -> Option<u64> needs { std.sys.Fs } {
+    if ws.odoo_src is .Some(src) {
+        let rel_path = std.path.join(src, "odoo/release.py")
+        if odoo_inspect.util.read_file_lossy(rel_path) is .Some(txt) {
+            if odoo_inspect.env_cmd.parse_release_py_str(txt) is .Some(pair) {
+                if parse_major_from_series(pair.0) is .Some(m) {
+                    return .Some(m)
+                }
+            }
+        }
+    }
+    // Fallback: majority manifest major across local modules, then all modules
+    let counts_local: Map<u64, u64> = Map.new()
+    let counts_all: Map<u64, u64> = Map.new()
+    for m in modules {
+        if m.manifest.version is .Some(ver) {
+            if odoo_inspect.env_cmd.extract_series(ver) is .Some(ser) {
+                if parse_major_from_series(ser) is .Some(maj) {
+                    let prev_all = counts_all.lookup(maj) ?? 0
+                    counts_all.insert(maj, prev_all + 1)
+                    if m.is_local {
+                        let prev_loc = counts_local.lookup(maj) ?? 0
+                        counts_local.insert(maj, prev_loc + 1)
+                    }
+                }
+            }
+        }
+    }
+    let best: Option<u64> = .None
+    let best_c: u64 = 0
+    for k in counts_local.keys_view() {
+        let c = counts_local.lookup(k) ?? 0
+        if c > best_c { best_c = c; best = .Some(k) }
+    }
+    if best.is_some() { return best }
+    for k in counts_all.keys_view() {
+        let c = counts_all.lookup(k) ?? 0
+        if c > best_c { best_c = c; best = .Some(k) }
+    }
+    best
 }
 
 priv fn heap_push(mut h: Vec<u64>, val: u64) {

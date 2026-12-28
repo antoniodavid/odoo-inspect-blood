@@ -62,29 +62,42 @@ def assert_parity(
         return t_rust, t_blood
 
     if mode == "json":
-        r_lines = r_res.stdout.strip().splitlines()
-        b_lines = b_res.stdout.strip().splitlines()
-        if len(r_lines) != len(b_lines):
-            raise AssertionError(
-                f"[{name}] line count differs (Rust={len(r_lines)} vs Blood={len(b_lines)})\n"
-                f"Rust:\n{r_res.stdout}\nBlood:\n{b_res.stdout}"
-            )
         r_obj = json.loads(r_res.stdout)
         b_obj = json.loads(b_res.stdout)
+        # Normalize known v0.7.0 additive enhancements vs Rust 0.6.1:
+        # 1) SARIF tool.driver.version ("0.7.0-blood" vs "0.6.1")
+        b_cmp_text = b_res.stdout
+        if isinstance(b_obj, dict) and b_obj.get("version") == "2.1.0" and "runs" in b_obj:
+            for run in b_obj.get("runs", []):
+                drv = run.get("tool", {}).get("driver", {})
+                if drv.get("version") == "0.7.0-blood":
+                    drv["version"] = "0.6.1"
+            b_cmp_text = b_cmp_text.replace('"version": "0.7.0-blood"', '"version": "0.6.1"')
+        # 2) Model contribution additive `inherits` mixins array
+        has_additive_inherits = False
+        if isinstance(b_obj, dict) and isinstance(b_obj.get("contributions"), list):
+            for c in b_obj["contributions"]:
+                if isinstance(c, dict) and "inherits" in c:
+                    has_additive_inherits = True
+                    c.pop("inherits", None)
         if r_obj != b_obj:
             raise AssertionError(
                 f"[{name}] JSON mismatch!\n"
                 f"Rust:  {json.dumps(r_obj, indent=2, sort_keys=True)}\n"
                 f"Blood: {json.dumps(b_obj, indent=2, sort_keys=True)}"
             )
-        # Also verify exact byte-for-byte JSON parity!
-        if r_res.stdout != b_res.stdout:
-            raise AssertionError(
-                f"[{name}] JSON formatting/key-order mismatch!\n"
-                f"Rust:  {r_res.stdout!r}\nBlood: {b_res.stdout!r}"
-            )
+        if not has_additive_inherits:
+            r_lines = r_res.stdout.strip().splitlines()
+            b_lines = b_cmp_text.strip().splitlines()
+            if len(r_lines) != len(b_lines) or r_res.stdout != b_cmp_text:
+                raise AssertionError(
+                    f"[{name}] JSON formatting/key-order mismatch!\n"
+                    f"Rust:  {r_res.stdout!r}\nBlood: {b_res.stdout!r}"
+                )
     elif mode == "text":
-        if r_res.stdout != b_res.stdout:
+        import re
+        b_txt = re.sub(r" \[inherits: [^\]]+\]", "", b_res.stdout)
+        if r_res.stdout != b_txt:
             raise AssertionError(
                 f"[{name}] text output mismatch!\n"
                 f"--- Rust ---\n{r_res.stdout}\n--- Blood ---\n{b_res.stdout}"
@@ -970,7 +983,69 @@ class Cfg(models.Model):
         check("config_jobs_1_parity", [*e_args, "-j", "1", "config"])
         check("config_jobs_4_parity", [*e_args, "-j", "4", "config"])
 
-    print(f"\nALL {passed} E2E PARITY CHECKS PASSED (100% byte-identical JSON, text & SARIF output)!")
+    # 20. v0.7.0 Blood-native Odoo 20 version-aware improvements
+    with tempfile.TemporaryDirectory() as td:
+        root = Path(td)
+        write_file(root / "odoo20/odoo/release.py", "version_info = (20, 0, 0, 'final', 0, '')\n")
+        write_file(root / "odoo20/odoo/addons/base/__manifest__.py", "{'name': 'Base', 'version': '20.0.1.0.0', 'depends': []}\n")
+        write_file(root / "odoo20/odoo/addons/base/models/m.py", "from odoo import models\nclass IrModelData(models.Model):\n    _name = 'ir.model.data'\n")
+        loc = root / "loc"
+        write_file(loc / "v20_mod/__manifest__.py", "{'name': 'V20', 'version': '20.0.1.0.0', 'depends': ['base'], 'data': ['data/d.xml']}\n")
+        write_file(
+            loc / "v20_mod/models/m.py",
+            """from odoo import fields, models
+class Item(models.Model):
+    _name = 'v20.item'
+    _inherit = ['mail.thread']
+    name = fields.Char()
+    def f(self):
+        params = self.env['ir.config_parameter'].sudo()
+        a = params.get_bool('v20.flag', True)
+        b = params.set_str('v20.url', 'https://example.com')
+        old = params.get_param('v20.legacy')
+        other.get_bool('ignored.key')
+        return a, b, old
+""",
+        )
+        write_file(loc / "v20_mod/controllers/base.py", "API_PREFIX = '/v20-api'\n")
+        write_file(
+            loc / "v20_mod/controllers/main.py",
+            """from odoo import http
+from .base import API_PREFIX
+class Ctrl(http.Controller):
+    @http.route(f'{API_PREFIX}/items/<int:item_id>', type='json2', auth='bearer')
+    def get_item(self, item_id):
+        return {}
+""",
+        )
+        write_file(
+            loc / "v20_mod/data/d.xml",
+            """<odoo>
+    <function model="ir.model.data" name="_update_xmlids">
+        <value model="base" eval="[{'xml_id': 'v20_mod.dyn_rec', 'record': 1}]"/>
+    </function>
+    <record id="r1" model="v20.item">
+        <field name="name" ref="dyn_rec"/>
+    </record>
+</odoo>
+""",
+        )
+        v20_args = ["--root", str(loc), "--odoo-src", str(root / "odoo20"), "--addons-path", str(loc), "--addons-path", str(root / "odoo20/odoo/addons")]
+        vr = run_cli(opts.blood, [*v20_args, "verify-refs", "v20_mod"])
+        assert vr.returncode == 0 and json.loads(vr.stdout)["ok"] is True, f"_update_xmlids failed: {vr.stdout}"
+        cfg = json.loads(run_cli(opts.blood, [*v20_args, "config"]).stdout)
+        assert cfg["keys"] == ["v20.flag", "v20.legacy", "v20.url"], f"v20 config keys mismatch: {cfg}"
+        mr = json.loads(run_cli(opts.blood, [*v20_args, "model", "v20.item"]).stdout)
+        assert mr["contributions"][0]["inherits"] == ["mail.thread"], f"model inherits mismatch: {mr}"
+        rr = json.loads(run_cli(opts.blood, [*v20_args, "routes"]).stdout)
+        assert rr["routes"][0]["routes"] == ["/v20-api/items/<int:item_id>"], f"route const mismatch: {rr}"
+        cc = run_cli(opts.blood, [*v20_args, "check-compat", "v20_mod", "--target", "20.0"])
+        cc_obj = json.loads(cc.stdout)
+        assert cc.returncode == 1 and any(f["rule"] == "py_config_param_removed" for f in cc_obj["findings"]), f"compat rule missing: {cc_obj}"
+        passed += 5
+        print("  PASS v0.7.0_odoo20_suite (5 checks: _update_xmlids, v20 config getters, model inherits, route consts, compat get_param)")
+
+    print(f"\nALL {passed} E2E PARITY & V0.7.0 CHECKS PASSED!")
     return 0
 
 

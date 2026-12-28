@@ -191,3 +191,75 @@ test "resolve_jobs honors explicit cli_jobs and caps default at 4" {
         assert def >= 1 && def <= 4
     }
 }
+
+test "v0.7.0: version-aware Odoo 20 config getters, _update_xmlids, model mixins, and route constants" {
+    provide { std.sys.MemFs, std.tasks.Tasks.Deterministic } {
+        std.sys.Fs.make_dir_all("/ws20/odoo/odoo/addons/base/models")?
+        std.sys.Fs.make_dir_all("/ws20/custom/demo_v20/models")?
+        std.sys.Fs.make_dir_all("/ws20/custom/demo_v20/controllers")?
+        std.sys.Fs.make_dir_all("/ws20/custom/demo_v20/data")?
+        std.sys.write_text("/ws20/odoo/odoo/release.py", "version_info = (20, 0, 0, 'final', 0, '')\n")?
+        std.sys.write_text("/ws20/odoo/odoo/addons/base/__manifest__.py", "{'name': 'Base', 'version': '20.0.1.0.0', 'depends': []}\n")?
+        std.sys.write_text("/ws20/odoo/odoo/addons/base/models/ir_model.py", "from odoo import models\nclass IrModelData(models.Model):\n    _name = 'ir.model.data'\n")?
+        std.sys.write_text("/ws20/custom/demo_v20/__manifest__.py", "{'name': 'Demo20', 'version': '20.0.1.0.0', 'depends': ['base'], 'data': ['data/d.xml']}\n")?
+        std.sys.write_text(
+            "/ws20/custom/demo_v20/models/m.py",
+            "from odoo import fields, models\nclass DemoItem(models.Model):\n    _name = 'demo.item'\n    _inherit = ['mail.thread', 'mail.activity.mixin']\n    name = fields.Char()\n    def run(self):\n        parameters = self.env['ir.config_parameter'].sudo()\n        ok = parameters.get_bool('demo_v20.enabled', True)\n        n = parameters.get_int('demo_v20.timeout', 5)\n        other.get_int('not_a_config_key')\n        return ok, n\n",
+        )?
+        std.sys.write_text(
+            "/ws20/custom/demo_v20/controllers/base.py",
+            "API_PREFIX = '/demo-api/v1'\n",
+        )?
+        std.sys.write_text(
+            "/ws20/custom/demo_v20/controllers/main.py",
+            "from odoo import http\nfrom .base import API_PREFIX\nclass Api(http.Controller):\n    @http.route(f'{API_PREFIX}/ping', type='json2', auth='bearer')\n    def ping(self):\n        return {}\n",
+        )?
+        std.sys.write_text(
+            "/ws20/custom/demo_v20/data/d.xml",
+            "<odoo>\n  <function model=\"ir.model.data\" name=\"_update_xmlids\">\n    <value model=\"base\" eval=\"[{'xml_id': 'demo_v20.dyn_loc', 'record': 1}]\" />\n  </function>\n  <record id=\"r1\" model=\"demo.item\">\n    <field name=\"name\" ref=\"dyn_loc\" />\n  </record>\n</odoo>\n",
+        )?
+        let ws = odoo_inspect.workspace.resolve_workspace(odoo_inspect.workspace.WorkspaceOptions {
+            root: "/ws20/custom",
+            config: .None,
+            addons_path: ["/ws20/custom", "/ws20/odoo/odoo/addons"],
+            odoo_src: .Some("/ws20/odoo"),
+        })?
+        let g = odoo_inspect.graph.build_graph_with_jobs(ws, 2)
+        assert g.odoo_major == .Some(20)
+
+        // 1. _update_xmlids resolves dyn_loc cleanly with 0 missing refs
+        let vr = odoo_inspect.xml_index.verify_refs(g, "demo_v20")?
+        assert vr.ok && vr.missing_refs.is_empty()
+
+        // 2. Odoo 20 typed getters detected, non-ICP get_int ignored
+        let cfg = odoo_inspect.config_cmd.inspect_config(g, odoo_inspect.config_cmd.ConfigQuery {
+            scope_module: .Some("demo_v20"),
+            key_filter: .None,
+            only_local: true,
+        })?
+        assert cfg.keys.len() == 2
+        assert cfg.keys.contains("demo_v20.enabled")
+        assert cfg.keys.contains("demo_v20.timeout")
+
+        // 3. Model exposes _inherit mixins
+        let mr = odoo_inspect.model_cmd.inspect_model(g, odoo_inspect.model_cmd.ModelQuery {
+            model: "demo.item",
+            scope_module: .Some("demo_v20"),
+            limit: 10,
+            include_tests: false,
+            only_local: true,
+        })?
+        assert mr.contributions.len() == 1
+        assert mr.contributions[0].inherits.len() == 2
+        assert mr.contributions[0].inherits[0] == "mail.thread"
+
+        // 4. Routes resolve imported relative constant API_PREFIX
+        let rr = odoo_inspect.routes_cmd.inspect_routes(g, odoo_inspect.routes_cmd.RoutesQuery {
+            scope_module: .Some("demo_v20"),
+            path_prefix: .None,
+            only_local: true,
+        })?
+        assert rr.routes.len() == 1
+        assert rr.routes[0].routes[0] == "/demo-api/v1/ping"
+    }
+}

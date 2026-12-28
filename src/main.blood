@@ -415,7 +415,7 @@ priv fn resolve_inv_local(g: odoo_inspect.graph.ModuleGraph, scope_mod: Option<s
 
 priv fn run_cli(cli: Cli) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.tasks.Tasks } fails { odoo_inspect.util.AppError } {
     if cli.command is .Help { topic } { print_help(topic)?; return 0 }
-    if cli.command is .Version { write_line("odoo-inspect 0.6.1-blood"); return 0 }
+    if cli.command is .Version { write_line("odoo-inspect 0.7.0-blood"); return 0 }
 
     let jobs = odoo_inspect.util.resolve_jobs(cli.jobs)
 

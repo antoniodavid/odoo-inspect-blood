@@ -40,6 +40,160 @@ pub struct RoutesQuery {
     pub only_local: bool
 }
 
+priv fn extract_top_level_str_consts(src: str) -> Map<str, str> {
+    let out: Map<str, str> = Map.new()
+    let toks = odoo_inspect.py_ast.tokenize_python(src)
+    let len = toks.len()
+    let p: u64 = 0
+    while p < len {
+        if toks[p].kind is .Eof { break }
+        if toks[p].kind is .Newline { p += 1; continue }
+        if toks[p].col == 0 && toks[p].kind is .Ident {
+            let name = toks[p].text
+            if p + 2 < len && toks[p + 1].kind is .Eq {
+                let (e, nx) = odoo_inspect.py_ast.parse_expr(toks, p + 2, len)
+                if odoo_inspect.py_ast.expr_as_str(e) is .Some(val) {
+                    out.insert(name.clone(), val)
+                }
+                p = nx
+                continue
+            } else if p + 2 < len && toks[p + 1].kind is .Colon {
+                let sc = p + 2
+                let d: i64 = 0
+                let eq_pos: Option<u64> = .None
+                while sc < len && !(d == 0 && (toks[sc].kind is .Newline || toks[sc].kind is .Eof)) {
+                    if d == 0 && toks[sc].kind is .Eq { eq_pos = .Some(sc); break }
+                    let tk = toks[sc].kind
+                    if tk is .LParen || tk is .LBracket || tk is .LBrace { d += 1 }
+                    else if tk is .RParen || tk is .RBracket || tk is .RBrace { if d > 0 { d -= 1 } }
+                    sc += 1
+                }
+                if eq_pos is .Some(ep) {
+                    let (e, nx) = odoo_inspect.py_ast.parse_expr(toks, ep + 1, len)
+                    if odoo_inspect.py_ast.expr_as_str(e) is .Some(val) {
+                        out.insert(name.clone(), val)
+                    }
+                    p = nx
+                    continue
+                }
+            }
+        }
+        while p < len && !(toks[p].kind is .Newline || toks[p].kind is .Eof) { p += 1 }
+        while p < len && toks[p].kind is .Newline { p += 1 }
+    }
+    out
+}
+
+priv fn collect_route_consts(py_file: str, src: str) -> Map<str, str> needs { std.sys.Fs } {
+    let consts = extract_top_level_str_consts(src)
+    if !src.contains("from .") { return consts }
+    let base_dir = match odoo_inspect.util.parent_opt(py_file) {
+        .Some(d) => d,
+        .None => return consts,
+    }
+    let toks = odoo_inspect.py_ast.tokenize_python(src)
+    let len = toks.len()
+    let p: u64 = 0
+    let file_cache: Map<str, Map<str, str>> = Map.new()
+
+    while p < len {
+        if toks[p].kind is .Eof { break }
+        if toks[p].kind is .Newline { p += 1; continue }
+        if toks[p].col == 0 && toks[p].kind is .Ident && toks[p].text == "from" {
+            let q = p + 1
+            let dots: u64 = 0
+            while q < len && toks[q].kind is .Dot { dots += 1; q += 1 }
+            if dots > 0 {
+                let segs: Vec<str> = []
+                while q < len && toks[q].kind is .Ident && toks[q].text != "import" {
+                    segs.push(toks[q].text.clone())
+                    q += 1
+                    if q < len && toks[q].kind is .Dot { q += 1 } else { break }
+                }
+                if q < len && toks[q].kind is .Ident && toks[q].text == "import" {
+                    q += 1
+                    let dir = base_dir.clone()
+                    let up = dots - 1
+                    while up > 0 {
+                        dir = match odoo_inspect.util.parent_opt(dir) { .Some(pd) => pd, .None => break }
+                        up -= 1
+                    }
+                    let target_py: Option<str> = if segs.is_empty() {
+                        .Some(std.path.join(dir, "__init__.py"))
+                    } else {
+                        let rel = std.text.join(segs, "/")
+                        let c1 = std.path.join(dir, "$rel.py")
+                        if odoo_inspect.util.is_file_follow(c1) {
+                            .Some(c1)
+                        } else {
+                            let c2 = std.path.join(std.path.join(dir, rel), "__init__.py")
+                            if odoo_inspect.util.is_file_follow(c2) { .Some(c2) } else { .None }
+                        }
+                    }
+                    if target_py is .Some(tpath) {
+                        if !file_cache.contains(tpath) {
+                            let loaded = match odoo_inspect.util.read_file_lossy(tpath) {
+                                .Some(tsrc) => extract_top_level_str_consts(tsrc),
+                                .None => Map.new(),
+                            }
+                            file_cache.insert(tpath.clone(), loaded)
+                        }
+                        if q < len && toks[q].kind is .LParen { q += 1 }
+                        while q < len && !(toks[q].kind is .Newline || toks[q].kind is .Eof || toks[q].kind is .RParen) {
+                            if toks[q].kind is .Comma { q += 1; continue }
+                            if toks[q].kind is .Ident {
+                                let orig = toks[q].text.clone()
+                                q += 1
+                                let local_name = orig.clone()
+                                if q + 1 < len && toks[q].kind is .Ident && toks[q].text == "as" && toks[q + 1].kind is .Ident {
+                                    local_name = toks[q + 1].text.clone()
+                                    q += 2
+                                }
+                                if file_cache.get_view(tpath) is .Some(fm) {
+                                    if fm.lookup(orig) is .Some(val) {
+                                        if !consts.contains(local_name) {
+                                            consts.insert(local_name, val)
+                                        }
+                                    }
+                                }
+                            } else {
+                                q += 1
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        while p < len && !(toks[p].kind is .Newline || toks[p].kind is .Eof) { p += 1 }
+        while p < len && toks[p].kind is .Newline { p += 1 }
+    }
+    consts
+}
+
+priv fn substitute_route_consts(url: str, consts: Map<str, str>) -> str {
+    if !url.contains("{") || consts.len() == 0 { return url.clone() }
+    let out = std.bytes.Bytes.new()
+    let n = url.len()
+    let i: u64 = 0
+    while i < n {
+        if url.byte(i) == '{' {
+            let j = i + 1
+            while j < n && odoo_inspect.util.is_ident_cont(url.byte(j)) { j += 1 }
+            if j > i + 1 && j < n && url.byte(j) == '}' {
+                let ident = url[i + 1..j].clone()
+                if consts.lookup(ident) is .Some(val) {
+                    out.push_str(val)
+                    i = j + 1
+                    continue
+                }
+            }
+        }
+        out.push_byte(url.byte(i))
+        i += 1
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
 pub fn inspect_routes(g: odoo_inspect.graph.ModuleGraph, query: RoutesQuery) -> RoutesReport needs { std.sys.Fs, std.tasks.Tasks } fails { odoo_inspect.util.AppError } {
     let module_names = odoo_inspect.graph.scope_module_names(g, query.scope_module)?
     let workers = odoo_inspect.util.eff_workers(g.jobs, module_names.len())
@@ -53,11 +207,12 @@ pub fn inspect_routes(g: odoo_inspect.graph.ModuleGraph, query: RoutesQuery) -> 
             if !src.contains("route") { continue }
             let rel = odoo_inspect.util.rel_path(py_file, m.path)
             let canon = odoo_inspect.graph.resolve_file_path(g, mod_name, rel)
+            let consts: Option<Map<str, str>> = .None
             for cls in odoo_inspect.py_ast.parse_top_level_classes(src) {
                 for meth in cls.methods {
                     for dec in meth.decorators {
                         if dec.callee != "http.route" && dec.callee != "route" { continue }
-                        let urls: Vec<str> = []
+                        let raw_urls: Vec<str> = []
                         let route_type: str = "http"
                         let auth: str = "user"
                         let methods: Vec<str> = []
@@ -67,12 +222,12 @@ pub fn inspect_routes(g: odoo_inspect.graph.ModuleGraph, query: RoutesQuery) -> 
 
                         if !dec.pos_args.is_empty() {
                             for u in move odoo_inspect.py_ast.expr_as_str_list(dec.pos_args[0]) {
-                                urls.push(move u)
+                                raw_urls.push(move u)
                             }
                         }
                         for kw in dec.kw_args {
                             if kw.key == "route" {
-                                for u in move odoo_inspect.py_ast.expr_as_str_list(kw.val) { urls.push(move u) }
+                                for u in move odoo_inspect.py_ast.expr_as_str_list(kw.val) { raw_urls.push(move u) }
                             } else if kw.key == "type" {
                                 if odoo_inspect.py_ast.expr_as_str(kw.val) is .Some(s) { route_type = s }
                             } else if kw.key == "auth" {
@@ -86,6 +241,23 @@ pub fn inspect_routes(g: odoo_inspect.graph.ModuleGraph, query: RoutesQuery) -> 
                             } else if kw.key == "cors" {
                                 cors = odoo_inspect.py_ast.expr_as_str(kw.val)
                             }
+                        }
+                        let needs_sub = for u in raw_urls {
+                            if u.contains("{") { break true }
+                        } else { false }
+                        let urls: Vec<str> = if needs_sub {
+                            if consts.is_none() {
+                                consts = .Some(collect_route_consts(py_file, src))
+                            }
+                            let resolved: Vec<str> = Vec.with_capacity(raw_urls.len())
+                            if consts is .Some(cmap) {
+                                for u in move raw_urls {
+                                    resolved.push(substitute_route_consts(u, cmap))
+                                }
+                            }
+                            resolved
+                        } else {
+                            raw_urls
                         }
                         let security_flags: Vec<str> = []
                         if auth == "public" || auth == "none" { security_flags.push("public_auth") }

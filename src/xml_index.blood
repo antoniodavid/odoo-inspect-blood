@@ -207,6 +207,34 @@ priv fn find_col(headers: Vec<str>, cands: Vec<str>) -> Option<u64> {
     .None
 }
 
+priv fn extract_update_xmlids_eval(eval_src: str, mod_name: str, mut out: Vec<str>) {
+    if !eval_src.contains("xml_id") { return }
+    let toks = odoo_inspect.py_ast.tokenize_python(eval_src)
+    let (expr, _) = odoo_inspect.py_ast.parse_expr(toks, 0, toks.len())
+    let items: Vec<odoo_inspect.py_ast.PyExpr> = match expr {
+        .List(xs) => xs,
+        .Tuple { items: xs, .. } => xs,
+        .Dict(pairs) => {
+            for pr in pairs {
+                if pr.key == "xml_id" && !pr.val.trim().is_empty() {
+                    out.push(qualify_id(mod_name, pr.val.trim()))
+                }
+            }
+            return
+        },
+        _ => return,
+    }
+    for it in items {
+        if it is .Dict(pairs) {
+            for pr in pairs {
+                if pr.key == "xml_id" && !pr.val.trim().is_empty() {
+                    out.push(qualify_id(mod_name, pr.val.trim()))
+                }
+            }
+        }
+    }
+}
+
 priv fn scan_module_xml(mod_name: str, mod_path: str, data: Vec<str>, demo: Vec<str>) -> ModuleXmlScan needs { std.sys.Fs } {
     let defs: Vec<XmlDef> = []
     let extra_xmlids: Vec<str> = []
@@ -405,9 +433,20 @@ priv fn scan_module_xml(mod_name: str, mod_path: str, data: Vec<str>, demo: Vec<
             } else if tag == "report" || tag == "act_window" || tag == "function" || tag == "delete" {
                 let id = (odoo_inspect.xml_dom.attr(doc, nid, "id") ?? "").trim()
                 if !id.is_empty() { extra_xmlids.push(qualify_id(mod_name, id)) }
-                if odoo_inspect.xml_dom.attr(doc, nid, "model") is .Some(m_raw) {
-                    let m = m_raw.trim()
-                    if !m.is_empty() { refs.push(ExtractedRef { raw_val: m, kind: "model", file: rel.clone(), line }) }
+                let fn_model = (odoo_inspect.xml_dom.attr(doc, nid, "model") ?? "").trim()
+                if !fn_model.is_empty() {
+                    refs.push(ExtractedRef { raw_val: fn_model.clone(), kind: "model", file: rel.clone(), line })
+                }
+                if tag == "function" && fn_model == "ir.model.data"
+                    && (odoo_inspect.xml_dom.attr(doc, nid, "name") ?? "").trim() == "_update_xmlids"
+                {
+                    for cid in doc.nodes[nid].children {
+                        if doc.nodes[cid].tag == "value" {
+                            if odoo_inspect.xml_dom.attr(doc, cid, "eval") is .Some(ev) {
+                                extract_update_xmlids_eval(ev, mod_name, mut extra_xmlids)
+                            }
+                        }
+                    }
                 }
             } else if tag == "field" {
                 if odoo_inspect.xml_dom.attr(doc, nid, "ref") is .Some(r_raw) {

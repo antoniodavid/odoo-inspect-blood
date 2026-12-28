@@ -1,6 +1,6 @@
 Package {
     name: "odoo_inspect"
-    version: "0.6.1"
+    version: "0.7.0"
     src: "src"
     entry: "odoo_inspect.main"
     caps: [.Fs, .Env, .Stdio, .Process, .Scheduler]

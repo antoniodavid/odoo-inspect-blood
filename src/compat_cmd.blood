@@ -151,6 +151,7 @@ priv fn walk_compat_arch_rec(
 priv fn scan_py_compat(src: str, major: u64, canon: str, rel: str, mut findings: Vec<CompatFinding>) {
     let toks = odoo_inspect.py_ast.tokenize_python(src)
     let len = toks.len()
+    let has_icp = src.contains("ir.config_parameter")
     for i in 0..len {
         if major >= 19 && toks[i].kind is .Ident && toks[i].text == "_sql_constraints"
             && i + 1 < len && toks[i + 1].kind is .Eq
@@ -176,6 +177,20 @@ priv fn scan_py_compat(src: str, major: u64, canon: str, rel: str, mut findings:
                 file: rel.clone(),
                 line: toks[i].line,
                 message: "res.users.groups_id was renamed to group_ids / all_group_ids in Odoo 20",
+            })
+        }
+        if major >= 20 && has_icp && toks[i].kind is .Ident
+            && (toks[i].text == "get_param" || toks[i].text == "set_param")
+            && i > 0 && toks[i - 1].kind is .Dot && i + 1 < len && toks[i + 1].kind is .LParen
+        {
+            findings.push(CompatFinding {
+                rule: "py_config_param_removed",
+                severity: "error",
+                min_series: "20.0",
+                path: canon.clone(),
+                file: rel.clone(),
+                line: toks[i].line,
+                message: "ir.config_parameter get_param()/set_param() were removed in Odoo 20; use get_bool/get_int/get_float/get_str or set_*",
             })
         }
     }
@@ -307,7 +322,11 @@ pub fn check_compat(
     let py_files = odoo_inspect.util.walk_files_fast(m.path, ["__pycache__", "lib", "node_modules", "migrations", "tests"], ["py"], ["__manifest__.py", "__init__.py"])
     for py_file in py_files {
         let src = match odoo_inspect.util.read_file_lossy(py_file) { .Some(s) => s, .None => continue }
-        if !src.contains("_sql_constraints") && !src.contains("groups_id") { continue }
+        if !src.contains("_sql_constraints") && !src.contains("groups_id")
+            && !(major >= 20 && src.contains("ir.config_parameter") && (src.contains("get_param") || src.contains("set_param")))
+        {
+            continue
+        }
         let rel = odoo_inspect.util.rel_path(py_file, m.path)
         let canon = odoo_inspect.graph.resolve_file_path(g, mod_name, rel)
         scan_py_compat(src, major, canon, rel, mut findings)

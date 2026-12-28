@@ -171,7 +171,7 @@ priv fn build_sarif_document(items: Vec<SarifItem>) -> str {
     w.begin_object()
     w.field_str("informationUri", "https://github.com/antoniodavid/odoo-inspect")
     w.field_str("name", "odoo-inspect")
-    w.field_str("version", "0.6.1")
+    w.field_str("version", "0.7.0-blood")
     w.end_object()
     w.end_object()
     w.end_object()
