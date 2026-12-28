@@ -669,27 +669,30 @@ pub fn render_actions_json(r: ActionsReport, pretty: bool) -> str {
     w.finish()
 }
 
-pub fn render_actions_text(r: ActionsReport) -> str {
+pub fn render_actions_text(r: ActionsReport, root: str) -> str {
     let lines: Vec<str> = []
     let scope = match r.scope_module { .Some(s) => " (scope: $s)", .None => "" }
     let lnote = if r.only_local { " [only-local]" } else { "" }
     lines.push("Actions for ${r.model}$scope$lnote | scanned ${r.modules_scanned} modules | ${r.act_windows.len()} window | ${r.reports.len()} report | ${r.server_actions.len()} server | ${r.client_actions.len()} client | ${r.menus.len()} menu")
+    if !root.is_empty() { lines.push("root: $root") }
 
     if !r.menus.is_empty() {
         lines.push("\nMenus:")
         for m in r.menus {
-            let tag = if m.is_local { " [local]" } else { "" }
+            let tag = if m.is_local && !r.only_local { " [local]" } else { "" }
             let grp = match m.groups { .Some(g) => " groups=$g", .None => "" }
             let act = m.action ?? "?"
-            lines.push("  - [${m.mod_name}]$tag ${std.text.join(m.breadcrumb, " > ")} -> $act [${m.xmlid}]$grp (${m.path}:${m.line})")
+            let sp = odoo_inspect.util.display_path(m.path, root)
+            lines.push("  - [${m.mod_name}]$tag ${std.text.join(m.breadcrumb, " > ")} -> $act [${m.xmlid}]$grp ($sp:${m.line})")
         }
     }
     if !r.act_windows.is_empty() {
         lines.push("\nWindow actions (ir.actions.act_window):")
         for a in r.act_windows {
-            let tag = if a.is_local { " [local]" } else { "" }
+            let tag = if a.is_local && !r.only_local { " [local]" } else { "" }
             let vm = a.view_mode ?? "?"
-            lines.push("  - [${a.mod_name}]$tag ${a.xmlid} mode=$vm (${a.path}:${a.line})")
+            let sp = odoo_inspect.util.display_path(a.path, root)
+            lines.push("  - [${a.mod_name}]$tag ${a.xmlid} mode=$vm ($sp:${a.line})")
             if a.view_id is .Some(vi) { lines.push("      view_id: $vi") }
             if a.domain is .Some(d) { lines.push("      domain: $d") }
             if a.context is .Some(c) { lines.push("      context: $c") }
@@ -698,27 +701,30 @@ pub fn render_actions_text(r: ActionsReport) -> str {
     if !r.reports.is_empty() {
         lines.push("\nReports (ir.actions.report):")
         for rep in r.reports {
-            let tag = if rep.is_local { " [local]" } else { "" }
+            let tag = if rep.is_local && !r.only_local { " [local]" } else { "" }
             let rt = rep.report_type ?? "?"
             let rn = rep.report_name ?? "?"
-            lines.push("  - [${rep.mod_name}]$tag ${rep.xmlid} [$rt] -> $rn (${rep.path}:${rep.line})")
+            let sp = odoo_inspect.util.display_path(rep.path, root)
+            lines.push("  - [${rep.mod_name}]$tag ${rep.xmlid} [$rt] -> $rn ($sp:${rep.line})")
         }
     }
     if !r.server_actions.is_empty() {
         lines.push("\nServer actions (ir.actions.server):")
         for s in r.server_actions {
-            let tag = if s.is_local { " [local]" } else { "" }
+            let tag = if s.is_local && !r.only_local { " [local]" } else { "" }
             let st = s.state ?? "?"
-            lines.push("  - [${s.mod_name}]$tag ${s.xmlid} state=$st (${s.path}:${s.line})")
+            let sp = odoo_inspect.util.display_path(s.path, root)
+            lines.push("  - [${s.mod_name}]$tag ${s.xmlid} state=$st ($sp:${s.line})")
             if s.code_snippet is .Some(code) { lines.push("      code: $code") }
         }
     }
     if !r.client_actions.is_empty() {
         lines.push("\nClient actions (ir.actions.client):")
         for c in r.client_actions {
-            let tag = if c.is_local { " [local]" } else { "" }
+            let tag = if c.is_local && !r.only_local { " [local]" } else { "" }
             let tg = c.tag ?? "?"
-            lines.push("  - [${c.mod_name}]$tag ${c.xmlid} tag=$tg (${c.path}:${c.line})")
+            let sp = odoo_inspect.util.display_path(c.path, root)
+            lines.push("  - [${c.mod_name}]$tag ${c.xmlid} tag=$tg ($sp:${c.line})")
         }
     }
     std.text.join(lines, "\n")

@@ -335,18 +335,20 @@ pub fn render_security_json(r: SecurityReport, pretty: bool) -> str {
     w.finish()
 }
 
-pub fn render_security_text(r: SecurityReport) -> str {
+pub fn render_security_text(r: SecurityReport, root: str) -> str {
     let lines: Vec<str> = []
     let scope = match r.scope_module { .Some(s) => " (scope: $s)", .None => "" }
     let lnote = if r.only_local { " [only-local]" } else { "" }
     lines.push("Security for ${r.model}$scope$lnote | scanned ${r.modules_scanned} modules | ${r.acl_rows.len()} ACLs | ${r.record_rules.len()} ir.rule | ${r.field_groups.len()} field groups")
+    if !root.is_empty() { lines.push("root: $root") }
 
     if !r.acl_rows.is_empty() {
         lines.push("\nACL rows:")
         for a in r.acl_rows {
-            let tag = if a.is_local { " [local]" } else { "" }
+            let tag = if a.is_local && !r.only_local { " [local]" } else { "" }
             let grp = if a.group_id.is_empty() { "<all>" } else { a.group_id }
-            lines.push("  - [${a.mod_name}]$tag ${a.id} group=$grp ${a.permissions} (${a.path}:${a.line})")
+            let sp = odoo_inspect.util.display_path(a.path, root)
+            lines.push("  - [${a.mod_name}]$tag ${a.id} group=$grp ${a.permissions} ($sp:${a.line})")
             if a.domain is .Some(dom) { lines.push("      domain: $dom") }
         }
     }
@@ -354,9 +356,10 @@ pub fn render_security_text(r: SecurityReport) -> str {
     if !r.record_rules.is_empty() {
         lines.push("\nRecord rules (ir.rule):")
         for rule in r.record_rules {
-            let tag = if rule.is_local { " [local]" } else { "" }
+            let tag = if rule.is_local && !r.only_local { " [local]" } else { "" }
             let st = if rule.global { "GLOBAL" } else { "groups=[${std.text.join(rule.groups, ", ")}]" }
-            lines.push("  - [${rule.mod_name}]$tag ${rule.xmlid} ${rule.permissions} $st (${rule.path}:${rule.line})")
+            let sp = odoo_inspect.util.display_path(rule.path, root)
+            lines.push("  - [${rule.mod_name}]$tag ${rule.xmlid} ${rule.permissions} $st ($sp:${rule.line})")
             if rule.domain_force is .Some(dom) { lines.push("      domain: $dom") }
         }
     }
@@ -364,8 +367,9 @@ pub fn render_security_text(r: SecurityReport) -> str {
     if !r.field_groups.is_empty() {
         lines.push("\nField groups:")
         for fg in r.field_groups {
-            let tag = if fg.is_local { " [local]" } else { "" }
-            lines.push("  - [${fg.mod_name}]$tag ${fg.field} groups=${fg.groups} (${fg.path}:${fg.line})")
+            let tag = if fg.is_local && !r.only_local { " [local]" } else { "" }
+            let sp = odoo_inspect.util.display_path(fg.path, root)
+            lines.push("  - [${fg.mod_name}]$tag ${fg.field} groups=${fg.groups} ($sp:${fg.line})")
         }
     }
     std.text.join(lines, "\n")

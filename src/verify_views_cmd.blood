@@ -606,7 +606,7 @@ pub fn render_verify_views_json(r: VerifyViewsReport, pretty: bool) -> str {
     w.finish()
 }
 
-pub fn render_verify_views_text(r: VerifyViewsReport) -> str {
+pub fn render_verify_views_text(r: VerifyViewsReport, root: str) -> str {
     let status = if r.ok { "OK" } else { "FAILED" }
     let lines: Vec<str> = [
         "verify-views ${r.mod_name}: $status (scanned=${r.modules_scanned}, views=${r.views_checked}, fields=${r.fields_checked}, xpaths=${r.xpaths_checked}, complex_skipped=${r.xpaths_skipped_complex}, missing_fields=${r.missing_fields.len()}, missing_xpaths=${r.missing_xpath_targets.len()})"
@@ -614,13 +614,15 @@ pub fn render_verify_views_text(r: VerifyViewsReport) -> str {
     if !r.missing_fields.is_empty() {
         lines.push("Missing fields:")
         for f in r.missing_fields {
-            lines.push("  - [${f.view_xmlid}] ${f.target} (${f.path}:${f.line}) — ${f.detail}")
+            let sp = odoo_inspect.util.display_path(f.path, root)
+            lines.push("  - [${f.view_xmlid}] ${f.target} ($sp:${f.line}) — ${f.detail}")
         }
     }
     if !r.missing_xpath_targets.is_empty() {
         lines.push("Missing xpath targets:")
         for f in r.missing_xpath_targets {
-            lines.push("  - [${f.view_xmlid}] ${f.target} (${f.path}:${f.line}) — ${f.detail}")
+            let sp = odoo_inspect.util.display_path(f.path, root)
+            lines.push("  - [${f.view_xmlid}] ${f.target} ($sp:${f.line}) — ${f.detail}")
         }
     }
     if !r.warnings.is_empty() {

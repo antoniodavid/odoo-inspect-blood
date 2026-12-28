@@ -255,11 +255,49 @@ priv struct ViewHeaderHit {
     inherit_id: Option<str>
 }
 
+priv fn compute_model_qweb_modules(
+    g: odoo_inspect.graph.ModuleGraph,
+    module_names: Vec<str>,
+    model_mods: Set<str>,
+) -> Set<str> {
+    if model_mods.len() == 0 {
+        let all: Set<str> = Set.new()
+        for m in module_names { let _ = all.insert(m.clone()) }
+        return all
+    }
+    // Build reverse-dependency map once across active modules and BFS from model_mods
+    let rev_map: Map<str, Vec<str>> = Map.new()
+    for m in g.modules {
+        for dep in m.manifest.depends {
+            let list = match rev_map.remove(dep) { .Some(v) => v, .None => [] }
+            list.push(m.name.clone())
+            rev_map.insert(dep.clone(), move list)
+        }
+    }
+    let allowed: Set<str> = Set.new()
+    let q: Vec<str> = []
+    for mm in model_mods.items_view() {
+        if allowed.insert(mm.clone()) { q.push(mm.clone()) }
+    }
+    let qi: u64 = 0
+    while qi < q.len() {
+        let cur = q[qi].clone()
+        qi += 1
+        if rev_map.get_view(cur) is .Some(children) {
+            for ch in children {
+                if allowed.insert(ch.clone()) { q.push(ch.clone()) }
+            }
+        }
+    }
+    allowed
+}
+
 priv fn scan_field_view_usages(
     g: odoo_inspect.graph.ModuleGraph,
     module_names: Vec<str>,
     target_model: str,
     field: str,
+    qweb_allowed: Set<str>,
 ) -> Vec<FieldViewUsage> needs { std.sys.Fs, std.tasks.Tasks } {
     let workers = odoo_inspect.util.eff_workers(g.jobs, module_names.len())
     let per_mod: Vec<Vec<ViewUsageEntry>> = std.tasks.for_n_bounded(module_names.len(), workers, { i =>
@@ -358,9 +396,13 @@ priv fn scan_field_view_usages(
                 .None => false,
             }
         } else {
-            for u in e.usages {
-                if u.1.starts_with("t-") || u.1.contains(dot_field) { break true }
-            } else { false }
+            if !qweb_allowed.contains(e.mod_name) {
+                false
+            } else {
+                for u in e.usages {
+                    if u.1.starts_with("t-") || u.1.contains(dot_field) { break true }
+                } else { false }
+            }
         }
         if !include { continue }
         let is_loc = odoo_inspect.graph.is_local_module(g, e.mod_name)
@@ -556,7 +598,12 @@ pub fn inspect_field(
         if a.line < b.line { .Less } else if a.line > b.line { .Greater } else { .Equal }
     }
 
-    let view_usages = scan_field_view_usages(g, module_names, model, field)
+    let model_mods: Set<str> = Set.new()
+    for c in model_report.contributions {
+        let _ = model_mods.insert(c.mod_name.clone())
+    }
+    let qweb_allowed = compute_model_qweb_modules(g, module_names, model_mods)
+    let view_usages = scan_field_view_usages(g, module_names, model, field, qweb_allowed)
     if only_local {
         let kd: Vec<FieldOccurrence> = []
         for d in move definitions { if d.is_local { kd.push(move d) } }
@@ -764,11 +811,12 @@ pub fn render_field_json(r: FieldReport, pretty: bool) -> str {
     w.finish()
 }
 
-pub fn render_field_text(r: FieldReport) -> str {
+pub fn render_field_text(r: FieldReport, root: str) -> str {
     let lines: Vec<str> = []
     let scope = match r.scope_module { .Some(s) => " (scope: $s)", .None => "" }
     let lnote = if r.only_local { " [only-local]" } else { "" }
     lines.push("Field: ${r.model}.${r.field}$scope$lnote | scanned ${r.modules_scanned} modules")
+    if !root.is_empty() { lines.push("root: $root") }
     lines.push("Definitions / overrides (${r.definitions.len()}):")
     for d in r.definitions {
         let attrs: Vec<str> = []
@@ -783,29 +831,34 @@ pub fn render_field_text(r: FieldReport) -> str {
         if d.info.groups is .Some(gr) { attrs.push("groups=$gr") }
         if d.info.selection_add { attrs.push("selection_add") }
         if d.info.tracking is .Some(b) { attrs.push("tracking=$b") }
-        let tag = if d.is_local { " [local]" } else { "" }
-        lines.push("  - [${d.mod_name}]$tag ${d.kind} ${d.info.field_type} (${d.path}:${d.line}) ${std.text.join(attrs, " ")}")
+        let tag = if d.is_local && !r.only_local { " [local]" } else { "" }
+        let sp = odoo_inspect.util.display_path(d.path, root)
+        let attr_s = if attrs.is_empty() { "" } else { " ${std.text.join(attrs, " ")}" }
+        lines.push("  - [${d.mod_name}]$tag ${d.kind} ${d.info.field_type} ($sp:${d.line})$attr_s")
     }
     if !r.reactive_methods.is_empty() {
         lines.push("Reactive methods (${r.reactive_methods.len()}):")
         for m in r.reactive_methods {
-            let tag = if m.is_local { " [local]" } else { "" }
-            lines.push("  - [${m.mod_name}]$tag def ${m.name} (${m.path}:${m.line}) [${std.text.join(m.reasons, ", ")}]")
+            let tag = if m.is_local && !r.only_local { " [local]" } else { "" }
+            let sp = odoo_inspect.util.display_path(m.path, root)
+            lines.push("  - [${m.mod_name}]$tag def ${m.name} ($sp:${m.line}) [${std.text.join(m.reasons, ", ")}]")
         }
     }
     if !r.cross_model_reactive_methods.is_empty() {
         lines.push("Cross-model reactive methods (${r.cross_model_reactive_methods.len()}):")
         for m in r.cross_model_reactive_methods {
-            let tag = if m.is_local { " [local]" } else { "" }
-            lines.push("  - [${m.mod_name}]$tag ${m.model}.def ${m.name} (${m.path}:${m.line}) [${std.text.join(m.reasons, ", ")}]")
+            let tag = if m.is_local && !r.only_local { " [local]" } else { "" }
+            let sp = odoo_inspect.util.display_path(m.path, root)
+            lines.push("  - [${m.mod_name}]$tag ${m.model}.${m.name} ($sp:${m.line}) [${std.text.join(m.reasons, ", ")}]")
         }
     }
     if !r.view_usages.is_empty() {
         let tr = if r.view_usages_truncated { ", truncated" } else { "" }
         lines.push("View / template usages (${r.view_usages_count}$tr):")
         for u in r.view_usages {
-            let tag = if u.is_local { " [local]" } else { "" }
-            lines.push("  - [${u.mod_name}]$tag ${u.xmlid} ${u.usage} (${u.path}:${u.line})")
+            let tag = if u.is_local && !r.only_local { " [local]" } else { "" }
+            let sp = odoo_inspect.util.display_path(u.path, root)
+            lines.push("  - [${u.mod_name}]$tag ${u.xmlid} ${u.usage} ($sp:${u.line})")
         }
     }
     std.text.join(lines, "\n")
@@ -844,7 +897,7 @@ pub fn render_method_json(r: MethodReport, pretty: bool) -> str {
     w.finish()
 }
 
-pub fn render_method_text(r: MethodReport) -> str {
+pub fn render_method_text(r: MethodReport, root: str) -> str {
     let lines: Vec<str> = []
     let scope = match r.scope_module { .Some(s) => " (scope: $s)", .None => "" }
     let summary = if r.only_local {
@@ -853,6 +906,7 @@ pub fn render_method_text(r: MethodReport) -> str {
         "${r.overrides_count} override(s)"
     }
     lines.push("Method: ${r.model}.${r.method}$scope | scanned ${r.modules_scanned} modules | $summary | ${r.breaks_super_count} chain break(s)")
+    if !root.is_empty() { lines.push("root: $root") }
     for i in 0..r.overrides.len() {
         let ov = r.overrides[i]
         let super_tag = if ov.breaks_super_chain {
@@ -863,8 +917,9 @@ pub fn render_method_text(r: MethodReport) -> str {
             "base"
         }
         let decs = if ov.decorators.is_empty() { "" } else { " [${std.text.join(ov.decorators, " ")}]" }
-        let tag = if ov.is_local { " [local]" } else { "" }
-        lines.push("  ${i + 1}. [${ov.mod_name}]$tag def ${r.method}${ov.params} (${ov.path}:${ov.line}) — $super_tag$decs")
+        let tag = if ov.is_local && !r.only_local { " [local]" } else { "" }
+        let sp = odoo_inspect.util.display_path(ov.path, root)
+        lines.push("  ${i + 1}. [${ov.mod_name}]$tag def ${r.method}${ov.params} ($sp:${ov.line}) — $super_tag$decs")
     }
     std.text.join(lines, "\n")
 }

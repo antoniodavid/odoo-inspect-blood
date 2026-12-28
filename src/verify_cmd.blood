@@ -76,7 +76,7 @@ pub fn render_verify_json(r: VerifyReport, pretty: bool) -> str {
     w.finish()
 }
 
-pub fn render_verify_text(r: VerifyReport) -> str {
+pub fn render_verify_text(r: VerifyReport, root: str) -> str {
     let st = if r.ok { "OK" } else { "FAILED" }
     let rst = if r.refs.ok { "OK" } else { "FAILED" }
     let vst = if r.views.ok { "OK" } else { "FAILED" }
@@ -89,14 +89,15 @@ pub fn render_verify_text(r: VerifyReport) -> str {
     }
     let lines: Vec<str> = [
         "verify ${r.mod_name}: $st (refs=$rst, views=$vst$cpart)",
-        "",
-        odoo_inspect.xml_index.render_verify_refs_text(r.refs),
-        "",
-        odoo_inspect.verify_views_cmd.render_verify_views_text(r.views),
     ]
+    if !root.is_empty() { lines.push("root: $root") }
+    lines.push("")
+    lines.push(odoo_inspect.xml_index.render_verify_refs_text(r.refs, root))
+    lines.push("")
+    lines.push(odoo_inspect.verify_views_cmd.render_verify_views_text(r.views, root))
     if r.compat is .Some(c) {
         lines.push("")
-        lines.push(odoo_inspect.compat_cmd.render_compat_text(c))
+        lines.push(odoo_inspect.compat_cmd.render_compat_text(c, root))
     }
     std.text.join(lines, "\n")
 }

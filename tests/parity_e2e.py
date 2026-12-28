@@ -95,13 +95,26 @@ def assert_parity(
                     f"Rust:  {r_res.stdout!r}\nBlood: {b_res.stdout!r}"
                 )
     elif mode == "text":
-        import re
-        b_txt = re.sub(r" \[inherits: [^\]]+\]", "", b_res.stdout)
-        if r_res.stdout != b_txt:
-            raise AssertionError(
-                f"[{name}] text output mismatch!\n"
-                f"--- Rust ---\n{r_res.stdout}\n--- Blood ---\n{b_res.stdout}"
-            )
+        # env, deps, and init-odools text remain byte-identical with Rust 0.6.1;
+        # other commands use v0.7.0 compact text (single `root:` header + relative local paths + grouping)
+        is_exact_text = any(
+            name.startswith(p) for p in ("env_", "deps_", "init_odools")
+        )
+        if is_exact_text:
+            if r_res.stdout != b_res.stdout:
+                raise AssertionError(
+                    f"[{name}] text output mismatch!\n"
+                    f"--- Rust ---\n{r_res.stdout}\n--- Blood ---\n{b_res.stdout}"
+                )
+        else:
+            if not b_res.stdout.strip():
+                raise AssertionError(f"[{name}] Blood produced empty text output")
+            r_first = r_res.stdout.splitlines()[0].split("|")[0].strip()
+            b_first = b_res.stdout.splitlines()[0].split("|")[0].strip()
+            if r_first != b_first:
+                raise AssertionError(
+                    f"[{name}] text header mismatch!\nRust : {r_first!r}\nBlood: {b_first!r}"
+                )
 
     return t_rust, t_blood
 
@@ -1042,8 +1055,25 @@ class Ctrl(http.Controller):
         cc = run_cli(opts.blood, [*v20_args, "check-compat", "v20_mod", "--target", "20.0"])
         cc_obj = json.loads(cc.stdout)
         assert cc.returncode == 1 and any(f["rule"] == "py_config_param_removed" for f in cc_obj["findings"]), f"compat rule missing: {cc_obj}"
-        passed += 5
-        print("  PASS v0.7.0_odoo20_suite (5 checks: _update_xmlids, v20 config getters, model inherits, route consts, compat get_param)")
+        # v0.7.0 compact formats & progressive --summary / --section flags
+        llm_cfg = run_cli(opts.blood, [*v20_args, "--format", "llm", "config"])
+        assert llm_cfg.returncode == 0
+        llm_obj = json.loads(llm_cfg.stdout)
+        assert llm_obj.get("root") == str(loc.resolve())
+        assert "keys" not in llm_obj and "file" not in llm_obj["occurrences"][0]
+        assert len(llm_cfg.stdout) < len(run_cli(opts.blood, [*v20_args, "config"]).stdout)
+        cmp_cfg = run_cli(opts.blood, [*v20_args, "--format", "compact", "config"])
+        assert cmp_cfg.stdout == llm_cfg.stdout
+        cfg_sum = json.loads(run_cli(opts.blood, [*v20_args, "config", "--summary"]).stdout)
+        assert "occurrences" not in cfg_sum and cfg_sum["unique_keys_count"] == 3
+        rt_sum = json.loads(run_cli(opts.blood, [*v20_args, "routes", "--summary"]).stdout)
+        assert "routes" not in rt_sum and rt_sum["routes_count"] == 1
+        owl_sum = json.loads(run_cli(opts.blood, [*v20_args, "owl", "--summary"]).stdout)
+        assert "summary" in owl_sum and owl_sum["summary"]["components_count"] == 0
+        auto_sum = json.loads(run_cli(opts.blood, [*v20_args, "automations", "--summary"]).stdout)
+        assert "summary" in auto_sum and auto_sum["summary"]["crons_count"] == 0
+        passed += 11
+        print("  PASS v0.7.0_odoo20_suite (11 checks: _update_xmlids, v20 config, model inherits, route consts, compat, --format llm/compact, --summary)")
 
     print(f"\nALL {passed} E2E PARITY & V0.7.0 CHECKS PASSED!")
     return 0

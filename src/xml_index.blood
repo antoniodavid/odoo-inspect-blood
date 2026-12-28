@@ -1117,38 +1117,42 @@ pub fn render_xml_json(r: XmlChainReport, pretty: bool) -> str {
     w.finish()
 }
 
-priv fn render_tree_text(node: XmlTreeNode, depth: u64, mut lines: Vec<str>) {
+priv fn render_tree_text(node: XmlTreeNode, depth: u64, root: str, hide_local: bool, mut lines: Vec<str>) {
     let pad = std.text.repeat("  ", depth)
-    let tag = if node.is_local { " [local]" } else { "" }
-    lines.push("${pad}v ${node.xmlid} [${node.kind} p=${node.priority}]$tag (${node.path}:${node.line})")
+    let tag = if node.is_local && !hide_local { " [local]" } else { "" }
+    let sp = odoo_inspect.util.display_path(node.path, root)
+    lines.push("${pad}v ${node.xmlid} [${node.kind} p=${node.priority}]$tag ($sp:${node.line})")
     for xp in node.xpaths {
         lines.push("$pad  - xpath [${xp.position}] ${xp.expr} (L${xp.line})")
     }
-    for ch in node.children { render_tree_text(ch, depth + 1, mut lines) }
+    for ch in node.children { render_tree_text(ch, depth + 1, root, hide_local, mut lines) }
 }
 
-pub fn render_xml_text(r: XmlChainReport) -> str {
+pub fn render_xml_text(r: XmlChainReport, root: str) -> str {
     if !r.found {
         return "XML ID '${r.query}' not found (scanned ${r.modules_scanned} modules)"
     }
     let lines: Vec<str> = ["XML Chain: ${r.query} (scanned ${r.modules_scanned} modules)"]
+    if !root.is_empty() { lines.push("root: $root") }
     if !r.ancestors.is_empty() {
         lines.push("Ancestors:")
         for a in r.ancestors {
             let tag = if a.is_local { " [local]" } else { "" }
-            lines.push("  ^ ${a.xmlid} [${a.kind} p=${a.priority}]$tag (${a.path}:${a.line})")
+            let sp = odoo_inspect.util.display_path(a.path, root)
+            lines.push("  ^ ${a.xmlid} [${a.kind} p=${a.priority}]$tag ($sp:${a.line})")
         }
     }
     if r.target is .Some(t) {
         let tag = if t.is_local { " [local]" } else { "" }
-        lines.push("Target: ${t.xmlid} [${t.kind} p=${t.priority}]$tag (${t.path}:${t.line})")
+        let sp = odoo_inspect.util.display_path(t.path, root)
+        lines.push("Target: ${t.xmlid} [${t.kind} p=${t.priority}]$tag ($sp:${t.line})")
         for xp in t.xpaths {
             lines.push("  - xpath [${xp.position}] ${xp.expr} (L${xp.line})")
         }
     }
     if !r.descendants.is_empty() {
         lines.push("Descendants:")
-        for d in r.descendants { render_tree_text(d, 1, mut lines) }
+        for d in r.descendants { render_tree_text(d, 1, root, false, mut lines) }
     }
     if !r.t_calls_out.is_empty() { lines.push("t-call out: ${std.text.join(r.t_calls_out, ", ")}") }
     if !r.t_calls_in.is_empty() { lines.push("t-call in: ${std.text.join(r.t_calls_in, ", ")}") }
@@ -1206,30 +1210,76 @@ pub fn render_views_json(r: ModelViewsReport, pretty: bool) -> str {
     w.finish()
 }
 
-pub fn render_views_text(r: ModelViewsReport) -> str {
+priv fn count_tree_nodes(nodes: Vec<XmlTreeNode>) -> u64 {
+    let total: u64 = 0
+    for n in nodes {
+        total += 1 + count_tree_nodes(n.children)
+    }
+    total
+}
+
+pub fn apply_views_summary(mut r: ModelViewsReport, summary: bool) {
+    if !summary { return }
+    let tkeys: Vec<str> = []
+    for k in r.by_type.keys_view() { tkeys.push(k.clone()) }
+    for tk in tkeys {
+        if r.by_type.remove(tk) is .Some(entries) {
+            let slim: Vec<ModelViewEntry> = Vec.with_capacity(entries.len())
+            for e in move entries {
+                slim.push(ModelViewEntry {
+                    xmlid: e.xmlid,
+                    mod_name: e.mod_name,
+                    is_local: e.is_local,
+                    priority: e.priority,
+                    mode: e.mode,
+                    path: e.path,
+                    file: e.file,
+                    line: e.line,
+                    extensions: [],
+                })
+            }
+            r.by_type.insert(tk.clone(), move slim)
+        }
+    }
+}
+
+pub fn render_views_text(r: ModelViewsReport, root: str, summary: bool) -> str {
     let lines: Vec<str> = []
     let scope = match r.scope_module { .Some(s) => " (scope: $s)", .None => "" }
     let lnote = if r.only_local { " [only-local]" } else { "" }
-    lines.push("Views for ${r.model}$scope$lnote | scanned ${r.modules_scanned} modules | ${r.base_views_count} base view(s)")
+    let snote = if summary { " [summary]" } else { "" }
+    lines.push("Views for ${r.model}$scope$lnote$snote | scanned ${r.modules_scanned} modules | ${r.base_views_count} base view(s)")
+    if !summary && !root.is_empty() { lines.push("root: $root") }
     let tkeys: Vec<str> = []
     for k in r.by_type.keys_view() { tkeys.push(k.clone()) }
     tkeys.sort()
     for tk in tkeys {
         if r.by_type.get_view(tk) is .Some(entries) {
-            lines.push("\n[$tk] (${entries.len()})")
-            for e in entries {
-                let tag = if e.is_local { " [local]" } else { "" }
-                lines.push("  * ${e.xmlid} [p=${e.priority}]$tag (${e.path}:${e.line})")
-                for ext in e.extensions { render_tree_text(ext, 2, mut lines) }
+            if summary {
+                let ext_total: u64 = 0
+                for e in entries { ext_total += count_tree_nodes(e.extensions) }
+                let ex_s = if ext_total > 0 { ", $ext_total extension(s)" } else { "" }
+                lines.push("  - [$tk]: ${entries.len()} base view(s)$ex_s")
+            } else {
+                lines.push("\n[$tk] (${entries.len()})")
+                for e in entries {
+                    let tag = if e.is_local && !r.only_local { " [local]" } else { "" }
+                    let sp = odoo_inspect.util.display_path(e.path, root)
+                    lines.push("  * ${e.xmlid} [p=${e.priority}]$tag ($sp:${e.line})")
+                    for ext in e.extensions { render_tree_text(ext, 2, root, r.only_local, mut lines) }
+                }
             }
         }
     }
     if !r.orphan_extensions.is_empty() {
         lines.push("\nOrphan extensions (${r.orphan_extensions.len()}):")
-        for o in r.orphan_extensions {
-            let tag = if o.is_local { " [local]" } else { "" }
-            let inh = o.inherit_id ?? "?"
-            lines.push("  - ${o.xmlid}$tag -> $inh (${o.path}:${o.line})")
+        if !summary {
+            for o in r.orphan_extensions {
+                let tag = if o.is_local && !r.only_local { " [local]" } else { "" }
+                let inh = o.inherit_id ?? "?"
+                let sp = odoo_inspect.util.display_path(o.path, root)
+                lines.push("  - ${o.xmlid}$tag -> $inh ($sp:${o.line})")
+            }
         }
     }
     std.text.join(lines, "\n")
@@ -1273,7 +1323,7 @@ pub fn render_verify_refs_json(r: VerifyRefsReport, pretty: bool) -> str {
     w.finish()
 }
 
-pub fn render_verify_refs_text(r: VerifyRefsReport) -> str {
+pub fn render_verify_refs_text(r: VerifyRefsReport, root: str) -> str {
     let status = if r.ok { "OK" } else { "FAILED" }
     let p2 = if r.phase2_scanned { "true" } else { "false" }
     let lines: Vec<str> = [
@@ -1282,13 +1332,15 @@ pub fn render_verify_refs_text(r: VerifyRefsReport) -> str {
     if !r.missing_refs.is_empty() {
         lines.push("Missing references:")
         for f in r.missing_refs {
-            lines.push("  - [${f.kind}] ${f.ref_value} (${f.path}:${f.line}) — ${f.detail}")
+            let sp = odoo_inspect.util.display_path(f.path, root)
+            lines.push("  - [${f.kind}] ${f.ref_value} ($sp:${f.line}) — ${f.detail}")
         }
     }
     if !r.undeclared_dependencies.is_empty() {
         lines.push("Undeclared dependencies:")
         for f in r.undeclared_dependencies {
-            lines.push("  - ${f.ref_value} (${f.path}:${f.line}) — ${f.detail}")
+            let sp = odoo_inspect.util.display_path(f.path, root)
+            lines.push("  - ${f.ref_value} ($sp:${f.line}) — ${f.detail}")
         }
     }
     if !r.xml_parse_errors.is_empty() {

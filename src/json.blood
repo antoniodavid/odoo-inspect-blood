@@ -183,3 +183,278 @@ pub fn escape_debug_str(s: str) -> str {
     std.json.push_str(mut b, s)
     std.text.from_utf8_lossy(b.view_of())
 }
+
+// --- Lossless LLM/compact JSON transformer (`--format llm` / `--format compact`) ---
+
+priv enum JVal {
+    Null
+    Bool(bool)
+    Num(str)
+    Str(str)
+    Arr(Vec<JVal>)
+    Obj(Vec<(str, JVal)>)
+}
+
+priv fn skip_ws(s: str, mut i: u64) {
+    let n = s.len()
+    while i < n {
+        let b = s.byte(i)
+        if b == ' ' || b == '\t' || b == '\n' || b == '\r' { i += 1 } else { break }
+    }
+}
+
+priv fn parse_jstr(s: str, mut i: u64) -> Option<str> {
+    let n = s.len()
+    if i >= n || s.byte(i) != '"' { return .None }
+    i += 1
+    let out = std.bytes.Bytes.new()
+    while i < n {
+        let b = s.byte(i)
+        if b == '"' {
+            i += 1
+            return .Some(std.text.from_utf8_lossy(out.view_of()))
+        }
+        if b == '\\' && i + 1 < n {
+            let nx = s.byte(i + 1)
+            if nx == '"' { out.push_byte('"'); i += 2; continue }
+            if nx == '\\' { out.push_byte('\\'); i += 2; continue }
+            if nx == '/' { out.push_byte('/'); i += 2; continue }
+            if nx == 'n' { out.push_byte('\n'); i += 2; continue }
+            if nx == 'r' { out.push_byte('\r'); i += 2; continue }
+            if nx == 't' { out.push_byte('\t'); i += 2; continue }
+            if nx == 'b' { out.push_byte(8); i += 2; continue }
+            if nx == 'f' { out.push_byte(12); i += 2; continue }
+            if nx == 'u' && i + 5 < n {
+                let cp: u32 = 0
+                let ok = true
+                for k in 0..4 {
+                    let hb = s.byte(i + 2 + k)
+                    let d: u32 = if hb >= '0' && hb <= '9' { (hb - '0').to_u32() }
+                        else if hb >= 'a' && hb <= 'f' { (hb - 'a' + 10).to_u32() }
+                        else if hb >= 'A' && hb <= 'F' { (hb - 'A' + 10).to_u32() }
+                        else { ok = false; 0 }
+                    cp = cp * 16 + d
+                }
+                if ok {
+                    if cp < 0x80 {
+                        out.push_byte(cp.to_u8())
+                    } else if cp < 0x800 {
+                        out.push_byte((0xC0 + (cp >> 6)).to_u8())
+                        out.push_byte((0x80 + (cp & 0x3F)).to_u8())
+                    } else {
+                        out.push_byte((0xE0 + (cp >> 12)).to_u8())
+                        out.push_byte((0x80 + ((cp >> 6) & 0x3F)).to_u8())
+                        out.push_byte((0x80 + (cp & 0x3F)).to_u8())
+                    }
+                    i += 6
+                    continue
+                }
+            }
+            out.push_byte(nx)
+            i += 2
+            continue
+        }
+        out.push_byte(b)
+        i += 1
+    }
+    .None
+}
+
+priv fn parse_jval(s: str, mut i: u64) -> Option<JVal> {
+    skip_ws(s, mut i)
+    let n = s.len()
+    if i >= n { return .None }
+    let b = s.byte(i)
+    if b == '"' {
+        return match parse_jstr(s, mut i) { .Some(st) => .Some(.Str(st)), .None => .None }
+    }
+    if b == '{' {
+        i += 1
+        let pairs: Vec<(str, JVal)> = []
+        skip_ws(s, mut i)
+        if i < n && s.byte(i) == '}' { i += 1; return .Some(.Obj(pairs)) }
+        while i < n {
+            skip_ws(s, mut i)
+            let k = match parse_jstr(s, mut i) { .Some(ks) => ks, .None => return .None }
+            skip_ws(s, mut i)
+            if i >= n || s.byte(i) != ':' { return .None }
+            i += 1
+            let v = match parse_jval(s, mut i) { .Some(vv) => vv, .None => return .None }
+            pairs.push((k, v))
+            skip_ws(s, mut i)
+            if i < n && s.byte(i) == ',' { i += 1; continue }
+            if i < n && s.byte(i) == '}' { i += 1; return .Some(.Obj(pairs)) }
+            return .None
+        }
+        return .None
+    }
+    if b == '[' {
+        i += 1
+        let items: Vec<JVal> = []
+        skip_ws(s, mut i)
+        if i < n && s.byte(i) == ']' { i += 1; return .Some(.Arr(items)) }
+        while i < n {
+            let v = match parse_jval(s, mut i) { .Some(vv) => vv, .None => return .None }
+            items.push(v)
+            skip_ws(s, mut i)
+            if i < n && s.byte(i) == ',' { i += 1; continue }
+            if i < n && s.byte(i) == ']' { i += 1; return .Some(.Arr(items)) }
+            return .None
+        }
+        return .None
+    }
+    if b == 't' && i + 4 <= n && s[i..i + 4] == "true" { i += 4; return .Some(.Bool(true)) }
+    if b == 'f' && i + 5 <= n && s[i..i + 5] == "false" { i += 5; return .Some(.Bool(false)) }
+    if b == 'n' && i + 4 <= n && s[i..i + 4] == "null" { i += 4; return .Some(.Null) }
+    if b == '-' || (b >= '0' && b <= '9') {
+        let start = i
+        i += 1
+        while i < n {
+            let c = s.byte(i)
+            if (c >= '0' && c <= '9') || c == '.' || c == 'e' || c == 'E' || c == '+' || c == '-' {
+                i += 1
+            } else {
+                break
+            }
+        }
+        return .Some(.Num(s[start..i].clone()))
+    }
+    .None
+}
+
+priv fn should_drop_default_false(key: str) -> bool {
+    key == "selection_add" || key == "truncated" || key == "view_usages_truncated"
+        || key == "breaks_super_chain" || key == "only_local" || key == "phase2_scanned"
+}
+
+priv fn compact_jval(move v: JVal, root: str, depth: u64, top_only_local: bool, mut used_root: bool) -> JVal {
+    match v {
+        .Arr(items) => {
+            let out: Vec<JVal> = Vec.with_capacity(items.len())
+            for it in move items {
+                out.push(compact_jval(move it, root, depth + 1, top_only_local, mut used_root))
+            }
+            .Arr(out)
+        },
+        .Obj(pairs) => {
+            let cur_path: Option<str> = .None
+            let cur_mod: Option<str> = .None
+            let has_occurrences = false
+            for pr in pairs {
+                if pr.0 == "path" {
+                    if pr.1 is .Str(ps) { cur_path = .Some(ps.clone()) }
+                } else if pr.0 == "module" {
+                    if pr.1 is .Str(ms) { cur_mod = .Some(ms.clone()) }
+                } else if pr.0 == "occurrences" {
+                    has_occurrences = true
+                }
+            }
+
+            let out: Vec<(str, JVal)> = Vec.with_capacity(pairs.len())
+            for pr in move pairs {
+                let k = pr.0
+                let val = pr.1
+                if val is .Bool(false) && should_drop_default_false(k) { continue }
+                if depth > 0 && top_only_local && k == "is_local" && (val is .Bool(true)) { continue }
+                if depth == 0 && has_occurrences && k == "keys" { continue }
+                if k == "file" {
+                    if val is .Str(fs) {
+                        if cur_path is .Some(cp) {
+                            if cp == fs || cp.ends_with("/$fs") { continue }
+                        }
+                    }
+                }
+                if k == "manifest_path" {
+                    if val is .Str(mp) {
+                        if cur_mod is .Some(cm) {
+                            if mp == "$cm/__manifest__.py" || mp.ends_with("/$cm/__manifest__.py") { continue }
+                        }
+                    }
+                }
+                if k == "template_path" {
+                    if val is .Str(tp) {
+                        let short_tp = match cur_path {
+                            .Some(cp) => odoo_inspect.util.sibling_xml_short(cp, tp, root),
+                            .None => odoo_inspect.util.display_path(tp, root),
+                        }
+                        if short_tp != tp { used_root = true }
+                        out.push((k, .Str(short_tp)))
+                        continue
+                    }
+                }
+                if k == "path" || k == "manifest_path" {
+                    if val is .Str(ps) {
+                        let short_p = odoo_inspect.util.display_path(ps, root)
+                        if short_p != ps { used_root = true }
+                        out.push((k, .Str(short_p)))
+                        continue
+                    }
+                }
+                out.push((k, compact_jval(move val, root, depth + 1, top_only_local, mut used_root)))
+            }
+            .Obj(out)
+        },
+        other => other,
+    }
+}
+
+priv fn write_jval(v: JVal, mut buf: std.bytes.Bytes) {
+    match v {
+        .Null => buf.push_str("null"),
+        .Bool(b) => if b { buf.push_str("true") } else { buf.push_str("false") },
+        .Num(n) => buf.push_str(n),
+        .Str(s) => std.json.push_str(mut buf, s),
+        .Arr(items) => {
+            buf.push_byte('[')
+            for i in 0..items.len() {
+                if i > 0 { buf.push_byte(',') }
+                write_jval(items[i], mut buf)
+            }
+            buf.push_byte(']')
+        },
+        .Obj(pairs) => {
+            buf.push_byte('{')
+            for i in 0..pairs.len() {
+                if i > 0 { buf.push_byte(',') }
+                std.json.push_str(mut buf, pairs[i].0)
+                buf.push_byte(':')
+                write_jval(pairs[i].1, mut buf)
+            }
+            buf.push_byte('}')
+        },
+    }
+}
+
+pub fn compact_for_llm(raw_json: str, root: str) -> str {
+    let idx: u64 = 0
+    let parsed = match parse_jval(raw_json, mut idx) {
+        .Some(v) => v,
+        .None => return raw_json.clone(),
+    }
+    let top_only_local = false
+    let has_root_key = false
+    if parsed is .Obj(pairs) {
+        for pr in pairs {
+            if pr.0 == "only_local" && (pr.1 is .Bool(true)) { top_only_local = true }
+            if pr.0 == "root" { has_root_key = true }
+        }
+    }
+    let used_root = false
+    let compacted = compact_jval(move parsed, root, 0, top_only_local, mut used_root)
+    let final_val: JVal = if used_root && !has_root_key && !root.is_empty() {
+        match compacted {
+            .Obj(pairs) => {
+                let with_root: Vec<(str, JVal)> = Vec.with_capacity(pairs.len() + 1)
+                with_root.push(("root", .Str(root.clone())))
+                for pr in move pairs { with_root.push(move pr) }
+                .Obj(with_root)
+            },
+            other => other,
+        }
+    } else {
+        compacted
+    }
+    let buf = std.bytes.Bytes.with_capacity(raw_json.len())
+    write_jval(final_val, mut buf)
+    std.text.from_utf8_lossy(buf.view_of())
+}

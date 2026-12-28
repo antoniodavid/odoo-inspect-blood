@@ -52,12 +52,22 @@ pub struct ClientTemplateInfo {
     pub line: u64
 }
 
+pub struct OwlSummary {
+    pub assets_count: u64
+    pub components_count: u64
+    pub registries_count: u64
+    pub patches_count: u64
+    pub templates_count: u64
+    pub bundles: Vec<str>
+}
+
 pub struct OwlReport {
     pub scope_module: Option<str>
     pub bundle_filter: Option<str>
     pub symbol_filter: Option<str>
     pub only_local: bool
     pub modules_scanned: u64
+    pub summary: Option<OwlSummary>
     pub asset_entries: Vec<AssetBundleEntry>
     pub components: Vec<OwlComponentInfo>
     pub registries: Vec<RegistryEntryInfo>
@@ -476,12 +486,43 @@ pub fn inspect_owl(g: odoo_inspect.graph.ModuleGraph, query: OwlQuery) -> OwlRep
         symbol_filter: query.symbol.clone(),
         only_local: query.only_local,
         modules_scanned: module_names.len(),
+        summary: .None,
         asset_entries,
         components,
         registries,
         patches,
         templates,
     }
+}
+
+pub fn apply_owl_filter(mut r: OwlReport, sections: Vec<str>, summary: bool) {
+    if summary {
+        let bset: Set<str> = Set.new()
+        for a in r.asset_entries { let _ = bset.insert(a.bundle.clone()) }
+        let bundles: Vec<str> = []
+        for b in bset.items_view() { bundles.push(b.clone()) }
+        bundles.sort()
+        r.summary = .Some(OwlSummary {
+            assets_count: r.asset_entries.len(),
+            components_count: r.components.len(),
+            registries_count: r.registries.len(),
+            patches_count: r.patches.len(),
+            templates_count: r.templates.len(),
+            bundles,
+        })
+        r.asset_entries.clear()
+        r.components.clear()
+        r.registries.clear()
+        r.patches.clear()
+        r.templates.clear()
+        return
+    }
+    if sections.is_empty() { return }
+    if !sections.contains("assets") { r.asset_entries.clear() }
+    if !sections.contains("components") { r.components.clear() }
+    if !sections.contains("registries") { r.registries.clear() }
+    if !sections.contains("patches") { r.patches.clear() }
+    if !sections.contains("templates") { r.templates.clear() }
 }
 
 pub fn render_owl_json(r: OwlReport, pretty: bool) -> str {
@@ -492,6 +533,17 @@ pub fn render_owl_json(r: OwlReport, pretty: bool) -> str {
     w.field_opt_str("symbol_filter", r.symbol_filter)
     w.field_bool("only_local", r.only_local)
     w.field_u64("modules_scanned", r.modules_scanned)
+    if r.summary is .Some(sm) {
+        w.key("summary")
+        w.begin_object()
+        w.field_u64("assets_count", sm.assets_count)
+        w.field_u64("components_count", sm.components_count)
+        w.field_u64("registries_count", sm.registries_count)
+        w.field_u64("patches_count", sm.patches_count)
+        w.field_u64("templates_count", sm.templates_count)
+        w.field_str_vec_nonempty("bundles", sm.bundles)
+        w.end_object()
+    }
     if !r.asset_entries.is_empty() {
         w.key("asset_entries")
         w.begin_array()
@@ -578,53 +630,79 @@ pub fn render_owl_json(r: OwlReport, pretty: bool) -> str {
     w.finish()
 }
 
-pub fn render_owl_text(r: OwlReport) -> str {
+pub fn render_owl_text(r: OwlReport, root: str) -> str {
     let lines: Vec<str> = []
     let lnote = if r.only_local { " [only-local; pass --all for full workspace]" } else { "" }
+    if r.summary is .Some(sm) {
+        lines.push("OWL / Assets$lnote [summary] | scanned ${r.modules_scanned} modules | ${sm.assets_count} assets | ${sm.components_count} components | ${sm.registries_count} registries | ${sm.patches_count} patches | ${sm.templates_count} templates")
+        if !sm.bundles.is_empty() {
+            lines.push("Bundles (${sm.bundles.len()}): ${std.text.join(sm.bundles, ", ")}")
+        }
+        return std.text.join(lines, "\n")
+    }
     lines.push("OWL / Assets$lnote | scanned ${r.modules_scanned} modules | ${r.asset_entries.len()} assets | ${r.components.len()} components | ${r.registries.len()} registries | ${r.patches.len()} patches | ${r.templates.len()} templates")
+    if !root.is_empty() { lines.push("root: $root") }
 
     if !r.components.is_empty() {
         lines.push("\nComponents:")
         for c in r.components {
-            let tag = if c.is_local { " [local]" } else { "" }
-            let tmpl = match c.template { .Some(t) => " template=$t", .None => "" }
-            lines.push("  - [${c.mod_name}]$tag class ${c.name} extends ${c.extends}$tmpl (${c.path}:${c.line})")
-            if c.template_path is .Some(tp) { lines.push("      template_path: $tp") }
+            let tag = if c.is_local && !r.only_local { " [local]" } else { "" }
+            let sp = odoo_inspect.util.display_path(c.path, root)
+            let tmpl = match (c.template, c.template_path) {
+                (.Some(t), .Some(tp)) => {
+                    let stp = odoo_inspect.util.sibling_xml_short(c.path, tp, root)
+                    " tpl=$t ($stp)"
+                },
+                (.Some(t), .None) => " tpl=$t",
+                (.None, _) => "",
+            }
+            lines.push("  - [${c.mod_name}]$tag ${c.name} < ${c.extends} ($sp:${c.line})$tmpl")
         }
     }
     if !r.registries.is_empty() {
         lines.push("\nRegistries:")
         for reg in r.registries {
-            let tag = if reg.is_local { " [local]" } else { "" }
-            lines.push("  - [${reg.mod_name}]$tag ${reg.category}.add(\"${reg.key}\") (${reg.path}:${reg.line})")
+            let tag = if reg.is_local && !r.only_local { " [local]" } else { "" }
+            let sp = odoo_inspect.util.display_path(reg.path, root)
+            lines.push("  - [${reg.mod_name}]$tag ${reg.category}.add(\"${reg.key}\") ($sp:${reg.line})")
         }
     }
     if !r.patches.is_empty() {
         lines.push("\nPatches:")
         for p in r.patches {
-            let tag = if p.is_local { " [local]" } else { "" }
-            lines.push("  - [${p.mod_name}]$tag patch(${p.target}) (${p.path}:${p.line})")
+            let tag = if p.is_local && !r.only_local { " [local]" } else { "" }
+            let sp = odoo_inspect.util.display_path(p.path, root)
+            lines.push("  - [${p.mod_name}]$tag patch(${p.target}) ($sp:${p.line})")
         }
     }
     if !r.templates.is_empty() {
         lines.push("\nClient QWeb templates:")
         for t in r.templates {
-            let tag = if t.is_local { " [local]" } else { "" }
+            let tag = if t.is_local && !r.only_local { " [local]" } else { "" }
+            let sp = odoo_inspect.util.display_path(t.path, root)
             let desc = match (t.t_name, t.t_inherit) {
                 (.Some(n), .Some(i)) => "t-name=$n t-inherit=$i",
                 (.Some(n), .None) => "t-name=$n",
                 (.None, .Some(i)) => "t-inherit=$i",
                 (.None, .None) => "?",
             }
-            lines.push("  - [${t.mod_name}]$tag $desc (${t.path}:${t.line})")
+            lines.push("  - [${t.mod_name}]$tag $desc ($sp:${t.line})")
         }
     }
     if !r.asset_entries.is_empty() {
         lines.push("\nAsset bundles:")
+        let cur_bundle: str = ""
         for a in r.asset_entries {
-            let tag = if a.is_local { " [local]" } else { "" }
-            let dir = match a.target { .Some(tg) => "${a.directive}($tg)", .None => a.directive.clone() }
-            lines.push("  - [${a.mod_name}]$tag [${a.bundle}] $dir ${a.spec}")
+            if a.bundle != cur_bundle {
+                cur_bundle = a.bundle.clone()
+                lines.push("  [$cur_bundle]")
+            }
+            let tag = if a.is_local && !r.only_local { " [local]" } else { "" }
+            let dir = match a.target {
+                .Some(tg) => "${a.directive}($tg) ",
+                .None => if a.directive == "append" { "" } else { "${a.directive} " },
+            }
+            lines.push("    - [${a.mod_name}]$tag $dir${a.spec}")
         }
     }
     std.text.join(lines, "\n")

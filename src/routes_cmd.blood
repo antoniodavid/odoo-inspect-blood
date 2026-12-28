@@ -409,16 +409,24 @@ pub fn render_routes_json(r: RoutesReport, pretty: bool) -> str {
     w.finish()
 }
 
-pub fn render_routes_text(r: RoutesReport) -> str {
+pub fn apply_routes_filter(mut r: RoutesReport, summary: bool) {
+    if summary {
+        r.routes.clear()
+    }
+}
+
+pub fn render_routes_text(r: RoutesReport, root: str) -> str {
     let lines: Vec<str> = []
     let lnote = if r.only_local { " [only-local; pass --all for full workspace]" } else { "" }
     lines.push("Routes$lnote | scanned ${r.modules_scanned} modules | ${r.routes_count} route(s) | ${r.collisions_count} collision(s)")
+    if !r.routes.is_empty() && !root.is_empty() { lines.push("root: $root") }
     for rt in r.routes {
-        let tag = if rt.is_local { " [local]" } else { "" }
+        let tag = if rt.is_local && !r.only_local { " [local]" } else { "" }
         let methods = if rt.methods.is_empty() { "ANY" } else { std.text.join(rt.methods, ",") }
         let flags = if rt.security_flags.is_empty() { "" } else { " [${std.text.join(rt.security_flags, ", ")}]" }
         let ro = if rt.readonly is .Some(true) { " readonly" } else { "" }
-        lines.push("  - [${rt.mod_name}]$tag ${std.text.join(rt.routes, ", ")} [$methods] auth=${rt.auth} type=${rt.route_type}$ro$flags -> ${rt.class_name}.${rt.method_name} (${rt.path}:${rt.line})")
+        let sp = odoo_inspect.util.display_path(rt.path, root)
+        lines.push("  - [$methods] ${std.text.join(rt.routes, ", ")} [${rt.route_type}, auth=${rt.auth}$ro]$tag$flags -> ${rt.class_name}.${rt.method_name} ($sp:${rt.line})")
     }
     if !r.collisions.is_empty() {
         lines.push("\nCollisions / overrides:")

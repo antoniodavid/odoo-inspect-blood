@@ -425,14 +425,31 @@ pub fn render_config_json(r: ConfigReport, pretty: bool) -> str {
     w.finish()
 }
 
-pub fn render_config_text(r: ConfigReport) -> str {
+pub fn apply_config_filter(mut r: ConfigReport, summary: bool) {
+    if summary {
+        r.occurrences.clear()
+    }
+}
+
+pub fn render_config_text(r: ConfigReport, root: str) -> str {
     let lines: Vec<str> = []
     let lnote = if r.only_local { " [only-local; pass --all for full workspace]" } else { "" }
     lines.push("Config parameters (ir.config_parameter)$lnote | scanned ${r.modules_scanned} modules | ${r.unique_keys_count} unique key(s) | ${r.occurrences_count} occurrence(s)")
+    if r.occurrences.is_empty() {
+        for k in r.keys { lines.push("  - $k") }
+        return std.text.join(lines, "\n")
+    }
+    if !root.is_empty() { lines.push("root: $root") }
+    let cur_key: str = ""
     for o in r.occurrences {
-        let tag = if o.is_local { " [local]" } else { "" }
-        let det = match o.detail { .Some(d) => " = $d", .None => "" }
-        lines.push("  - [${o.mod_name}]$tag [${o.kind}] ${o.key}$det (${o.path}:${o.line})")
+        if o.key != cur_key {
+            cur_key = o.key.clone()
+            lines.push("  - $cur_key:")
+        }
+        let tag = if o.is_local && !r.only_local { " [local]" } else { "" }
+        let det = match o.detail { .Some(d) => " ($d)", .None => "" }
+        let sp = odoo_inspect.util.display_path(o.path, root)
+        lines.push("      [${o.kind}]$tag $sp:${o.line}$det")
     }
     std.text.join(lines, "\n")
 }

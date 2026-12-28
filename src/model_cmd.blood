@@ -979,15 +979,16 @@ pub fn render_model_json(r: ModelReport, pretty: bool) -> str {
     w.finish()
 }
 
-pub fn render_model_text(r: ModelReport) -> str {
+pub fn render_model_text(r: ModelReport, root: str) -> str {
     let lines: Vec<str> = []
     let scope_note = match r.scope_module { .Some(s) => " (scope: $s)", .None => "" }
     let local_note = if r.only_local { " [only-local]" } else { "" }
     let trunc_note = if r.truncated { " [truncated]" } else { "" }
     lines.push("Model: ${r.model}$scope_note$local_note | scanned ${r.modules_scanned} modules | ${r.contributions_count} contribution(s)$trunc_note")
+    if !root.is_empty() { lines.push("root: $root") }
 
     for c in r.contributions {
-        let tag = if c.is_local { " [local]" } else { "" }
+        let tag = if c.is_local && !r.only_local { " [local]" } else { "" }
         let counts: Vec<str> = []
         if c.fields_count is .Some(n) { counts.push("fields=$n") }
         if c.methods_count is .Some(n) { counts.push("methods=$n") }
@@ -995,7 +996,8 @@ pub fn render_model_text(r: ModelReport) -> str {
         let counts_note = if counts.is_empty() { "" } else { " (${std.text.join(counts, ", ")})" }
         let bases = std.text.join(c.base_classes, ", ")
         let inh_note = if c.inherits.is_empty() { "" } else { " [inherits: ${std.text.join(c.inherits, ", ")}]" }
-        lines.push("\n[${c.mod_name}]$tag ${c.kind} (${c.path}:${c.line}) class ${c.class_name} [$bases]$inh_note$counts_note")
+        let sp = odoo_inspect.util.display_path(c.path, root)
+        lines.push("\n[${c.mod_name}]$tag ${c.kind} ($sp:${c.line}) class ${c.class_name} [$bases]$inh_note$counts_note")
         if !c.fields.is_empty() {
             lines.push("  Fields (${c.fields.len()}):")
             for f in c.fields {
@@ -1005,8 +1007,8 @@ pub fn render_model_text(r: ModelReport) -> str {
                 if f.related is .Some(rl) { extras.push("related=$rl") }
                 if f.store is .Some(true) { extras.push("store=True") }
                 if f.check_company is .Some(true) { extras.push("check_company=True") }
-                let ex = std.text.join(extras, " ")
-                lines.push("    - ${f.name}: ${f.field_type} $ex (L${f.line})")
+                let ex = if extras.is_empty() { "" } else { " ${std.text.join(extras, " ")}" }
+                lines.push("    - ${f.name}: ${f.field_type}$ex (L${f.line})")
             }
         }
         if !c.constraints.is_empty() {
@@ -1027,9 +1029,10 @@ pub fn render_model_text(r: ModelReport) -> str {
     if !r.acl_rows.is_empty() {
         lines.push("\nACL rows (${r.acl_rows.len()}):")
         for a in r.acl_rows {
-            let tag = if a.is_local { " [local]" } else { "" }
+            let tag = if a.is_local && !r.only_local { " [local]" } else { "" }
             let grp = if a.group_id.is_empty() { "<all>" } else { a.group_id }
-            lines.push("  - [${a.mod_name}]$tag ${a.id} group=$grp ${a.permissions} (${a.path}:${a.line})")
+            let sp = odoo_inspect.util.display_path(a.path, root)
+            lines.push("  - [${a.mod_name}]$tag ${a.id} group=$grp ${a.permissions} ($sp:${a.line})")
         }
     }
     std.text.join(lines, "\n")

@@ -484,7 +484,7 @@ pub fn render_compat_json(r: CompatReport, pretty: bool) -> str {
     w.finish()
 }
 
-pub fn render_compat_text(r: CompatReport) -> str {
+pub fn render_compat_text(r: CompatReport, root: str) -> str {
     let status = if r.ok { "OK" } else { "FAILED" }
     let lines: Vec<str> = [
         "check-compat ${r.mod_name} -> ${r.target_series}: $status (errors=${r.errors_count}, warnings=${r.warnings_count}, migrations=${r.migrations.len()})"
@@ -497,13 +497,15 @@ pub fn render_compat_text(r: CompatReport) -> str {
             let llist = std.text.join(lstrs, ",")
             let ctag = if f.lines.len() > 1 { " [${f.lines.len()}x]" } else { "" }
             let sev = if f.severity == "error" { "ERROR" } else { "WARNING" }
-            lines.push("  - [$sev] ${f.rule} (Odoo ${f.min_series}+) (${f.path}:$llist)$ctag — ${f.message}")
+            let sp = odoo_inspect.util.display_path(f.path, root)
+            lines.push("  - [$sev] ${f.rule} (Odoo ${f.min_series}+) ($sp:$llist)$ctag — ${f.message}")
         }
     }
     if !r.migrations.is_empty() {
         lines.push("\nMigration scripts:")
         for m in r.migrations {
-            lines.push("  - [${m.stage}] ${m.version} (${m.path})")
+            let sp = odoo_inspect.util.display_path(m.path, root)
+            lines.push("  - [${m.stage}] ${m.version} ($sp)")
         }
     }
     std.text.join(lines, "\n")

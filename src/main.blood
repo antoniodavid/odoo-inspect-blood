@@ -4,6 +4,7 @@ namespace odoo_inspect
 priv enum OutputFormat {
     Json
     JsonCompact
+    Llm
     Text
     Sarif
 }
@@ -21,7 +22,7 @@ priv enum Command {
         summary: bool
     }
     Xml { xmlid: str, scope_mod: Option<str> }
-    Views { target_model: str, scope_mod: Option<str>, only_local: bool }
+    Views { target_model: str, scope_mod: Option<str>, only_local: bool, summary: bool }
     Verify { target_mod: str, target_series: Option<str> }
     VerifyRefs { target_mod: str }
     VerifyViews { target_mod: str }
@@ -29,11 +30,11 @@ priv enum Command {
     Method { target: str, scope_mod: Option<str>, only_local: bool }
     Security { target_model: str, scope_mod: Option<str>, only_local: bool }
     Actions { target_model: str, scope_mod: Option<str>, only_local: bool }
-    Owl { scope_mod: Option<str>, bundle: Option<str>, symbol: Option<str>, only_local: bool, all: bool }
-    Routes { scope_mod: Option<str>, path_filter: Option<str>, only_local: bool, all: bool }
-    Automations { model_filter: Option<str>, scope_mod: Option<str>, only_local: bool, all: bool }
+    Owl { scope_mod: Option<str>, bundle: Option<str>, symbol: Option<str>, only_local: bool, all: bool, sections: Vec<str>, summary: bool }
+    Routes { scope_mod: Option<str>, path_filter: Option<str>, only_local: bool, all: bool, summary: bool }
+    Automations { model_filter: Option<str>, scope_mod: Option<str>, only_local: bool, all: bool, sections: Vec<str>, summary: bool }
     CheckCompat { target_mod: str, target_series: str }
-    Config { scope_mod: Option<str>, key_filter: Option<str>, only_local: bool, all: bool }
+    Config { scope_mod: Option<str>, key_filter: Option<str>, only_local: bool, all: bool, summary: bool }
     InitOdools
     Help { topic: Option<str> }
     Version
@@ -62,7 +63,7 @@ priv fn write_line(s: str) needs { std.sys.Stdio } {
 }
 
 priv fn global_options_help() -> str {
-    "      --root <ROOT>               Target workspace or addon directory [default: .]\n      --config <CONFIG>           Explicit odoo.conf path\n      --addons-path <PATH>        Explicit addons_path entry (repeatable)\n      --odoo-src <ODOO_SRC>       Explicit Odoo core source directory\n      --format <FORMAT>           Output format: json-compact, json, text, sarif [default: json-compact]\n  -j, --jobs <N>                  Maximum worker threads (default: min(CPUs, 4); overrides ODOO_INSPECT_JOBS)\n  -h, --help                      Print help"
+    "      --root <ROOT>               Target workspace or addon directory [default: .]\n      --config <CONFIG>           Explicit odoo.conf path\n      --addons-path <PATH>        Explicit addons_path entry (repeatable)\n      --odoo-src <ODOO_SRC>       Explicit Odoo core source directory\n      --format <FORMAT>           Output format: json-compact, json, llm (compact), text, sarif [default: json-compact]\n  -j, --jobs <N>                  Maximum worker threads (default: min(CPUs, 4); overrides ODOO_INSPECT_JOBS)\n  -h, --help                      Print help"
 }
 
 priv fn subcommand_help(cmd: str) -> Option<str> {
@@ -76,7 +77,7 @@ priv fn subcommand_help(cmd: str) -> Option<str> {
     } else if cmd == "xml" {
         .Some("Trace full view/QWeb template inheritance tree (ancestors, descendants, xpath, t-call)\n\nUsage: odoo-inspect xml [OPTIONS] <XMLID>\n\nArguments:\n  <XMLID>  XML ID (module.xml_id, or xml_id with --module)\n\nOptions:\n      --module <MODULE>           Limit scan to the search universe of this module\n$g")
     } else if cmd == "views" {
-        .Some("List all views for a model grouped by view type with full inheritance trees\n\nUsage: odoo-inspect views [OPTIONS] <MODEL>\n\nArguments:\n  <MODEL>  Odoo model name (e.g. sale.order, stock.picking)\n\nOptions:\n      --module <MODULE>           Limit scan to the search universe of this module\n      --only-local                Keep only views under --root and their required parent chains\n$g")
+        .Some("List all views for a model grouped by view type with full inheritance trees\n\nUsage: odoo-inspect views [OPTIONS] <MODEL>\n\nArguments:\n  <MODEL>  Odoo model name (e.g. sale.order, stock.picking)\n\nOptions:\n      --module <MODULE>           Limit scan to the search universe of this module\n      --only-local                Keep only views under --root and their required parent chains\n      --summary                   Return counts per view type without listing extension trees\n$g")
     } else if cmd == "verify" {
         .Some("Run verify-refs + verify-views (and optional check-compat) in one CI gate (exit 1 on errors)\n\nUsage: odoo-inspect verify [OPTIONS] <MODULE>\n\nArguments:\n  <MODULE>  Target Odoo module technical name\n\nOptions:\n      --target <TARGET>           Optional target Odoo series to also run check-compat (e.g. 20.0)\n$g")
     } else if cmd == "verify-refs" {
@@ -92,15 +93,15 @@ priv fn subcommand_help(cmd: str) -> Option<str> {
     } else if cmd == "actions" {
         .Some("Show menus (breadcrumbs), window/server/client actions, and reports for a model\n\nUsage: odoo-inspect actions [OPTIONS] <MODEL>\n\nArguments:\n  <MODEL>  Odoo model name (e.g. stock.picking, sale.order)\n\nOptions:\n      --module <MODULE>           Limit scan to the search universe of this module\n      --only-local                Show only local menus/actions/reports\n$g")
     } else if cmd == "owl" {
-        .Some("Inspect asset bundles, OWL components, registry entries, patches, and client QWeb templates\n\nUsage: odoo-inspect owl [OPTIONS]\n\nOptions:\n      --module <MODULE>           Limit scan to the search universe of this module\n      --bundle <BUNDLE>           Filter asset entries by bundle name (e.g. web.assets_backend)\n      --symbol <SYMBOL>           Filter components, registries, patches, and templates by substring\n      --only-local                Show only entries belonging to modules under --root\n      --all                       Scan the full workspace instead of defaulting to local addons\n$g")
+        .Some("Inspect asset bundles, OWL components, registry entries, patches, and client QWeb templates\n\nUsage: odoo-inspect owl [OPTIONS]\n\nOptions:\n      --module <MODULE>           Limit scan to the search universe of this module\n      --bundle <BUNDLE>           Filter asset entries by bundle name (e.g. web.assets_backend)\n      --symbol <SYMBOL>           Filter components, registries, patches, and templates by substring\n      --section <SECTION>         Sections: assets, components, registries, patches, templates\n      --summary                   Return counts and bundle names without listing entries\n      --only-local                Show only entries belonging to modules under --root\n      --all                       Scan the full workspace instead of defaulting to local addons\n$g")
     } else if cmd == "routes" {
-        .Some("Inventory HTTP/JSON-RPC controller routes, security flags, and route overrides/collisions\n\nUsage: odoo-inspect routes [OPTIONS]\n\nOptions:\n      --module <MODULE>           Limit scan to the search universe of this module\n      --path <PATH>               Filter routes by URL path prefix or substring\n      --only-local                Show only local routes (preserving collision detection)\n      --all                       Scan the full workspace instead of defaulting to local addons\n$g")
+        .Some("Inventory HTTP/JSON-RPC controller routes, security flags, and route overrides/collisions\n\nUsage: odoo-inspect routes [OPTIONS]\n\nOptions:\n      --module <MODULE>           Limit scan to the search universe of this module\n      --path <PATH>               Filter routes by URL path prefix or substring\n      --summary                   Return counts and collisions without listing every route\n      --only-local                Show only local routes (preserving collision detection)\n      --all                       Scan the full workspace instead of defaulting to local addons\n$g")
     } else if cmd == "automations" {
-        .Some("Inventory ir.cron, mail.template, base.automation, and TransientModel wizards\n\nUsage: odoo-inspect automations [OPTIONS]\n\nOptions:\n      --model <MODEL>             Filter entries associated with this model\n      --module <MODULE>           Limit scan to the search universe of this module\n      --only-local                Show only entries belonging to modules under --root\n      --all                       Scan the full workspace instead of defaulting to local addons\n$g")
+        .Some("Inventory ir.cron, mail.template, base.automation, and TransientModel wizards\n\nUsage: odoo-inspect automations [OPTIONS]\n\nOptions:\n      --model <MODEL>             Filter entries associated with this model\n      --module <MODULE>           Limit scan to the search universe of this module\n      --section <SECTION>         Sections: crons, mail_templates, base_automations, wizards\n      --summary                   Return counts without listing individual entries\n      --only-local                Show only entries belonging to modules under --root\n      --all                       Scan the full workspace instead of defaulting to local addons\n$g")
     } else if cmd == "check-compat" {
         .Some("Check module compatibility against a target Odoo series (exit 1 on breaking errors)\n\nUsage: odoo-inspect check-compat [OPTIONS] <MODULE>\n\nArguments:\n  <MODULE>  Target Odoo module technical name\n\nOptions:\n      --target <TARGET>           Target Odoo series (e.g. 17.0, 18.0, 19.0, 20.0) [default: 20.0]\n$g")
     } else if cmd == "config" {
-        .Some("Inventory ir.config_parameter XML records, res.config.settings fields, and get_param/set_param calls\n\nUsage: odoo-inspect config [OPTIONS]\n\nOptions:\n      --module <MODULE>           Limit scan to the search universe of this module\n      --key <KEY>                 Filter occurrences by key substring\n      --only-local                Show only entries belonging to modules under --root\n      --all                       Scan the full workspace instead of defaulting to local addons\n$g")
+        .Some("Inventory ir.config_parameter XML records, res.config.settings fields, and param calls\n\nUsage: odoo-inspect config [OPTIONS]\n\nOptions:\n      --module <MODULE>           Limit scan to the search universe of this module\n      --key <KEY>                 Filter occurrences by key substring\n      --summary                   Return unique keys and counts without listing every occurrence\n      --only-local                Show only entries belonging to modules under --root\n      --all                       Scan the full workspace instead of defaulting to local addons\n$g")
     } else if cmd == "init-odools" {
         .Some("Print a ready-to-use odools.toml configuration resolved from the current workspace\n\nUsage: odoo-inspect init-odools [OPTIONS]\n\nOptions:\n$g")
     } else {
@@ -122,6 +123,7 @@ priv fn print_help(topic: Option<str>) needs { std.sys.Stdio } fails { odoo_insp
 priv fn parse_format(val: str) -> OutputFormat fails { odoo_inspect.util.AppError } {
     if val == "json-compact" { .JsonCompact }
     else if val == "json" { .Json }
+    else if val == "llm" || val == "compact" { .Llm }
     else if val == "text" { .Text }
     else if val == "sarif" { .Sarif }
     else { fail odoo_inspect.util.err("invalid value '$val' for '--format <FORMAT>'") }
@@ -141,8 +143,15 @@ priv fn flag_allowed_for(sub: str, flag: str) -> bool {
             || sub == "security" || sub == "actions" || sub == "owl" || sub == "routes"
             || sub == "automations" || sub == "config"
     }
-    if flag == "--limit" || flag == "--include-tests" || flag == "--section" || flag == "--summary" {
+    if flag == "--limit" || flag == "--include-tests" {
         return sub == "model"
+    }
+    if flag == "--section" {
+        return sub == "model" || sub == "owl" || sub == "automations"
+    }
+    if flag == "--summary" {
+        return sub == "model" || sub == "views" || sub == "owl" || sub == "routes"
+            || sub == "automations" || sub == "config"
     }
     if flag == "--only-local" {
         return sub == "model" || sub == "views" || sub == "field" || sub == "method"
@@ -160,15 +169,34 @@ priv fn flag_allowed_for(sub: str, flag: str) -> bool {
     false
 }
 
-priv fn parse_sections(val: str, mut out: Vec<odoo_inspect.model_cmd.ModelSection>) fails { odoo_inspect.util.AppError } {
+priv fn push_raw_sections(val: str, mut out: Vec<str>) {
     for p in odoo_inspect.util.split_byte(val, ',') {
         let s = p.trim()
+        if !s.is_empty() { out.push(s) }
+    }
+}
+
+priv fn parse_model_sections(raw: Vec<str>) -> Vec<odoo_inspect.model_cmd.ModelSection> fails { odoo_inspect.util.AppError } {
+    let out: Vec<odoo_inspect.model_cmd.ModelSection> = []
+    for s in raw {
         if s == "fields" { out.push(.Fields) }
         else if s == "methods" { out.push(.Methods) }
         else if s == "constraints" { out.push(.Constraints) }
         else if s == "acls" { out.push(.Acls) }
-        else { fail odoo_inspect.util.err("invalid value '$s' for '--section'") }
+        else { fail odoo_inspect.util.err("invalid value '$s' for '--section' on 'model'") }
     }
+    out
+}
+
+priv fn validate_named_sections(raw: Vec<str>, allowed: Vec<str>, sub: str) -> Vec<str> fails { odoo_inspect.util.AppError } {
+    let out: Vec<str> = []
+    for s in raw {
+        if !allowed.contains(s) {
+            fail odoo_inspect.util.err("invalid value '$s' for '--section' on '$sub'")
+        }
+        out.push(s.clone())
+    }
+    out
 }
 
 priv fn parse_cli(args: Vec<str>) -> Cli fails { odoo_inspect.util.AppError } {
@@ -183,7 +211,7 @@ priv fn parse_cli(args: Vec<str>) -> Cli fails { odoo_inspect.util.AppError } {
     let limit: u64 = 50
     let include_tests = false
     let only_local = false
-    let sections: Vec<odoo_inspect.model_cmd.ModelSection> = []
+    let raw_sections: Vec<str> = []
     let summary = false
     let all_flag = false
     let bundle: Option<str> = .None
@@ -265,9 +293,9 @@ priv fn parse_cli(args: Vec<str>) -> Cli fails { odoo_inspect.util.AppError } {
             summary = true; used_sub_flags.push("--summary")
         } else if arg == "--section" {
             if i + 1 >= n { fail odoo_inspect.util.err("missing value for '--section'") }
-            i += 1; parse_sections(args[i], mut sections)?; used_sub_flags.push("--section")
+            i += 1; push_raw_sections(args[i], mut raw_sections); used_sub_flags.push("--section")
         } else if arg.starts_with("--section=") {
-            parse_sections(arg[10..arg.len()], mut sections)?; used_sub_flags.push("--section")
+            push_raw_sections(arg[10..arg.len()], mut raw_sections); used_sub_flags.push("--section")
         } else if arg == "--bundle" {
             if i + 1 >= n { fail odoo_inspect.util.err("missing value for '--bundle'") }
             i += 1; bundle = .Some(args[i].clone()); used_sub_flags.push("--bundle")
@@ -343,6 +371,7 @@ priv fn parse_cli(args: Vec<str>) -> Cli fails { odoo_inspect.util.AppError } {
     } else if sub == "model" {
         if positionals.len() < 2 { fail odoo_inspect.util.err("missing required argument '<MODEL>' for 'model'") }
         if positionals.len() > 2 { fail odoo_inspect.util.err("unexpected argument '${positionals[2]}' for 'model'") }
+        let sections = parse_model_sections(raw_sections)?
         .Model { target_model: positionals[1].clone(), scope_mod, limit, include_tests, only_local, sections, summary }
     } else if sub == "xml" {
         if positionals.len() < 2 { fail odoo_inspect.util.err("missing required argument '<XMLID>' for 'xml'") }
@@ -351,7 +380,7 @@ priv fn parse_cli(args: Vec<str>) -> Cli fails { odoo_inspect.util.AppError } {
     } else if sub == "views" {
         if positionals.len() < 2 { fail odoo_inspect.util.err("missing required argument '<MODEL>' for 'views'") }
         if positionals.len() > 2 { fail odoo_inspect.util.err("unexpected argument '${positionals[2]}' for 'views'") }
-        .Views { target_model: positionals[1].clone(), scope_mod, only_local }
+        .Views { target_model: positionals[1].clone(), scope_mod, only_local, summary }
     } else if sub == "verify" {
         if positionals.len() < 2 { fail odoo_inspect.util.err("missing required argument '<MODULE>' for 'verify'") }
         if positionals.len() > 2 { fail odoo_inspect.util.err("unexpected argument '${positionals[2]}' for 'verify'") }
@@ -382,13 +411,15 @@ priv fn parse_cli(args: Vec<str>) -> Cli fails { odoo_inspect.util.AppError } {
         .Actions { target_model: positionals[1].clone(), scope_mod, only_local }
     } else if sub == "owl" {
         if positionals.len() > 1 { fail odoo_inspect.util.err("unexpected argument '${positionals[1]}' for 'owl'") }
-        .Owl { scope_mod, bundle, symbol, only_local, all: all_flag }
+        let sections = validate_named_sections(raw_sections, ["assets", "components", "registries", "patches", "templates"], "owl")?
+        .Owl { scope_mod, bundle, symbol, only_local, all: all_flag, sections, summary }
     } else if sub == "routes" {
         if positionals.len() > 1 { fail odoo_inspect.util.err("unexpected argument '${positionals[1]}' for 'routes'") }
-        .Routes { scope_mod, path_filter, only_local, all: all_flag }
+        .Routes { scope_mod, path_filter, only_local, all: all_flag, summary }
     } else if sub == "automations" {
         if positionals.len() > 1 { fail odoo_inspect.util.err("unexpected argument '${positionals[1]}' for 'automations'") }
-        .Automations { model_filter, scope_mod, only_local, all: all_flag }
+        let sections = validate_named_sections(raw_sections, ["crons", "mail_templates", "base_automations", "wizards"], "automations")?
+        .Automations { model_filter, scope_mod, only_local, all: all_flag, sections, summary }
     } else if sub == "check-compat" {
         if positionals.len() < 2 { fail odoo_inspect.util.err("missing required argument '<MODULE>' for 'check-compat'") }
         if positionals.len() > 2 { fail odoo_inspect.util.err("unexpected argument '${positionals[2]}' for 'check-compat'") }
@@ -396,7 +427,7 @@ priv fn parse_cli(args: Vec<str>) -> Cli fails { odoo_inspect.util.AppError } {
         .CheckCompat { target_mod: positionals[1].clone(), target_series: tgt }
     } else if sub == "config" {
         if positionals.len() > 1 { fail odoo_inspect.util.err("unexpected argument '${positionals[1]}' for 'config'") }
-        .Config { scope_mod, key_filter, only_local, all: all_flag }
+        .Config { scope_mod, key_filter, only_local, all: all_flag, summary }
     } else if sub == "init-odools" {
         if positionals.len() > 1 { fail odoo_inspect.util.err("unexpected argument '${positionals[1]}' for 'init-odools'") }
         .InitOdools
@@ -431,12 +462,14 @@ priv fn run_cli(cli: Cli) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, 
         odoo_src: cli.odoo_src.clone(),
     })?
 
+    let ws_root = ws.root.clone()
     match cli.command {
         .Env => {
             let r = odoo_inspect.env_cmd.build_env_report(ws)
             let out = match cli.format {
                 .Json => odoo_inspect.env_cmd.render_env_json(r, true),
                 .JsonCompact => odoo_inspect.env_cmd.render_env_json(r, false),
+                .Llm => odoo_inspect.json.compact_for_llm(odoo_inspect.env_cmd.render_env_json(r, false), ws_root),
                 .Text => odoo_inspect.env_cmd.render_env_text(r),
                 .Sarif => "",
             }
@@ -448,6 +481,7 @@ priv fn run_cli(cli: Cli) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, 
             let out = match cli.format {
                 .Json => odoo_inspect.graph.render_deps_json(r, odoo_inspect.graph.DepsJsonOptions { with_universe, pretty: true }),
                 .JsonCompact => odoo_inspect.graph.render_deps_json(r, odoo_inspect.graph.DepsJsonOptions { with_universe, pretty: false }),
+                .Llm => odoo_inspect.json.compact_for_llm(odoo_inspect.graph.render_deps_json(r, odoo_inspect.graph.DepsJsonOptions { with_universe, pretty: false }), ws_root),
                 .Text => odoo_inspect.graph.render_deps_text(r),
                 .Sarif => "",
             }
@@ -467,7 +501,8 @@ priv fn run_cli(cli: Cli) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, 
             let out = match cli.format {
                 .Json => odoo_inspect.model_cmd.render_model_json(r, true),
                 .JsonCompact => odoo_inspect.model_cmd.render_model_json(r, false),
-                .Text => odoo_inspect.model_cmd.render_model_text(r),
+                .Llm => odoo_inspect.json.compact_for_llm(odoo_inspect.model_cmd.render_model_json(r, false), ws_root),
+                .Text => odoo_inspect.model_cmd.render_model_text(r, ws_root),
                 .Sarif => "",
             }
             write_line(out); 0
@@ -479,19 +514,21 @@ priv fn run_cli(cli: Cli) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, 
             let out = match cli.format {
                 .Json => odoo_inspect.xml_index.render_xml_json(r, true),
                 .JsonCompact => odoo_inspect.xml_index.render_xml_json(r, false),
-                .Text => odoo_inspect.xml_index.render_xml_text(r),
+                .Llm => odoo_inspect.json.compact_for_llm(odoo_inspect.xml_index.render_xml_json(r, false), ws_root),
+                .Text => odoo_inspect.xml_index.render_xml_text(r, ws_root),
                 .Sarif => "",
             }
             write_line(out)
             if found { 0 } else { 1 }
         },
-        .Views { target_model, scope_mod, only_local } => {
+        .Views { target_model, scope_mod, only_local, summary } => {
             let g = odoo_inspect.graph.build_graph_with_jobs(ws, jobs)
             let r = odoo_inspect.xml_index.inspect_model_views(g, target_model, scope_mod, only_local)?
             let out = match cli.format {
-                .Json => odoo_inspect.xml_index.render_views_json(r, true),
-                .JsonCompact => odoo_inspect.xml_index.render_views_json(r, false),
-                .Text => odoo_inspect.xml_index.render_views_text(r),
+                .Json => { odoo_inspect.xml_index.apply_views_summary(mut r, summary); odoo_inspect.xml_index.render_views_json(r, true) },
+                .JsonCompact => { odoo_inspect.xml_index.apply_views_summary(mut r, summary); odoo_inspect.xml_index.render_views_json(r, false) },
+                .Llm => { odoo_inspect.xml_index.apply_views_summary(mut r, summary); odoo_inspect.json.compact_for_llm(odoo_inspect.xml_index.render_views_json(r, false), ws_root) },
+                .Text => odoo_inspect.xml_index.render_views_text(r, ws_root, summary),
                 .Sarif => "",
             }
             write_line(out); 0
@@ -503,7 +540,8 @@ priv fn run_cli(cli: Cli) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, 
             let out = match cli.format {
                 .Json => odoo_inspect.verify_cmd.render_verify_json(r, true),
                 .JsonCompact => odoo_inspect.verify_cmd.render_verify_json(r, false),
-                .Text => odoo_inspect.verify_cmd.render_verify_text(r),
+                .Llm => odoo_inspect.json.compact_for_llm(odoo_inspect.verify_cmd.render_verify_json(r, false), ws_root),
+                .Text => odoo_inspect.verify_cmd.render_verify_text(r, ws_root),
                 .Sarif => odoo_inspect.verify_cmd.render_verify_sarif(r),
             }
             write_line(out)
@@ -516,7 +554,8 @@ priv fn run_cli(cli: Cli) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, 
             let out = match cli.format {
                 .Json => odoo_inspect.xml_index.render_verify_refs_json(r, true),
                 .JsonCompact => odoo_inspect.xml_index.render_verify_refs_json(r, false),
-                .Text => odoo_inspect.xml_index.render_verify_refs_text(r),
+                .Llm => odoo_inspect.json.compact_for_llm(odoo_inspect.xml_index.render_verify_refs_json(r, false), ws_root),
+                .Text => odoo_inspect.xml_index.render_verify_refs_text(r, ws_root),
                 .Sarif => odoo_inspect.verify_cmd.render_verify_refs_sarif(r),
             }
             write_line(out)
@@ -529,7 +568,8 @@ priv fn run_cli(cli: Cli) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, 
             let out = match cli.format {
                 .Json => odoo_inspect.verify_views_cmd.render_verify_views_json(r, true),
                 .JsonCompact => odoo_inspect.verify_views_cmd.render_verify_views_json(r, false),
-                .Text => odoo_inspect.verify_views_cmd.render_verify_views_text(r),
+                .Llm => odoo_inspect.json.compact_for_llm(odoo_inspect.verify_views_cmd.render_verify_views_json(r, false), ws_root),
+                .Text => odoo_inspect.verify_views_cmd.render_verify_views_text(r, ws_root),
                 .Sarif => odoo_inspect.verify_cmd.render_verify_views_sarif(r),
             }
             write_line(out)
@@ -541,7 +581,8 @@ priv fn run_cli(cli: Cli) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, 
             let out = match cli.format {
                 .Json => odoo_inspect.symbol_cmd.render_field_json(r, true),
                 .JsonCompact => odoo_inspect.symbol_cmd.render_field_json(r, false),
-                .Text => odoo_inspect.symbol_cmd.render_field_text(r),
+                .Llm => odoo_inspect.json.compact_for_llm(odoo_inspect.symbol_cmd.render_field_json(r, false), ws_root),
+                .Text => odoo_inspect.symbol_cmd.render_field_text(r, ws_root),
                 .Sarif => "",
             }
             write_line(out); 0
@@ -552,7 +593,8 @@ priv fn run_cli(cli: Cli) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, 
             let out = match cli.format {
                 .Json => odoo_inspect.symbol_cmd.render_method_json(r, true),
                 .JsonCompact => odoo_inspect.symbol_cmd.render_method_json(r, false),
-                .Text => odoo_inspect.symbol_cmd.render_method_text(r),
+                .Llm => odoo_inspect.json.compact_for_llm(odoo_inspect.symbol_cmd.render_method_json(r, false), ws_root),
+                .Text => odoo_inspect.symbol_cmd.render_method_text(r, ws_root),
                 .Sarif => "",
             }
             write_line(out); 0
@@ -563,7 +605,8 @@ priv fn run_cli(cli: Cli) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, 
             let out = match cli.format {
                 .Json => odoo_inspect.security_cmd.render_security_json(r, true),
                 .JsonCompact => odoo_inspect.security_cmd.render_security_json(r, false),
-                .Text => odoo_inspect.security_cmd.render_security_text(r),
+                .Llm => odoo_inspect.json.compact_for_llm(odoo_inspect.security_cmd.render_security_json(r, false), ws_root),
+                .Text => odoo_inspect.security_cmd.render_security_text(r, ws_root),
                 .Sarif => "",
             }
             write_line(out); 0
@@ -574,12 +617,13 @@ priv fn run_cli(cli: Cli) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, 
             let out = match cli.format {
                 .Json => odoo_inspect.actions_cmd.render_actions_json(r, true),
                 .JsonCompact => odoo_inspect.actions_cmd.render_actions_json(r, false),
-                .Text => odoo_inspect.actions_cmd.render_actions_text(r),
+                .Llm => odoo_inspect.json.compact_for_llm(odoo_inspect.actions_cmd.render_actions_json(r, false), ws_root),
+                .Text => odoo_inspect.actions_cmd.render_actions_text(r, ws_root),
                 .Sarif => "",
             }
             write_line(out); 0
         },
-        .Owl { scope_mod, bundle, symbol, only_local, all } => {
+        .Owl { scope_mod, bundle, symbol, only_local, all, sections, summary } => {
             let g = odoo_inspect.graph.build_graph_with_jobs(ws, jobs)
             let eff = resolve_inv_local(g, scope_mod, only_local, all)
             let q = odoo_inspect.owl_cmd.OwlQuery {
@@ -589,15 +633,17 @@ priv fn run_cli(cli: Cli) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, 
                 only_local: eff,
             }
             let r = odoo_inspect.owl_cmd.inspect_owl(g, q)?
+            odoo_inspect.owl_cmd.apply_owl_filter(mut r, sections, summary)
             let out = match cli.format {
                 .Json => odoo_inspect.owl_cmd.render_owl_json(r, true),
                 .JsonCompact => odoo_inspect.owl_cmd.render_owl_json(r, false),
-                .Text => odoo_inspect.owl_cmd.render_owl_text(r),
+                .Llm => odoo_inspect.json.compact_for_llm(odoo_inspect.owl_cmd.render_owl_json(r, false), ws_root),
+                .Text => odoo_inspect.owl_cmd.render_owl_text(r, ws_root),
                 .Sarif => "",
             }
             write_line(out); 0
         },
-        .Routes { scope_mod, path_filter, only_local, all } => {
+        .Routes { scope_mod, path_filter, only_local, all, summary } => {
             let g = odoo_inspect.graph.build_graph_with_jobs(ws, jobs)
             let eff = resolve_inv_local(g, scope_mod, only_local, all)
             let q = odoo_inspect.routes_cmd.RoutesQuery {
@@ -606,15 +652,17 @@ priv fn run_cli(cli: Cli) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, 
                 only_local: eff,
             }
             let r = odoo_inspect.routes_cmd.inspect_routes(g, q)?
+            odoo_inspect.routes_cmd.apply_routes_filter(mut r, summary)
             let out = match cli.format {
                 .Json => odoo_inspect.routes_cmd.render_routes_json(r, true),
                 .JsonCompact => odoo_inspect.routes_cmd.render_routes_json(r, false),
-                .Text => odoo_inspect.routes_cmd.render_routes_text(r),
+                .Llm => odoo_inspect.json.compact_for_llm(odoo_inspect.routes_cmd.render_routes_json(r, false), ws_root),
+                .Text => odoo_inspect.routes_cmd.render_routes_text(r, ws_root),
                 .Sarif => "",
             }
             write_line(out); 0
         },
-        .Automations { model_filter, scope_mod, only_local, all } => {
+        .Automations { model_filter, scope_mod, only_local, all, sections, summary } => {
             let g = odoo_inspect.graph.build_graph_with_jobs(ws, jobs)
             let eff = resolve_inv_local(g, scope_mod, only_local, all)
             let q = odoo_inspect.automations_cmd.AutomationsQuery {
@@ -623,10 +671,12 @@ priv fn run_cli(cli: Cli) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, 
                 only_local: eff,
             }
             let r = odoo_inspect.automations_cmd.inspect_automations(g, q)?
+            odoo_inspect.automations_cmd.apply_automations_filter(mut r, sections, summary)
             let out = match cli.format {
                 .Json => odoo_inspect.automations_cmd.render_automations_json(r, true),
                 .JsonCompact => odoo_inspect.automations_cmd.render_automations_json(r, false),
-                .Text => odoo_inspect.automations_cmd.render_automations_text(r),
+                .Llm => odoo_inspect.json.compact_for_llm(odoo_inspect.automations_cmd.render_automations_json(r, false), ws_root),
+                .Text => odoo_inspect.automations_cmd.render_automations_text(r, ws_root),
                 .Sarif => "",
             }
             write_line(out); 0
@@ -638,13 +688,14 @@ priv fn run_cli(cli: Cli) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, 
             let out = match cli.format {
                 .Json => odoo_inspect.compat_cmd.render_compat_json(r, true),
                 .JsonCompact => odoo_inspect.compat_cmd.render_compat_json(r, false),
-                .Text => odoo_inspect.compat_cmd.render_compat_text(r),
+                .Llm => odoo_inspect.json.compact_for_llm(odoo_inspect.compat_cmd.render_compat_json(r, false), ws_root),
+                .Text => odoo_inspect.compat_cmd.render_compat_text(r, ws_root),
                 .Sarif => odoo_inspect.verify_cmd.render_compat_sarif(r),
             }
             write_line(out)
             if ok { 0 } else { 1 }
         },
-        .Config { scope_mod, key_filter, only_local, all } => {
+        .Config { scope_mod, key_filter, only_local, all, summary } => {
             let g = odoo_inspect.graph.build_graph_with_jobs(ws, jobs)
             let eff = resolve_inv_local(g, scope_mod, only_local, all)
             let q = odoo_inspect.config_cmd.ConfigQuery {
@@ -653,10 +704,12 @@ priv fn run_cli(cli: Cli) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, 
                 only_local: eff,
             }
             let r = odoo_inspect.config_cmd.inspect_config(g, q)?
+            odoo_inspect.config_cmd.apply_config_filter(mut r, summary)
             let out = match cli.format {
                 .Json => odoo_inspect.config_cmd.render_config_json(r, true),
                 .JsonCompact => odoo_inspect.config_cmd.render_config_json(r, false),
-                .Text => odoo_inspect.config_cmd.render_config_text(r),
+                .Llm => odoo_inspect.json.compact_for_llm(odoo_inspect.config_cmd.render_config_json(r, false), ws_root),
+                .Text => odoo_inspect.config_cmd.render_config_text(r, ws_root),
                 .Sarif => "",
             }
             write_line(out); 0

@@ -359,3 +359,28 @@ pub fn eff_workers(jobs: u64, n: u64) -> u64 {
     if jobs <= 1 || n <= 1 { return 1 }
     if jobs < n { jobs } else { n }
 }
+
+pub fn display_path(path: str, root: str) -> str {
+    if root.is_empty() { return path.clone() }
+    let r = std.path.normalize(root)
+    if r.is_empty() || r == "/" { return path.clone() }
+    if path == r { return "." }
+    let pref = "$r/"
+    if path.starts_with(pref) {
+        return path[pref.len()..path.len()].clone()
+    }
+    path.clone()
+}
+
+pub fn sibling_xml_short(js_path: str, xml_path: str, root: str) -> str {
+    let stems: Vec<str> = [".js", ".ts", ".mjs"]
+    for ext in stems {
+        if js_path.ends_with(ext) {
+            let base = js_path[0..js_path.len() - ext.len()].clone()
+            if xml_path == "$base.xml" {
+                return ".xml"
+            }
+        }
+    }
+    display_path(xml_path, root)
+}

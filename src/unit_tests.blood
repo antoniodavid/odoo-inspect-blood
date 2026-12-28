@@ -263,3 +263,42 @@ test "v0.7.0: version-aware Odoo 20 config getters, _update_xmlids, model mixins
         assert rr.routes[0].routes[0] == "/demo-api/v1/ping"
     }
 }
+
+test "compact_for_llm strips root prefix, redundant file/manifest_path, and default false flags" {
+    let raw = "{\"only_local\":true,\"truncated\":false,\"components\":[{\"module\":\"agent\",\"is_local\":true,\"name\":\"Chat\",\"path\":\"/ws/agent/static/src/chat.js\",\"file\":\"static/src/chat.js\",\"template_path\":\"/ws/agent/static/src/chat.xml\",\"selection_add\":false,\"line\":10}],\"asset_entries\":[{\"module\":\"agent\",\"is_local\":true,\"bundle\":\"web.assets_backend\",\"manifest_path\":\"/ws/agent/__manifest__.py\",\"spec\":\"agent/a.js\"}]}"
+    let out = odoo_inspect.json.compact_for_llm(raw, "/ws")
+    assert out.contains("\"root\":\"/ws\"")
+    assert out.contains("\"path\":\"agent/static/src/chat.js\"")
+    assert out.contains("\"template_path\":\".xml\"")
+    assert !out.contains("\"file\":")
+    assert !out.contains("\"manifest_path\":")
+    assert !out.contains("\"selection_add\":")
+    assert !out.contains("\"truncated\":")
+    assert !out.contains("\"is_local\":")
+    assert out.len() < raw.len()
+}
+
+test "field QWeb filter excludes unrelated modules outside model dependency subgraph" {
+    provide { std.sys.MemFs, std.tasks.Tasks.Deterministic } {
+        std.sys.Fs.make_dir_all("/wsq/base")?
+        std.sys.Fs.make_dir_all("/wsq/my_app/models")?
+        std.sys.Fs.make_dir_all("/wsq/my_app/views")?
+        std.sys.Fs.make_dir_all("/wsq/unrelated/views")?
+        std.sys.write_text("/wsq/base/__manifest__.py", "{'name': 'Base', 'depends': []}\n")?
+        std.sys.write_text("/wsq/my_app/__manifest__.py", "{'name': 'App', 'depends': ['base'], 'data': ['views/t.xml']}\n")?
+        std.sys.write_text("/wsq/my_app/models/m.py", "from odoo import fields, models\nclass MyItem(models.Model):\n    _name = 'my.item'\n    state = fields.Selection([('a', 'A')])\n")?
+        std.sys.write_text("/wsq/my_app/views/t.xml", "<odoo><template id=\"my_tpl\"><t t-out=\"doc.state\"/></template></odoo>\n")?
+        std.sys.write_text("/wsq/unrelated/__manifest__.py", "{'name': 'Other', 'depends': ['base'], 'data': ['views/u.xml']}\n")?
+        std.sys.write_text("/wsq/unrelated/views/u.xml", "<odoo><template id=\"other_tpl\"><t t-out=\"o.state\"/></template></odoo>\n")?
+        let ws = odoo_inspect.workspace.resolve_workspace(odoo_inspect.workspace.WorkspaceOptions {
+            root: "/wsq",
+            config: .None,
+            addons_path: ["/wsq"],
+            odoo_src: .None,
+        })?
+        let g = odoo_inspect.graph.build_graph_with_jobs(ws, 2)
+        let fr = odoo_inspect.symbol_cmd.inspect_field(g, "my.item.state", .None, false)?
+        assert fr.view_usages.len() == 1
+        assert fr.view_usages[0].mod_name == "my_app"
+    }
+}

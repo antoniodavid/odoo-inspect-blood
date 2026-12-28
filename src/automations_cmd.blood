@@ -55,11 +55,20 @@ pub struct WizardInfo {
     pub line: u64
 }
 
+@derive(Copy)
+pub struct AutomationsSummary {
+    pub crons_count: u64
+    pub mail_templates_count: u64
+    pub base_automations_count: u64
+    pub wizards_count: u64
+}
+
 pub struct AutomationsReport {
     pub model_filter: Option<str>
     pub scope_module: Option<str>
     pub only_local: bool
     pub modules_scanned: u64
+    pub summary: Option<AutomationsSummary>
     pub crons: Vec<CronInfo>
     pub mail_templates: Vec<MailTemplateInfo>
     pub base_automations: Vec<BaseAutomationInfo>
@@ -366,11 +375,33 @@ pub fn inspect_automations(g: odoo_inspect.graph.ModuleGraph, query: Automations
         scope_module: query.scope_module.clone(),
         only_local: query.only_local,
         modules_scanned: module_names.len(),
+        summary: .None,
         crons,
         mail_templates,
         base_automations,
         wizards,
     }
+}
+
+pub fn apply_automations_filter(mut r: AutomationsReport, sections: Vec<str>, summary: bool) {
+    if summary {
+        r.summary = .Some(AutomationsSummary {
+            crons_count: r.crons.len(),
+            mail_templates_count: r.mail_templates.len(),
+            base_automations_count: r.base_automations.len(),
+            wizards_count: r.wizards.len(),
+        })
+        r.crons.clear()
+        r.mail_templates.clear()
+        r.base_automations.clear()
+        r.wizards.clear()
+        return
+    }
+    if sections.is_empty() { return }
+    if !sections.contains("crons") { r.crons.clear() }
+    if !sections.contains("mail_templates") { r.mail_templates.clear() }
+    if !sections.contains("base_automations") { r.base_automations.clear() }
+    if !sections.contains("wizards") { r.wizards.clear() }
 }
 
 pub fn render_automations_json(r: AutomationsReport, pretty: bool) -> str {
@@ -380,6 +411,15 @@ pub fn render_automations_json(r: AutomationsReport, pretty: bool) -> str {
     w.field_opt_str("scope_module", r.scope_module)
     w.field_bool("only_local", r.only_local)
     w.field_u64("modules_scanned", r.modules_scanned)
+    if r.summary is .Some(sm) {
+        w.key("summary")
+        w.begin_object()
+        w.field_u64("crons_count", sm.crons_count)
+        w.field_u64("mail_templates_count", sm.mail_templates_count)
+        w.field_u64("base_automations_count", sm.base_automations_count)
+        w.field_u64("wizards_count", sm.wizards_count)
+        w.end_object()
+    }
     if !r.crons.is_empty() {
         w.key("crons")
         w.begin_array()
@@ -463,46 +503,55 @@ pub fn render_automations_json(r: AutomationsReport, pretty: bool) -> str {
     w.finish()
 }
 
-pub fn render_automations_text(r: AutomationsReport) -> str {
+pub fn render_automations_text(r: AutomationsReport, root: str) -> str {
     let lines: Vec<str> = []
     let lnote = if r.only_local { " [only-local; pass --all for full workspace]" } else { "" }
     let mnote = match r.model_filter { .Some(m) => " for $m", .None => "" }
+    if r.summary is .Some(sm) {
+        lines.push("Automations$mnote$lnote [summary] | scanned ${r.modules_scanned} modules | ${sm.crons_count} cron | ${sm.mail_templates_count} mail.template | ${sm.base_automations_count} base.automation | ${sm.wizards_count} wizard")
+        return std.text.join(lines, "\n")
+    }
     lines.push("Automations$mnote$lnote | scanned ${r.modules_scanned} modules | ${r.crons.len()} cron | ${r.mail_templates.len()} mail.template | ${r.base_automations.len()} base.automation | ${r.wizards.len()} wizard")
+    if !root.is_empty() { lines.push("root: $root") }
 
     if !r.crons.is_empty() {
         lines.push("\nCrons (ir.cron):")
         for c in r.crons {
-            let tag = if c.is_local { " [local]" } else { "" }
+            let tag = if c.is_local && !r.only_local { " [local]" } else { "" }
             let act = if c.active { "active" } else { "inactive" }
             let inum = c.interval_number ?? 1
             let itype = c.interval_type ?? "?"
             let mr = c.model_ref ?? "?"
-            lines.push("  - [${c.mod_name}]$tag ${c.xmlid} [$act] every=$inum $itype model=$mr (${c.path}:${c.line})")
+            let sp = odoo_inspect.util.display_path(c.path, root)
+            lines.push("  - [${c.mod_name}]$tag ${c.xmlid} [$act] every=$inum $itype model=$mr ($sp:${c.line})")
         }
     }
     if !r.mail_templates.is_empty() {
         lines.push("\nMail templates (mail.template):")
         for mt in r.mail_templates {
-            let tag = if mt.is_local { " [local]" } else { "" }
+            let tag = if mt.is_local && !r.only_local { " [local]" } else { "" }
             let mr = mt.model_ref ?? "?"
             let subj = odoo_inspect.json.escape_debug_str(mt.subject ?? "")
-            lines.push("  - [${mt.mod_name}]$tag ${mt.xmlid} model=$mr subject=$subj (${mt.path}:${mt.line})")
+            let sp = odoo_inspect.util.display_path(mt.path, root)
+            lines.push("  - [${mt.mod_name}]$tag ${mt.xmlid} model=$mr subject=$subj ($sp:${mt.line})")
         }
     }
     if !r.base_automations.is_empty() {
         lines.push("\nBase automations (base.automation):")
         for ba in r.base_automations {
-            let tag = if ba.is_local { " [local]" } else { "" }
+            let tag = if ba.is_local && !r.only_local { " [local]" } else { "" }
             let tr = ba.trigger ?? "?"
             let mr = ba.model_ref ?? "?"
-            lines.push("  - [${ba.mod_name}]$tag ${ba.xmlid} trigger=$tr model=$mr (${ba.path}:${ba.line})")
+            let sp = odoo_inspect.util.display_path(ba.path, root)
+            lines.push("  - [${ba.mod_name}]$tag ${ba.xmlid} trigger=$tr model=$mr ($sp:${ba.line})")
         }
     }
     if !r.wizards.is_empty() {
         lines.push("\nWizards (TransientModel):")
         for wz in r.wizards {
-            let tag = if wz.is_local { " [local]" } else { "" }
-            lines.push("  - [${wz.mod_name}]$tag ${wz.model} (${wz.class_name}) -> [${std.text.join(wz.related_models, ", ")}] (${wz.path}:${wz.line})")
+            let tag = if wz.is_local && !r.only_local { " [local]" } else { "" }
+            let sp = odoo_inspect.util.display_path(wz.path, root)
+            lines.push("  - [${wz.mod_name}]$tag ${wz.model} (${wz.class_name}) -> [${std.text.join(wz.related_models, ", ")}] ($sp:${wz.line})")
         }
     }
     std.text.join(lines, "\n")
