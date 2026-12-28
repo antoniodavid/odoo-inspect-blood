@@ -4,4 +4,5 @@
 /*.out
 .blood/
 .blood-cache/
+.codegraph/
 __pycache__/
