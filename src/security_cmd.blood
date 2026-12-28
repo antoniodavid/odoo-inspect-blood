@@ -34,20 +34,6 @@ pub struct SecurityReport {
     pub field_groups: Vec<FieldGroupInfo>
 }
 
-priv fn parse_bool_field(doc: odoo_inspect.xml_dom.XmlDoc, id: u64) -> Option<bool> {
-    let raw: str = match odoo_inspect.xml_dom.attr(doc, id, "eval") {
-        .Some(ev) => ev,
-        .None => match odoo_inspect.xml_dom.node_text(doc, id) {
-            .Some(t) => t,
-            .None => return .None,
-        },
-    }
-    let low = odoo_inspect.util.to_ascii_lower(raw.trim())
-    if low == "true" || low == "1" { .Some(true) }
-    else if low == "false" || low == "0" { .Some(false) }
-    else { .None }
-}
-
 priv fn extract_eval_refs(eval: str) -> Vec<str> {
     let out: Vec<str> = []
     let pos: u64 = 0
@@ -127,15 +113,15 @@ priv fn parse_ir_rule(
                 for g in move extract_eval_refs(ev) { groups.push(move g) }
             }
         } else if fnm == "global" {
-            explicit_global = parse_bool_field(doc, cid)
+            explicit_global = odoo_inspect.xml_dom.parse_bool_field(doc, cid)
         } else if fnm == "perm_read" {
-            if parse_bool_field(doc, cid) is .Some(b) { perm_read = b }
+            if odoo_inspect.xml_dom.parse_bool_field(doc, cid) is .Some(b) { perm_read = b }
         } else if fnm == "perm_write" {
-            if parse_bool_field(doc, cid) is .Some(b) { perm_write = b }
+            if odoo_inspect.xml_dom.parse_bool_field(doc, cid) is .Some(b) { perm_write = b }
         } else if fnm == "perm_create" {
-            if parse_bool_field(doc, cid) is .Some(b) { perm_create = b }
+            if odoo_inspect.xml_dom.parse_bool_field(doc, cid) is .Some(b) { perm_create = b }
         } else if fnm == "perm_unlink" {
-            if parse_bool_field(doc, cid) is .Some(b) { perm_unlink = b }
+            if odoo_inspect.xml_dom.parse_bool_field(doc, cid) is .Some(b) { perm_unlink = b }
         }
     }
 
@@ -172,7 +158,7 @@ pub fn inspect_security(
         scope_module: scope_module.clone(),
         limit: std.u64.MAX,
         include_tests: false,
-        only_local: false,
+        only_local,
     }
     let model_report = odoo_inspect.model_cmd.inspect_model(g, q)?
 
@@ -249,13 +235,7 @@ pub fn inspect_security(
     }
 
     record_rules.sort_by { a, b =>
-        let oa = odoo_inspect.graph.module_order(g, a.mod_name)
-        let ob = odoo_inspect.graph.module_order(g, b.mod_name)
-        if oa < ob { return .Less }
-        if oa > ob { return .Greater }
-        let fc = std.text.cmp(a.file, b.file)
-        if !(fc is .Equal) { return fc }
-        if a.line < b.line { .Less } else if a.line > b.line { .Greater } else { .Equal }
+        odoo_inspect.graph.cmp_loc(g, a.mod_name, a.file, a.line, b.mod_name, b.file, b.line)
     }
 
     SecurityReport {

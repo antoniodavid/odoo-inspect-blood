@@ -112,6 +112,19 @@ pub fn qualify_id(mod_name: str, raw_val: str) -> str {
     if raw_val.contains(".") { raw_val.clone() } else { "$mod_name.$raw_val" }
 }
 
+pub fn resolve_view_model(xmlid: str, model_map: Map<str, str>, parent_map: Map<str, str>) -> Option<str> {
+    let cur = xmlid.clone()
+    let seen: Set<str> = Set.new()
+    while seen.insert(cur.clone()) {
+        if model_map.lookup(cur) is .Some(m) { return .Some(m) }
+        match parent_map.lookup(cur) {
+            .Some(p) => cur = p,
+            .None => return .None,
+        }
+    }
+    .None
+}
+
 pub fn is_dynamic_qweb_ref(raw_val: str) -> bool {
     raw_val.contains("{") || raw_val.contains("(") || raw_val.contains(" ")
         || raw_val.contains("'") || raw_val.contains("\"") || raw_val.contains("+")
@@ -248,8 +261,9 @@ priv fn scan_module_xml(mod_name: str, mod_path: str, data: Vec<str>, demo: Vec<
         let text = match odoo_inspect.util.read_file_lossy(full) { .Some(t) => t, .None => continue }
         let lines = text.lines()
         if lines.is_empty() { continue }
-        let headers: Vec<str> = []
-        for h in odoo_inspect.util.split_byte(lines[0], ',') { headers.push(h.trim()) }
+        let hdr_line = lines[0].clone()
+        if hdr_line.starts_with("\u{FEFF}") { hdr_line = hdr_line[3..hdr_line.len()].clone() }
+        let headers = odoo_inspect.model_cmd.parse_csv_line(hdr_line)
         let id_i = find_col(headers, ["id"])
         let model_i = find_col(headers, ["model_id:id", "model_id/id"])
         let group_i = find_col(headers, ["group_id:id", "group_id/id"])
@@ -1016,7 +1030,7 @@ pub fn verify_refs_with_models(
         }
     }
 
-    let ok = missing_refs.is_empty() && undeclared_dependencies.is_empty()
+    let ok = missing_refs.is_empty() && undeclared_dependencies.is_empty() && target_scan.parse_errors.is_empty()
     VerifyRefsReport {
         mod_name: mod_name.clone(),
         ok,

@@ -1,5 +1,7 @@
 namespace odoo_inspect.util
 
+pub const VERSION: str = "0.7.0-blood"
+
 @derive(std.Eq, std.Show)
 pub struct AppError {
     pub msg: str
@@ -73,20 +75,6 @@ pub fn split_byte(s: str, sep: u8) -> Vec<str> {
     out
 }
 
-pub fn split_ascii_ws(s: str) -> Vec<str> {
-    let out: Vec<str> = []
-    let n = s.len()
-    let i: u64 = 0
-    while i < n {
-        while i < n && is_ascii_ws(s.byte(i)) { i += 1 }
-        if i >= n { break }
-        let start = i
-        while i < n && !is_ascii_ws(s.byte(i)) { i += 1 }
-        out.push(s[start..i].clone())
-    }
-    out
-}
-
 pub fn trim_quotes(s: str) -> str {
     let t = s.trim()
     if t.len() >= 2 {
@@ -114,6 +102,9 @@ pub fn rel_path(path: str, base: str) -> str {
     let pn = std.path.normalize(path)
     let bn = std.path.normalize(base)
     if pn == bn { return "" }
+    if bn == "/" && pn.starts_with("/") {
+        return pn[1..pn.len()].clone()
+    }
     if pn.starts_with(bn) && pn.len() > bn.len() && pn.byte(bn.len()) == '/' {
         return pn[bn.len() + 1..pn.len()].clone()
     }
@@ -200,58 +191,9 @@ pub fn read_file_lossy(path: str) -> Option<str> needs { std.sys.Fs } {
     }
 }
 
-pub fn read_bytes_opt(path: str) -> Option<Vec<u8>> needs { std.sys.Fs } {
-    let res = try std.sys.Fs.read(path)
-    res.ok()
-}
-
 pub fn list_dir_opt(dir: str) -> Option<Vec<std.sys.DirEntry>> needs { std.sys.Fs } {
     let res = try std.sys.Fs.list(dir)
     res.ok()
-}
-
-priv fn walk_rec(dir: str, ext: str, skip_tests: bool, mut out: Vec<str>) needs { std.sys.Fs } {
-    let entries = match list_dir_opt(dir) {
-        .Some(es) => es,
-        .None => return,
-    }
-    for e in entries {
-        if e.name.starts_with(".") || e.name == "__pycache__" || e.name == "node_modules" {
-            continue
-        }
-        let full = std.path.join(dir, e.name)
-        let kind = e.kind
-        let is_d = if kind is .Dir {
-            true
-        } else if kind is .Symlink {
-            is_dir_follow(full)
-        } else {
-            false
-        }
-        if is_d {
-            if skip_tests && e.name == "tests" { continue }
-            walk_rec(full, ext, skip_tests, mut out)
-        } else {
-            let is_f = if kind is .File {
-                true
-            } else if kind is .Symlink {
-                is_file_follow(full)
-            } else {
-                false
-            }
-            if is_f && e.name.ends_with(ext) {
-                if skip_tests && e.name.starts_with("test_") { continue }
-                out.push(full)
-            }
-        }
-    }
-}
-
-pub fn walk_files(root: str, ext: str, skip_tests: bool) -> Vec<str> needs { std.sys.Fs } {
-    let out: Vec<str> = []
-    walk_rec(root, ext, skip_tests, mut out)
-    out.sort()
-    out
 }
 
 priv fn has_dot_ext(name: str, ext: str) -> bool {
@@ -383,4 +325,114 @@ pub fn sibling_xml_short(js_path: str, xml_path: str, root: str) -> str {
         }
     }
     display_path(xml_path, root)
+}
+
+pub fn build_line_table(bytes: [u8]) -> Vec<u64> {
+    let lines: Vec<u64> = [0]
+    for i in 0..bytes.len() {
+        if bytes[i] == '\n' {
+            lines.push(i + 1)
+        }
+    }
+    lines
+}
+
+pub fn offset_to_line(lines: Vec<u64>, offset: u64) -> u64 {
+    let lo: u64 = 0
+    let hi: u64 = lines.len()
+    while lo + 1 < hi {
+        let mid = lo + (hi - lo) / 2
+        if lines[mid] <= offset {
+            lo = mid
+        } else {
+            hi = mid
+        }
+    }
+    lo + 1
+}
+
+pub fn truncate_chars(s: str, max_chars: u64) -> str {
+    let single = normalize_ws(s)
+    let count: u64 = 0
+    let cut_byte: u64 = single.len()
+    let byte_pos: u64 = 0
+    for _ in single.chars() {
+        if count == max_chars {
+            cut_byte = byte_pos
+            break
+        }
+        count += 1
+        let d = std.text.decode_char(single, byte_pos)
+        byte_pos += d.len
+    }
+    if cut_byte < single.len() {
+        "${single[0..cut_byte]}..."
+    } else {
+        single
+    }
+}
+
+/// Replaces JS `// ...` and `/* ... */` comments with ASCII spaces while preserving
+/// string literals and exact byte offsets / newline positions.
+pub fn mask_js_comments(src: str) -> str {
+    let n = src.len()
+    let out = std.bytes.Bytes.with_capacity(n)
+    let i: u64 = 0
+    while i < n {
+        let b = src.byte(i)
+        if b == '"' || b == '\'' || b == '`' {
+            let q = b
+            out.push_byte(b)
+            i += 1
+            while i < n {
+                let c = src.byte(i)
+                out.push_byte(c)
+                i += 1
+                if c == '\\' && i < n {
+                    out.push_byte(src.byte(i))
+                    i += 1
+                } else if c == q {
+                    break
+                }
+            }
+            continue
+        }
+        if b == '/' && i + 1 < n {
+            let nx = src.byte(i + 1)
+            if nx == '/' {
+                out.push_byte(' ')
+                out.push_byte(' ')
+                i += 2
+                while i < n && src.byte(i) != '\n' {
+                    out.push_byte(' ')
+                    i += 1
+                }
+                continue
+            }
+            if nx == '*' {
+                out.push_byte(' ')
+                out.push_byte(' ')
+                i += 2
+                while i < n {
+                    let c = src.byte(i)
+                    if c == '*' && i + 1 < n && src.byte(i + 1) == '/' {
+                        out.push_byte(' ')
+                        out.push_byte(' ')
+                        i += 2
+                        break
+                    }
+                    if c == '\n' {
+                        out.push_byte('\n')
+                    } else {
+                        out.push_byte(' ')
+                    }
+                    i += 1
+                }
+                continue
+            }
+        }
+        out.push_byte(b)
+        i += 1
+    }
+    std.text.from_utf8_lossy(out.view_of())
 }

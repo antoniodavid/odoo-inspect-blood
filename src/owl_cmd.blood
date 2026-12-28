@@ -82,15 +82,6 @@ pub struct OwlQuery {
     pub only_local: bool
 }
 
-priv fn line_at(text: str, byte_idx: u64) -> u64 {
-    let lim = if byte_idx < text.len() { byte_idx } else { text.len() }
-    let cnt: u64 = 1
-    for i in 0..lim {
-        if text.byte(i) == '\n' { cnt += 1 }
-    }
-    cnt
-}
-
 priv fn is_js_ident(b: u8) -> bool {
     (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_' || b == '$'
 }
@@ -132,16 +123,39 @@ priv fn extract_static_template(src: str, start: u64, end_bound: u64) -> Option<
     .None
 }
 
+priv fn extract_assigned_template(src: str, cls_name: str, start: u64) -> Option<str> {
+    let needle = "$cls_name.template"
+    let n = src.len()
+    let p = start
+    while p < n {
+        let f = try src.find_from(needle, p)
+        let abs = match f { .Ok(v) => v, .Err(_) => return .None }
+        let prev_ok = abs == 0 || (!is_js_ident(src.byte(abs - 1)) && src.byte(abs - 1) != '.')
+        p = abs + needle.len()
+        if !prev_ok { continue }
+        while p < n && odoo_inspect.util.is_ascii_ws(src.byte(p)) { p += 1 }
+        if p >= n || src.byte(p) != '=' { continue }
+        if p + 1 < n && src.byte(p + 1) == '=' { continue }
+        if read_quoted(src, p + 1) is .Some((nm, _)) {
+            return .Some(nm)
+        }
+    }
+    .None
+}
+
 priv fn parse_js_owl(
     mod_name: str,
     is_local: bool,
     canon: str,
     rel: str,
-    src: str,
+    raw_src: str,
     mut components: Vec<OwlComponentInfo>,
     mut registries: Vec<RegistryEntryInfo>,
     mut patches: Vec<JsPatchInfo>,
 ) {
+    let src = odoo_inspect.util.mask_js_comments(raw_src)
+    let raw_bytes = std.bytes.of_str(src)
+    let line_table = odoo_inspect.util.build_line_table(raw_bytes.view_of())
     let n = src.len()
 
     // 1. Components (`class Foo extends Bar`)
@@ -175,7 +189,10 @@ priv fn parse_js_owl(
 
     for i in 0..spans.len() {
         let end_b = if i + 1 < spans.len() { spans[i + 1].0 } else { n }
-        let tmpl = extract_static_template(src, spans[i].1, end_b)
+        let tmpl: Option<str> = match extract_static_template(src, spans[i].1, end_b) {
+            .Some(t) => .Some(t),
+            .None => extract_assigned_template(src, spans[i].2, spans[i].1),
+        }
         components.push(OwlComponentInfo {
             mod_name: mod_name.clone(),
             is_local,
@@ -185,7 +202,7 @@ priv fn parse_js_owl(
             template_path: .None,
             path: canon.clone(),
             file: rel.clone(),
-            line: line_at(src, spans[i].0),
+            line: odoo_inspect.util.offset_to_line(line_table, spans[i].0),
         })
     }
 
@@ -211,7 +228,7 @@ priv fn parse_js_owl(
                 key,
                 path: canon.clone(),
                 file: rel.clone(),
-                line: line_at(src, abs),
+                line: odoo_inspect.util.offset_to_line(line_table, abs),
             })
         }
     }
@@ -242,7 +259,7 @@ priv fn parse_js_owl(
             target,
             path: canon.clone(),
             file: rel.clone(),
-            line: line_at(src, abs),
+            line: odoo_inspect.util.offset_to_line(line_table, abs),
         })
     }
 }
@@ -444,13 +461,7 @@ pub fn inspect_owl(g: odoo_inspect.graph.ModuleGraph, query: OwlQuery) -> OwlRep
         std.text.cmp(a.spec, b.spec)
     }
     components.sort_by { a, b =>
-        let oa = odoo_inspect.graph.module_order(g, a.mod_name)
-        let ob = odoo_inspect.graph.module_order(g, b.mod_name)
-        if oa < ob { return .Less }
-        if oa > ob { return .Greater }
-        let fc = std.text.cmp(a.file, b.file)
-        if !(fc is .Equal) { return fc }
-        if a.line < b.line { .Less } else if a.line > b.line { .Greater } else { .Equal }
+        odoo_inspect.graph.cmp_loc(g, a.mod_name, a.file, a.line, b.mod_name, b.file, b.line)
     }
     registries.sort_by { a, b =>
         let oa = odoo_inspect.graph.module_order(g, a.mod_name)
@@ -462,22 +473,10 @@ pub fn inspect_owl(g: odoo_inspect.graph.ModuleGraph, query: OwlQuery) -> OwlRep
         std.text.cmp(a.key, b.key)
     }
     patches.sort_by { a, b =>
-        let oa = odoo_inspect.graph.module_order(g, a.mod_name)
-        let ob = odoo_inspect.graph.module_order(g, b.mod_name)
-        if oa < ob { return .Less }
-        if oa > ob { return .Greater }
-        let fc = std.text.cmp(a.file, b.file)
-        if !(fc is .Equal) { return fc }
-        if a.line < b.line { .Less } else if a.line > b.line { .Greater } else { .Equal }
+        odoo_inspect.graph.cmp_loc(g, a.mod_name, a.file, a.line, b.mod_name, b.file, b.line)
     }
     templates.sort_by { a, b =>
-        let oa = odoo_inspect.graph.module_order(g, a.mod_name)
-        let ob = odoo_inspect.graph.module_order(g, b.mod_name)
-        if oa < ob { return .Less }
-        if oa > ob { return .Greater }
-        let fc = std.text.cmp(a.file, b.file)
-        if !(fc is .Equal) { return fc }
-        if a.line < b.line { .Less } else if a.line > b.line { .Greater } else { .Equal }
+        odoo_inspect.graph.cmp_loc(g, a.mod_name, a.file, a.line, b.mod_name, b.file, b.line)
     }
 
     OwlReport {

@@ -111,6 +111,14 @@ priv fn push_refs_sarif(r: odoo_inspect.xml_index.VerifyRefsReport, mut out: Vec
     for f in r.undeclared_dependencies {
         out.push(SarifItem { rule_id: f.kind.clone(), level: "error", message: f.detail.clone(), uri: f.path.clone(), line: f.line })
     }
+    for pe in r.xml_parse_errors {
+        let col = try pe.find(": ")
+        let (uri, msg) = match col {
+            .Ok(cp) => (pe[0..cp].clone(), pe[cp + 2..pe.len()].clone()),
+            .Err(_) => ("", pe.clone()),
+        }
+        out.push(SarifItem { rule_id: "xml_parse_error", level: "error", message: msg, uri, line: 1 })
+    }
 }
 
 priv fn push_views_sarif(r: odoo_inspect.verify_views_cmd.VerifyViewsReport, mut out: Vec<SarifItem>) {
@@ -172,7 +180,7 @@ priv fn build_sarif_document(items: Vec<SarifItem>) -> str {
     w.begin_object()
     w.field_str("informationUri", "https://github.com/antoniodavid/odoo-inspect")
     w.field_str("name", "odoo-inspect")
-    w.field_str("version", "0.7.0-blood")
+    w.field_str("version", odoo_inspect.util.VERSION)
     w.end_object()
     w.end_object()
     w.end_object()

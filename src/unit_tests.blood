@@ -302,3 +302,244 @@ test "field QWeb filter excludes unrelated modules outside model dependency subg
         assert fr.view_usages[0].mod_name == "my_app"
     }
 }
+
+test "workspace: explicit --odoo-src overrides odools.toml and handles # and , in quoted paths" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/ws_t/odoo_toml/odoo")?
+        std.sys.Fs.make_dir_all("/ws_t/odoo_cli/odoo")?
+        std.sys.Fs.make_dir_all("/ws_t/dir,comma")?
+        std.sys.Fs.make_dir_all("/ws_t/dir#hash")?
+        std.sys.Fs.make_dir_all("/ws_t/local")?
+        std.sys.write_text("/ws_t/odoo_toml/odoo/release.py", "version_info = (18, 0, 0, 'final', 0, '')\n")?
+        std.sys.write_text("/ws_t/odoo_cli/odoo/release.py", "version_info = (20, 0, 0, 'final', 0, '')\n")?
+        std.sys.write_text(
+            "/ws_t/odools.toml",
+            "[[config]]\nname = \"default\"\nodoo_path = \"odoo_toml\" # trailing comment\naddons_paths = [\n    \"dir,comma\", # keep comma\n    \"dir#hash\", # keep hash\n]\n",
+        )?
+        let ws = odoo_inspect.workspace.resolve_workspace(odoo_inspect.workspace.WorkspaceOptions {
+            root: "/ws_t/local",
+            config: .None,
+            addons_path: [],
+            odoo_src: .Some("/ws_t/odoo_cli"),
+        })?
+        assert ws.source_kind == "odools_toml"
+        assert ws.odoo_src == .Some("/ws_t/odoo_cli")
+        assert ws.addons_paths.contains("/ws_t/dir,comma")
+        assert ws.addons_paths.contains("/ws_t/dir#hash")
+    }
+}
+
+test "verify-refs fails on malformed XML and emits xml_parse_error in SARIF" {
+    provide { std.sys.MemFs, std.tasks.Tasks.Deterministic } {
+        std.sys.Fs.make_dir_all("/ws_xml/bad_mod/views")?
+        std.sys.write_text("/ws_xml/bad_mod/__manifest__.py", "{'name': 'Bad', 'depends': [], 'data': ['views/broken.xml']}\n")?
+        std.sys.write_text("/ws_xml/bad_mod/views/broken.xml", "<odoo><record id=\"x\" model=\"ir.ui.view\"></odoo>\n")?
+        let ws = odoo_inspect.workspace.resolve_workspace(odoo_inspect.workspace.WorkspaceOptions {
+            root: "/ws_xml",
+            config: .None,
+            addons_path: ["/ws_xml"],
+            odoo_src: .None,
+        })?
+        let g = odoo_inspect.graph.build_graph_with_jobs(ws, 1)
+        let vr = odoo_inspect.xml_index.verify_refs(g, "bad_mod")?
+        assert !vr.ok
+        assert vr.xml_parse_errors.len() == 1
+        let sarif = odoo_inspect.verify_cmd.render_verify_refs_sarif(vr)
+        assert sarif.contains("\"ruleId\": \"xml_parse_error\"")
+    }
+}
+
+test "model_cmd uses manifest.security_files and parses quoted BOM CSV headers" {
+    provide { std.sys.MemFs, std.tasks.Tasks.Deterministic } {
+        std.sys.Fs.make_dir_all("/ws_acl/app/security")?
+        std.sys.Fs.make_dir_all("/ws_acl/app/models")?
+        std.sys.write_text("/ws_acl/app/__manifest__.py", "{'name': 'App', 'depends': [], 'data': ['security/custom_ir.model.access.csv']}\n")?
+        std.sys.write_text("/ws_acl/app/models/m.py", "from odoo import models\nclass Demo(models.Model):\n    _name = 'acl.demo'\n")?
+        std.sys.write_text(
+            "/ws_acl/app/security/custom_ir.model.access.csv",
+            "\u{FEFF}\"id\",\"name\",\"model_id:id\",\"group_id:id\",\"perm_read\",\"perm_write\",\"perm_create\",\"perm_unlink\"\n\"acc_custom\",\"c\",\"model_acl_demo\",\"base.group_user\",1,0,0,0\n",
+        )?
+        std.sys.write_text(
+            "/ws_acl/app/security/ir.model.access.csv",
+            "id,name,model_id:id,group_id:id,perm_read,perm_write,perm_create,perm_unlink\nacc_stale,s,model_acl_demo,base.group_user,1,1,1,1\n",
+        )?
+        let ws = odoo_inspect.workspace.resolve_workspace(odoo_inspect.workspace.WorkspaceOptions {
+            root: "/ws_acl",
+            config: .None,
+            addons_path: ["/ws_acl"],
+            odoo_src: .None,
+        })?
+        let g = odoo_inspect.graph.build_graph_with_jobs(ws, 1)
+        let mr = odoo_inspect.model_cmd.inspect_model(g, odoo_inspect.model_cmd.ModelQuery {
+            model: "acl.demo",
+            scope_module: .Some("app"),
+            limit: 10,
+            include_tests: false,
+            only_local: true,
+        })?
+        assert mr.acl_rows.len() == 1
+        assert mr.acl_rows[0].id == "acc_custom"
+        assert mr.acl_rows[0].file == "security/custom_ir.model.access.csv"
+    }
+}
+
+test "py_ast separates f-strings: rejected by config_cmd, resolved by routes_cmd" {
+    provide { std.sys.MemFs, std.tasks.Tasks.Deterministic } {
+        std.sys.Fs.make_dir_all("/ws_fstr/m/models")?
+        std.sys.Fs.make_dir_all("/ws_fstr/m/controllers")?
+        std.sys.write_text("/ws_fstr/m/__manifest__.py", "{'name': 'M', 'depends': []}\n")?
+        std.sys.write_text(
+            "/ws_fstr/m/models/cfg.py",
+            "from odoo import models\nclass C(models.Model):\n    _name = 'c.m'\n    def run(self, pfx):\n        icp = self.env['ir.config_parameter']\n        icp.get_param(f'{pfx}.dynamic')\n        icp.get_param('m.static')\n        icp.get_param(f'm.plain')\n",
+        )?
+        std.sys.write_text(
+            "/ws_fstr/m/controllers/main.py",
+            "from odoo import http\nPREFIX = '/api/v2'\nclass Ctrl(http.Controller):\n    @http.route(f'{PREFIX}/health')\n    def health(self):\n        return 'ok'\n",
+        )?
+        let ws = odoo_inspect.workspace.resolve_workspace(odoo_inspect.workspace.WorkspaceOptions {
+            root: "/ws_fstr",
+            config: .None,
+            addons_path: ["/ws_fstr"],
+            odoo_src: .None,
+        })?
+        let g = odoo_inspect.graph.build_graph_with_jobs(ws, 1)
+        let cfg = odoo_inspect.config_cmd.inspect_config(g, odoo_inspect.config_cmd.ConfigQuery {
+            scope_module: .Some("m"),
+            key_filter: .None,
+            only_local: true,
+        })?
+        assert cfg.keys.len() == 2
+        assert cfg.keys.contains("m.static")
+        assert cfg.keys.contains("m.plain")
+        let rr = odoo_inspect.routes_cmd.inspect_routes(g, odoo_inspect.routes_cmd.RoutesQuery {
+            scope_module: .Some("m"),
+            path_prefix: .None,
+            only_local: true,
+        })?
+        assert rr.routes.len() == 1
+        assert rr.routes[0].routes[0] == "/api/v2/health"
+    }
+}
+
+test "compact_for_llm decodes UTF-16 surrogate pairs and keeps used_root accurate" {
+    let raw = "{\"components\":[{\"path\":\"/ext/mod/a.js\",\"template_path\":\"/ext/mod/a.xml\",\"note\":\"hi \\uD83D\\uDE00\"}]}"
+    let out = odoo_inspect.json.compact_for_llm(raw, "/ws")
+    assert out.contains("hi \u{1F600}")
+    assert out.contains("\"template_path\":\".xml\"")
+    assert !out.contains("\"root\":")
+}
+
+test "owl_cmd ignores JS comments and detects ClassName.template assignments" {
+    provide { std.sys.MemFs, std.tasks.Tasks.Deterministic } {
+        std.sys.Fs.make_dir_all("/ws_owl/mod/static/src")?
+        std.sys.write_text("/ws_owl/mod/__manifest__.py", "{'name': 'Owl', 'depends': []}\n")?
+        std.sys.write_text(
+            "/ws_owl/mod/static/src/comp.js",
+            "// patch(FakeComp, {})\n/* class Ghost extends Component {\n   static template = \"mod.Ghost\";\n} */\nexport class LegacyComp extends Component {}\nLegacyComp.template = \"mod.Legacy\";\npatch(RealComp.prototype, {});\n",
+        )?
+        std.sys.write_text(
+            "/ws_owl/mod/static/src/comp.xml",
+            "<templates><t t-name=\"mod.Legacy\"><div/></t></templates>\n",
+        )?
+        let ws = odoo_inspect.workspace.resolve_workspace(odoo_inspect.workspace.WorkspaceOptions {
+            root: "/ws_owl",
+            config: .None,
+            addons_path: ["/ws_owl"],
+            odoo_src: .None,
+        })?
+        let g = odoo_inspect.graph.build_graph_with_jobs(ws, 1)
+        let rep = odoo_inspect.owl_cmd.inspect_owl(g, odoo_inspect.owl_cmd.OwlQuery {
+            scope_module: .Some("mod"),
+            bundle: .None,
+            symbol: .None,
+            only_local: true,
+        })?
+        assert rep.components.len() == 1
+        assert rep.components[0].name == "LegacyComp"
+        assert rep.components[0].template == .Some("mod.Legacy")
+        assert rep.components[0].template_path.is_some()
+        assert rep.patches.len() == 1
+        assert rep.patches[0].target == "RealComp.prototype"
+    }
+}
+
+test "compat_cmd ignores JS comments and checks ICP receiver for get_param" {
+    provide { std.sys.MemFs, std.tasks.Tasks.Deterministic } {
+        std.sys.Fs.make_dir_all("/ws_cc/m/models")?
+        std.sys.Fs.make_dir_all("/ws_cc/m/static/src")?
+        std.sys.write_text("/ws_cc/m/__manifest__.py", "{'name': 'M', 'version': '20.0.1.0.0', 'depends': []}\n")?
+        std.sys.write_text(
+            "/ws_cc/m/models/a.py",
+            "from odoo import models\nclass A(models.Model):\n    _name = 'm.a'\n    def run(self, other):\n        icp = self.env['ir.config_parameter']\n        x = icp.get_param('m.x')\n        y = other.get_param('not_icp')\n        return x, y\n",
+        )?
+        std.sys.write_text(
+            "/ws_cc/m/models/b.py",
+            "from odoo import models\nclass B(models.Model):\n    _inherit = ['ir.config_parameter', 'mail.thread']\n    def run(self):\n        return self.get_param('m.b')\n",
+        )?
+        std.sys.write_text(
+            "/ws_cc/m/static/src/c.js",
+            "/* useState(0) @web/owl2 */\nexport class Ok extends Component {\n    setup() { const x = 1; // useState(0)\n    }\n}\n",
+        )?
+        let ws = odoo_inspect.workspace.resolve_workspace(odoo_inspect.workspace.WorkspaceOptions {
+            root: "/ws_cc",
+            config: .None,
+            addons_path: ["/ws_cc"],
+            odoo_src: .None,
+        })?
+        let g = odoo_inspect.graph.build_graph_with_jobs(ws, 1)
+        let rep = odoo_inspect.compat_cmd.check_compat(g, "m", "20.0")?
+        assert rep.errors_count == 2
+        assert rep.findings.len() == 2
+        assert rep.findings[0].rule == "py_config_param_removed"
+        assert rep.findings[1].rule == "py_config_param_removed"
+    }
+}
+
+test "verify_views validates @id, hasclass, bare structural tags, and trailing parent-axis xpaths" {
+    provide { std.sys.MemFs, std.tasks.Tasks.Deterministic } {
+        std.sys.Fs.make_dir_all("/ws_vv/base/models")?
+        std.sys.Fs.make_dir_all("/ws_vv/base/views")?
+        std.sys.Fs.make_dir_all("/ws_vv/ext_ok/views")?
+        std.sys.Fs.make_dir_all("/ws_vv/ext_bad/views")?
+        std.sys.write_text("/ws_vv/base/__manifest__.py", "{'name': 'Base', 'depends': [], 'data': ['views/base.xml']}\n")?
+        std.sys.write_text(
+            "/ws_vv/base/models/m.py",
+            "from odoo import fields, models\nclass Demo(models.Model):\n    _name = 'vv.demo'\n    name = fields.Char()\n    flag = fields.Boolean()\n    note = fields.Char()\n",
+        )?
+        std.sys.write_text(
+            "/ws_vv/base/views/base.xml",
+            "<odoo><record id=\"v_form\" model=\"ir.ui.view\"><field name=\"name\">f</field><field name=\"model\">vv.demo</field><field name=\"arch\" type=\"xml\"><form><header><button id=\"btn_go\" name=\"do_go\" type=\"object\"/></header><sheet><div class=\"col-6 o_box\"><field name=\"flag\"/></div></sheet></form></field></record><record id=\"v_kanban\" model=\"ir.ui.view\"><field name=\"name\">k</field><field name=\"model\">vv.demo</field><field name=\"arch\" type=\"xml\"><kanban><templates><t t-name=\"kanban-box\"><div class=\"o_kanban_primary_left\"/></t></templates></kanban></field></record></odoo>\n",
+        )?
+        std.sys.write_text("/ws_vv/ext_ok/__manifest__.py", "{'name': 'Ok', 'depends': ['base'], 'data': ['views/ok.xml']}\n")?
+        std.sys.write_text(
+            "/ws_vv/ext_ok/views/ok.xml",
+            "<odoo><record id=\"v_ok\" model=\"ir.ui.view\"><field name=\"name\">ok</field><field name=\"model\">vv.demo</field><field name=\"inherit_id\" ref=\"base.v_form\"/><field name=\"arch\" type=\"xml\"><xpath expr=\"//header\" position=\"inside\"><field name=\"name\"/></xpath><xpath expr=\"//button[@id='btn_go']\" position=\"after\"/><xpath expr=\"//div[hasclass('o_box')]\" position=\"inside\"/><xpath expr=\"//field[@name='flag']/..\" position=\"after\"><field name=\"note\"/></xpath></field></record><record id=\"v_ok_k\" model=\"ir.ui.view\"><field name=\"name\">okk</field><field name=\"model\">vv.demo</field><field name=\"inherit_id\" ref=\"base.v_kanban\"/><field name=\"arch\" type=\"xml\"><xpath expr=\"//kanban\" position=\"attributes\"/><xpath expr=\"//div[hasclass('o_kanban_primary_left')]\" position=\"inside\"/></field></record></odoo>\n",
+        )?
+        std.sys.write_text("/ws_vv/ext_bad/__manifest__.py", "{'name': 'Bad', 'depends': ['base'], 'data': ['views/bad.xml']}\n")?
+        std.sys.write_text(
+            "/ws_vv/ext_bad/views/bad.xml",
+            "<odoo><record id=\"v_bad\" model=\"ir.ui.view\"><field name=\"name\">bad</field><field name=\"model\">vv.demo</field><field name=\"inherit_id\" ref=\"base.v_form\"/><field name=\"arch\" type=\"xml\"><xpath expr=\"//footer\" position=\"inside\"/><xpath expr=\"//button[@id='btn_missing']\" position=\"after\"/><xpath expr=\"//div[hasclass('no_such_cls')]\" position=\"inside\"/><xpath expr=\"//field[@name='ghost_flag']/../..\" position=\"after\"><field name=\"ghost_after\"/></xpath></field></record></odoo>\n",
+        )?
+        let ws = odoo_inspect.workspace.resolve_workspace(odoo_inspect.workspace.WorkspaceOptions {
+            root: "/ws_vv",
+            config: .None,
+            addons_path: ["/ws_vv"],
+            odoo_src: .None,
+        })?
+        let g = odoo_inspect.graph.build_graph_with_jobs(ws, 1)
+
+        let ok_rep = odoo_inspect.verify_views_cmd.verify_views(g, "ext_ok")?
+        assert ok_rep.ok
+        assert ok_rep.xpaths_checked == 6
+        assert ok_rep.xpaths_skipped_complex == 0
+        assert ok_rep.fields_checked == 2
+
+        let bad_rep = odoo_inspect.verify_views_cmd.verify_views(g, "ext_bad")?
+        assert !bad_rep.ok
+        assert bad_rep.xpaths_checked == 4
+        assert bad_rep.xpaths_skipped_complex == 0
+        assert bad_rep.missing_xpath_targets.len() == 4
+        assert bad_rep.missing_fields.len() == 1
+        assert bad_rep.missing_fields[0].target == "ghost_after"
+    }
+}

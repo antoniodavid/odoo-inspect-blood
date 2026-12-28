@@ -151,7 +151,9 @@ priv fn walk_compat_arch_rec(
 priv fn scan_py_compat(src: str, major: u64, canon: str, rel: str, mut findings: Vec<CompatFinding>) {
     let toks = odoo_inspect.py_ast.tokenize_python(src)
     let len = toks.len()
-    let has_icp = src.contains("ir.config_parameter")
+    let has_icp = major >= 20 && src.contains("ir.config_parameter")
+    let icp_vars: Set<str> = if has_icp { odoo_inspect.config_cmd.collect_icp_var_names(toks) } else { Set.new() }
+    let in_icp_model = has_icp && odoo_inspect.config_cmd.file_is_icp_model(toks)
     for i in 0..len {
         if major >= 19 && toks[i].kind is .Ident && toks[i].text == "_sql_constraints"
             && i + 1 < len && toks[i + 1].kind is .Eq
@@ -179,9 +181,10 @@ priv fn scan_py_compat(src: str, major: u64, canon: str, rel: str, mut findings:
                 message: "res.users.groups_id was renamed to group_ids / all_group_ids in Odoo 20",
             })
         }
-        if major >= 20 && has_icp && toks[i].kind is .Ident
+        if has_icp && toks[i].kind is .Ident
             && (toks[i].text == "get_param" || toks[i].text == "set_param")
             && i > 0 && toks[i - 1].kind is .Dot && i + 1 < len && toks[i + 1].kind is .LParen
+            && odoo_inspect.config_cmd.receiver_is_icp(toks, i - 1, icp_vars, in_icp_model)
         {
             findings.push(CompatFinding {
                 rule: "py_config_param_removed",
@@ -363,12 +366,13 @@ pub fn check_compat(
                 let text = match odoo_inspect.util.read_file_lossy(jf) { .Some(t) => t, .None => continue }
                 let rel = odoo_inspect.util.rel_path(jf, m.path)
                 let canon = odoo_inspect.graph.resolve_file_path(g, mod_name, rel)
-                let has_use_props = text.contains("useProps")
-                let has_comp = text.contains("extends Component")
-                let lines = text.lines()
+                let clean = odoo_inspect.util.mask_js_comments(text)
+                let has_use_props = clean.contains("useProps")
+                let has_comp = clean.contains("extends Component")
+                let lines = clean.lines()
                 for idx in 0..lines.len() {
                     let tr = lines[idx].trim()
-                    if tr.starts_with("//") || tr.starts_with("*") { continue }
+                    if tr.is_empty() { continue }
                     if tr.contains("useState(") || tr.contains("@web/owl2") {
                         findings.push(CompatFinding {
                             rule: "owl3_usestate_removed",

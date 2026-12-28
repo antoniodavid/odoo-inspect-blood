@@ -81,60 +81,12 @@ pub struct AutomationsQuery {
     pub only_local: bool
 }
 
-priv fn field_text(doc: odoo_inspect.xml_dom.XmlDoc, id: u64) -> Option<str> {
-    match odoo_inspect.xml_dom.node_text(doc, id) {
-        .Some(t) => {
-            let norm = odoo_inspect.util.normalize_ws(t)
-            if norm.is_empty() { .None } else { .Some(norm) }
-        },
-        .None => .None,
-    }
-}
-
-priv fn parse_bool(doc: odoo_inspect.xml_dom.XmlDoc, id: u64) -> Option<bool> {
-    let raw: str = match odoo_inspect.xml_dom.attr(doc, id, "eval") {
-        .Some(ev) => ev,
-        .None => match odoo_inspect.xml_dom.node_text(doc, id) {
-            .Some(t) => t,
-            .None => return .None,
-        },
-    }
-    let low = odoo_inspect.util.to_ascii_lower(raw.trim())
-    if low == "true" || low == "1" { .Some(true) }
-    else if low == "false" || low == "0" { .Some(false) }
-    else { .None }
-}
-
-priv fn truncate_chars(s: str, max_chars: u64) -> str {
-    let single = odoo_inspect.util.normalize_ws(s)
-    let count: u64 = 0
-    let cut_byte: u64 = single.len()
-    let byte_pos: u64 = 0
-    for _ in single.chars() {
-        if count == max_chars { cut_byte = byte_pos; break }
-        count += 1
-        let d = std.text.decode_char(single, byte_pos)
-        byte_pos += d.len
-    }
-    if cut_byte < single.len() { "${single[0..cut_byte]}..." } else { single }
-}
-
 priv fn matches_model(model_ref: Option<str>, model_filter: Option<str>, suffix: Option<str>) -> bool {
     let mf = match model_filter { .Some(m) => m, .None => return true }
     let r = match model_ref { .Some(s) => s.trim(), .None => return false }
     if r.is_empty() { return false }
     let sfx = suffix ?? ""
     r == mf || r == sfx || r.ends_with(".$sfx")
-}
-
-priv fn cmp_loc(g: odoo_inspect.graph.ModuleGraph, am: str, af: str, al: u64, bm: str, bf: str, bl: u64) -> Ordering {
-    let oa = odoo_inspect.graph.module_order(g, am)
-    let ob = odoo_inspect.graph.module_order(g, bm)
-    if oa < ob { return .Less }
-    if oa > ob { return .Greater }
-    let fc = std.text.cmp(af, bf)
-    if !(fc is .Equal) { return fc }
-    if al < bl { .Less } else if al > bl { .Greater } else { .Equal }
 }
 
 priv struct ModuleAutoScan {
@@ -211,7 +163,7 @@ pub fn inspect_automations(g: odoo_inspect.graph.ModuleGraph, query: Automations
                     for cid in doc.nodes[nid].children {
                         if doc.nodes[cid].tag != "field" { continue }
                         let fnm = odoo_inspect.xml_dom.attr(doc, cid, "name") ?? ""
-                        if fnm == "name" { name = field_text(doc, cid) }
+                        if fnm == "name" { name = odoo_inspect.xml_dom.field_text(doc, cid) }
                         else if fnm == "model_id" {
                             if odoo_inspect.xml_dom.attr(doc, cid, "ref") is .Some(r) {
                                 model_ref = .Some(odoo_inspect.xml_index.qualify_id(mod_name, r.trim()))
@@ -222,12 +174,12 @@ pub fn inspect_automations(g: odoo_inspect.graph.ModuleGraph, query: Automations
                                 .None => odoo_inspect.xml_dom.node_text(doc, cid),
                             }
                             if raw_in is .Some(ri) { interval_number = odoo_inspect.util.parse_i64_opt(ri) }
-                        } else if fnm == "interval_type" { interval_type = field_text(doc, cid) }
+                        } else if fnm == "interval_type" { interval_type = odoo_inspect.xml_dom.field_text(doc, cid) }
                         else if fnm == "active" {
-                            if parse_bool(doc, cid) is .Some(b) { active = b }
+                            if odoo_inspect.xml_dom.parse_bool_field(doc, cid) is .Some(b) { active = b }
                         } else if fnm == "code" {
                             if odoo_inspect.xml_dom.node_text(doc, cid) is .Some(t) {
-                                let sn = truncate_chars(t, 120)
+                                let sn = odoo_inspect.util.truncate_chars(t, 120)
                                 if !sn.is_empty() { code_snippet = .Some(sn) }
                             }
                         }
@@ -249,13 +201,13 @@ pub fn inspect_automations(g: odoo_inspect.graph.ModuleGraph, query: Automations
                     for cid in doc.nodes[nid].children {
                         if doc.nodes[cid].tag != "field" { continue }
                         let fnm = odoo_inspect.xml_dom.attr(doc, cid, "name") ?? ""
-                        if fnm == "name" { name = field_text(doc, cid) }
+                        if fnm == "name" { name = odoo_inspect.xml_dom.field_text(doc, cid) }
                         else if fnm == "model_id" {
                             if odoo_inspect.xml_dom.attr(doc, cid, "ref") is .Some(r) {
                                 model_ref = .Some(odoo_inspect.xml_index.qualify_id(mod_name, r.trim()))
                             }
-                        } else if fnm == "subject" { subject = field_text(doc, cid) }
-                        else if fnm == "email_to" { email_to = field_text(doc, cid) }
+                        } else if fnm == "subject" { subject = odoo_inspect.xml_dom.field_text(doc, cid) }
+                        else if fnm == "email_to" { email_to = odoo_inspect.xml_dom.field_text(doc, cid) }
                     }
                     if matches_model(model_ref, query.model, model_suffix) {
                         if !query.only_local || is_local {
@@ -276,16 +228,16 @@ pub fn inspect_automations(g: odoo_inspect.graph.ModuleGraph, query: Automations
                     for cid in doc.nodes[nid].children {
                         if doc.nodes[cid].tag != "field" { continue }
                         let fnm = odoo_inspect.xml_dom.attr(doc, cid, "name") ?? ""
-                        if fnm == "name" { name = field_text(doc, cid) }
+                        if fnm == "name" { name = odoo_inspect.xml_dom.field_text(doc, cid) }
                         else if fnm == "model_id" {
                             if odoo_inspect.xml_dom.attr(doc, cid, "ref") is .Some(r) {
                                 model_ref = .Some(odoo_inspect.xml_index.qualify_id(mod_name, r.trim()))
                             }
-                        } else if fnm == "trigger" { trigger = field_text(doc, cid) }
-                        else if fnm == "state" { state = field_text(doc, cid) }
-                        else if fnm == "filter_domain" { filter_domain = field_text(doc, cid) }
+                        } else if fnm == "trigger" { trigger = odoo_inspect.xml_dom.field_text(doc, cid) }
+                        else if fnm == "state" { state = odoo_inspect.xml_dom.field_text(doc, cid) }
+                        else if fnm == "filter_domain" { filter_domain = odoo_inspect.xml_dom.field_text(doc, cid) }
                         else if fnm == "active" {
-                            if parse_bool(doc, cid) is .Some(b) { active = b }
+                            if odoo_inspect.xml_dom.parse_bool_field(doc, cid) is .Some(b) { active = b }
                         }
                     }
                     if matches_model(model_ref, query.model, model_suffix) {
@@ -365,10 +317,10 @@ pub fn inspect_automations(g: odoo_inspect.graph.ModuleGraph, query: Automations
         for x in move pm.wizards { wizards.push(move x) }
     }
 
-    crons.sort_by { a, b => cmp_loc(g, a.mod_name, a.file, a.line, b.mod_name, b.file, b.line) }
-    mail_templates.sort_by { a, b => cmp_loc(g, a.mod_name, a.file, a.line, b.mod_name, b.file, b.line) }
-    base_automations.sort_by { a, b => cmp_loc(g, a.mod_name, a.file, a.line, b.mod_name, b.file, b.line) }
-    wizards.sort_by { a, b => cmp_loc(g, a.mod_name, a.file, a.line, b.mod_name, b.file, b.line) }
+    crons.sort_by { a, b => odoo_inspect.graph.cmp_loc(g, a.mod_name, a.file, a.line, b.mod_name, b.file, b.line) }
+    mail_templates.sort_by { a, b => odoo_inspect.graph.cmp_loc(g, a.mod_name, a.file, a.line, b.mod_name, b.file, b.line) }
+    base_automations.sort_by { a, b => odoo_inspect.graph.cmp_loc(g, a.mod_name, a.file, a.line, b.mod_name, b.file, b.line) }
+    wizards.sort_by { a, b => odoo_inspect.graph.cmp_loc(g, a.mod_name, a.file, a.line, b.mod_name, b.file, b.line) }
 
     AutomationsReport {
         model_filter: query.model.clone(),

@@ -89,16 +89,30 @@ priv fn find_odools_toml(start: str) -> Option<str> needs { std.sys.Fs } {
     .None
 }
 
-priv fn strip_hash_comment(s: str) -> str {
-    let idx = try s.find("#")
-    match idx {
-        .Ok(pos) => s[0..pos].trim(),
-        .Err(_) => s.trim(),
+priv fn strip_toml_comment(s: str) -> str {
+    let n = s.len()
+    let in_double = false
+    let in_single = false
+    let i: u64 = 0
+    while i < n {
+        let b = s.byte(i)
+        if in_double {
+            if b == '\\' && i + 1 < n { i += 2; continue }
+            if b == '"' { in_double = false }
+        } else if in_single {
+            if b == '\'' { in_single = false }
+        } else {
+            if b == '"' { in_double = true }
+            else if b == '\'' { in_single = true }
+            else if b == '#' { return s[0..i].trim() }
+        }
+        i += 1
     }
+    s.trim()
 }
 
 priv fn unquote_toml_string(raw: str) -> Option<str> {
-    let s = strip_hash_comment(raw)
+    let s = strip_toml_comment(raw)
     if s.len() >= 2 && s.byte(0) == '"' && s.byte(s.len() - 1) == '"' {
         let inner: view str = s[1..s.len() - 1]
         let out = std.bytes.Bytes.with_capacity(inner.len())
@@ -125,6 +139,38 @@ priv fn unquote_toml_string(raw: str) -> Option<str> {
     .None
 }
 
+priv fn extract_toml_strings(raw: str) -> Vec<str> {
+    let s = strip_toml_comment(raw)
+    let out: Vec<str> = []
+    let n = s.len()
+    let i: u64 = 0
+    while i < n {
+        let b = s.byte(i)
+        if b == '"' || b == '\'' {
+            let start = i
+            i += 1
+            while i < n {
+                let c = s.byte(i)
+                if b == '"' && c == '\\' && i + 1 < n {
+                    i += 2
+                    continue
+                }
+                if c == b {
+                    i += 1
+                    break
+                }
+                i += 1
+            }
+            if unquote_toml_string(s[start..i].clone()) is .Some(val) {
+                out.push(val)
+            }
+        } else {
+            i += 1
+        }
+    }
+    out
+}
+
 priv fn resolve_relative(base: str, raw: str) -> str {
     if raw.starts_with("/") { raw.clone() } else { std.path.join(base, raw) }
 }
@@ -143,20 +189,16 @@ pub fn parse_odools_toml(path: str) -> Result<(Option<str>, Vec<str>), str> need
         let trimmed = line.trim()
         if trimmed.is_empty() || trimmed.starts_with("#") { continue }
         if in_array {
-            let wc = strip_hash_comment(trimmed)
+            let wc = strip_toml_comment(trimmed)
             if wc.ends_with("]") {
                 let before = wc[0..wc.len() - 1].clone()
-                for item in odoo_inspect.util.split_byte(before, ',') {
-                    if unquote_toml_string(item) is .Some(s) {
-                        addons_paths.push(resolve_relative(base_dir, s))
-                    }
+                for s in extract_toml_strings(before) {
+                    addons_paths.push(resolve_relative(base_dir, s))
                 }
                 in_array = false
             } else {
-                for item in odoo_inspect.util.split_byte(wc, ',') {
-                    if unquote_toml_string(item) is .Some(s) {
-                        addons_paths.push(resolve_relative(base_dir, s))
-                    }
+                for s in extract_toml_strings(wc) {
+                    addons_paths.push(resolve_relative(base_dir, s))
                 }
             }
             continue
@@ -170,21 +212,17 @@ pub fn parse_odools_toml(path: str) -> Result<(Option<str>, Vec<str>), str> need
                     odoo_path = .Some(resolve_relative(base_dir, s))
                 }
             } else if key == "addons_paths" && addons_paths.is_empty() {
-                let wc = strip_hash_comment(val)
+                let wc = strip_toml_comment(val)
                 if wc.starts_with("[") {
                     if wc.ends_with("]") {
                         let inside = wc[1..wc.len() - 1].clone()
-                        for item in odoo_inspect.util.split_byte(inside, ',') {
-                            if unquote_toml_string(item) is .Some(s) {
-                                addons_paths.push(resolve_relative(base_dir, s))
-                            }
+                        for s in extract_toml_strings(inside) {
+                            addons_paths.push(resolve_relative(base_dir, s))
                         }
                     } else {
                         let after = wc[1..wc.len()].clone()
-                        for item in odoo_inspect.util.split_byte(after, ',') {
-                            if unquote_toml_string(item) is .Some(s) {
-                                addons_paths.push(resolve_relative(base_dir, s))
-                            }
+                        for s in extract_toml_strings(after) {
+                            addons_paths.push(resolve_relative(base_dir, s))
                         }
                         in_array = true
                     }
@@ -330,6 +368,18 @@ priv fn check_release_upwards(start: str, steps: u64) -> Option<str> needs { std
     .None
 }
 
+priv fn resolve_explicit_odoo_src(p: str) -> Option<str> needs { std.sys.Fs } {
+    if odoo_inspect.util.is_file_follow(std.path.join(p, "odoo/release.py")) {
+        return .Some(odoo_inspect.util.canonical_or_own(p))
+    }
+    if odoo_inspect.util.is_file_follow(std.path.join(p, "release.py")) {
+        if odoo_inspect.util.parent_opt(p) is .Some(par) {
+            return .Some(odoo_inspect.util.canonical_or_own(par))
+        }
+    }
+    .None
+}
+
 priv fn resolve_odoo_src(
     explicit: Option<str>,
     doodba_root: Option<str>,
@@ -337,13 +387,8 @@ priv fn resolve_odoo_src(
     root: str,
 ) -> Option<str> needs { std.sys.Fs } {
     if explicit is .Some(p) {
-        if odoo_inspect.util.is_file_follow(std.path.join(p, "odoo/release.py")) {
-            return .Some(odoo_inspect.util.canonical_or_own(p))
-        }
-        if odoo_inspect.util.is_file_follow(std.path.join(p, "release.py")) {
-            if odoo_inspect.util.parent_opt(p) is .Some(par) {
-                return .Some(odoo_inspect.util.canonical_or_own(par))
-            }
+        if resolve_explicit_odoo_src(p) is .Some(found) {
+            return .Some(found)
         }
     }
     if doodba_root is .Some(dr) {
@@ -476,9 +521,16 @@ pub fn resolve_workspace(opts: WorkspaceOptions) -> ResolvedWorkspace needs { st
         }
     }
 
-    let odoo_src: Option<str> = match odools_odoo_src {
+    let explicit_odoo_src: Option<str> = match opts.odoo_src {
+        .Some(p) => resolve_explicit_odoo_src(p),
+        .None => .None,
+    }
+    let odoo_src: Option<str> = match explicit_odoo_src {
         .Some(s) => .Some(s),
-        .None => resolve_odoo_src(opts.odoo_src, doodba_root, addons_paths, root),
+        .None => match odools_odoo_src {
+            .Some(s) => .Some(s),
+            .None => resolve_odoo_src(.None, doodba_root, addons_paths, root),
+        },
     }
     if odoo_src is .Some(src) {
         let base_addons = std.path.join(src, "odoo/addons")

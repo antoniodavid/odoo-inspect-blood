@@ -45,9 +45,49 @@ priv fn node_key(tag: str, name: str) -> str {
     "$tag:$name"
 }
 
+priv fn id_key(tag: str, id_val: str) -> str {
+    "id:$tag:$id_val"
+}
+
+priv fn class_key(tag: str, cls: str) -> str {
+    "cls:$tag:$cls"
+}
+
+priv fn tag_key(tag: str) -> str {
+    "tag:$tag"
+}
+
 priv fn is_checked_xpath_tag(tag: str) -> bool {
     tag == "field" || tag == "page" || tag == "button" || tag == "group" || tag == "filter"
-        || tag == "notebook" || tag == "sheet" || tag == "header" || tag == "footer" || tag == "div"
+        || tag == "notebook" || tag == "sheet" || tag == "header" || tag == "footer"
+        || tag == "div" || tag == "setting"
+}
+
+priv fn is_bare_structural_tag(tag: str) -> bool {
+    tag == "form" || tag == "header" || tag == "sheet" || tag == "notebook"
+        || tag == "footer" || tag == "kanban" || tag == "list" || tag == "tree"
+        || tag == "search" || tag == "calendar" || tag == "pivot" || tag == "graph"
+}
+
+priv fn insert_class_tokens(tag: str, raw: str, mut seen: Set<str>) {
+    let i: u64 = 0
+    let n = raw.len()
+    while i < n {
+        while i < n {
+            let b = raw.byte(i)
+            if b != ' ' && b != '\t' && b != '\n' && b != '\r' { break }
+            i += 1
+        }
+        let start = i
+        while i < n {
+            let b = raw.byte(i)
+            if b == ' ' || b == '\t' || b == '\n' || b == '\r' { break }
+            i += 1
+        }
+        if i > start {
+            let _ = seen.insert(class_key(tag, raw[start..i]))
+        }
+    }
 }
 
 priv fn is_checked_shorthand_tag(tag: str) -> bool {
@@ -65,13 +105,22 @@ priv fn collect_arch_nodes_rec(doc: odoo_inspect.xml_dom.XmlDoc, id: u64, mut se
         if tag != "xpath" {
             let pos = odoo_inspect.xml_dom.attr(doc, cid, "position") ?? ""
             if pos != "attributes" {
+                if is_bare_structural_tag(tag) {
+                    let _ = seen.insert(tag_key(tag))
+                }
                 if odoo_inspect.xml_dom.attr(doc, cid, "name") is .Some(n_raw) {
                     let n = n_raw.trim()
                     if !n.is_empty() { let _ = seen.insert(node_key(tag, n)) }
                 }
                 if odoo_inspect.xml_dom.attr(doc, cid, "id") is .Some(i_raw) {
                     let iv = i_raw.trim()
-                    if !iv.is_empty() { let _ = seen.insert(node_key(tag, iv)) }
+                    if !iv.is_empty() {
+                        let _ = seen.insert(node_key(tag, iv))
+                        let _ = seen.insert(id_key(tag, iv))
+                    }
+                }
+                if odoo_inspect.xml_dom.attr(doc, cid, "class") is .Some(c_raw) {
+                    insert_class_tokens(tag, c_raw, mut seen)
                 }
             }
         }
@@ -134,26 +183,71 @@ priv fn scan_module_views(g: odoo_inspect.graph.ModuleGraph, mod_name: str) -> V
     views
 }
 
-priv fn resolve_view_model(xmlid: str, model_map: Map<str, str>, parent_map: Map<str, str>) -> Option<str> {
-    let cur = xmlid.clone()
-    let seen: Set<str> = Set.new()
-    while seen.insert(cur.clone()) {
-        if model_map.lookup(cur) is .Some(m) { return .Some(m) }
-        match parent_map.lookup(cur) {
-            .Some(p) => cur = p,
-            .None => return .None,
-        }
-    }
-    .None
+@derive(Copy)
+priv enum XpathTargetKind {
+    ByName
+    ById
+    ByClass
+    ByBareTag
 }
 
-priv fn extract_simple_xpath_target(expr: str) -> Option<(str, str)> {
+priv struct XpathTarget {
+    kind: XpathTargetKind
+    tag: str
+    val: str
+    has_parent_axis: bool
+}
+
+priv fn is_valid_tag(tag: str) -> bool {
+    if tag.is_empty() { return false }
+    for i in 0..tag.len() {
+        let b = tag.byte(i)
+        let ok = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_'
+        if !ok { return false }
+    }
+    true
+}
+
+priv fn unquote_xpath_literal(raw: str) -> Option<str> {
+    let val_part = raw.trim()
+    if val_part.len() < 2 { return .None }
+    let q = val_part.byte(0)
+    if (q != '\'' && q != '"') || val_part.byte(val_part.len() - 1) != q { return .None }
+    let val = val_part[1..val_part.len() - 1].clone()
+    if val.is_empty() || val.contains("'") || val.contains("\"") { return .None }
+    .Some(val)
+}
+
+priv fn extract_simple_xpath_target(expr: str) -> Option<XpathTarget> {
     let e = expr.trim()
     if e.is_empty() || e.contains("|") || e.contains(" or ") || e.contains(" and ")
-        || e.contains("hasclass(") || e.contains("contains(") || e.contains("starts-with(")
-        || e.contains("not(") || e.contains("::") || e.contains("..")
+        || e.contains("contains(") || e.contains("starts-with(")
+        || e.contains("not(") || e.contains("::")
     {
         return .None
+    }
+
+    let has_parent_axis = false
+    while e.ends_with("/..") {
+        e = e[0..e.len() - 3].trim()
+        has_parent_axis = true
+    }
+    if e.is_empty() || e.contains("..") { return .None }
+
+    let bare = if e.starts_with("//") {
+        e[2..e.len()].trim()
+    } else if e.starts_with("/") {
+        e[1..e.len()].trim()
+    } else {
+        e.clone()
+    }
+    if !bare.contains("/") && !bare.contains("[") && is_valid_tag(bare) && is_bare_structural_tag(bare) {
+        return .Some(XpathTarget {
+            kind: .ByBareTag,
+            tag: bare,
+            val: "",
+            has_parent_axis,
+        })
     }
 
     let bdepth: u64 = 0
@@ -171,24 +265,32 @@ priv fn extract_simple_xpath_target(expr: str) -> Option<(str, str)> {
     let lb = try step.find("[")
     let lbp = match lb { .Ok(v) => v, .Err(_) => return .None }
     let tag = step[0..lbp].trim()
-    if tag.is_empty() { return .None }
-    for i in 0..tag.len() {
-        let b = tag.byte(i)
-        let ok = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_'
-        if !ok { return .None }
-    }
+    if !is_valid_tag(tag) { return .None }
     let rest = step[lbp + 1..step.len()].clone()
     if !rest.ends_with("]") { return .None }
     let inner = rest[0..rest.len() - 1].trim()
     if inner.contains("[") || inner.contains("]") { return .None }
-    if !inner.starts_with("@name=") { return .None }
-    let val_part = inner[6..inner.len()].trim()
-    if val_part.len() < 2 { return .None }
-    let q = val_part.byte(0)
-    if (q != '\'' && q != '"') || val_part.byte(val_part.len() - 1) != q { return .None }
-    let val = val_part[1..val_part.len() - 1].clone()
-    if val.is_empty() || val.contains("'") || val.contains("\"") { return .None }
-    .Some((tag, val))
+    if inner.starts_with("@name=") {
+        if unquote_xpath_literal(inner[6..inner.len()]) is .Some(val) {
+            return .Some(XpathTarget { kind: .ByName, tag, val, has_parent_axis })
+        }
+        return .None
+    }
+    if inner.starts_with("@id=") {
+        if unquote_xpath_literal(inner[4..inner.len()]) is .Some(val) {
+            return .Some(XpathTarget { kind: .ById, tag, val, has_parent_axis })
+        }
+        return .None
+    }
+    if inner.starts_with("hasclass(") && inner.ends_with(")") {
+        let arg = inner[9..inner.len() - 1].trim()
+        if arg.contains(",") { return .None }
+        if unquote_xpath_literal(arg) is .Some(val) {
+            return .Some(XpathTarget { kind: .ByClass, tag, val, has_parent_axis })
+        }
+        return .None
+    }
+    .None
 }
 
 priv fn extract_xpath_field_hops(expr: str) -> Vec<str> {
@@ -208,7 +310,7 @@ priv fn extract_xpath_field_hops(expr: str) -> Vec<str> {
         let after = expr[end_q + 1..expr.len()].trim_start_view()
         if after.starts_with("]") {
             let after_b = after[1..after.len()].trim_start_view()
-            if after_b.starts_with("/") && after_b.len() > 1 {
+            if after_b.starts_with("/") && after_b.len() > 1 && !after_b.starts_with("/..") {
                 hops.push(fname)
             }
             pos = end_q + 2
@@ -280,23 +382,36 @@ priv fn walk_arch_node(
         let position = odoo_inspect.xml_dom.attr(doc, nid, "position") ?? "inside"
         let simple = extract_simple_xpath_target(expr)
         match simple {
-            .Some((ttag, tname)) => {
-                if is_checked_xpath_tag(ttag) {
-                    st.xpaths_checked += 1
-                    if !other_nodes.contains(node_key(ttag, tname)) {
-                        st.missing_xpath_targets.push(ViewFinding {
-                            view_xmlid: view_xmlid.clone(),
-                            model: root_model.clone(),
-                            kind: "missing_xpath_target",
-                            target: expr.clone(),
-                            path: path.clone(),
-                            file: file.clone(),
-                            line,
-                            detail: "<$ttag name=\"$tname\"> not found in dependency views for '$current_model'",
-                        })
-                    }
-                } else {
-                    st.xpaths_skipped_complex += 1
+            .Some(xt) => {
+                let check_key: Option<(str, str)> = match xt.kind {
+                    .ByName => if is_checked_xpath_tag(xt.tag) {
+                        .Some((node_key(xt.tag, xt.val), "<${xt.tag} name=\"${xt.val}\">"))
+                    } else { .None },
+                    .ById => if is_checked_xpath_tag(xt.tag) {
+                        .Some((id_key(xt.tag, xt.val), "<${xt.tag} id=\"${xt.val}\">"))
+                    } else { .None },
+                    .ByClass => if is_checked_xpath_tag(xt.tag) {
+                        .Some((class_key(xt.tag, xt.val), "<${xt.tag} class~=\"${xt.val}\">"))
+                    } else { .None },
+                    .ByBareTag => .Some((tag_key(xt.tag), "<${xt.tag}>")),
+                }
+                match check_key {
+                    .Some((k, desc)) => {
+                        st.xpaths_checked += 1
+                        if !other_nodes.contains(k) {
+                            st.missing_xpath_targets.push(ViewFinding {
+                                view_xmlid: view_xmlid.clone(),
+                                model: root_model.clone(),
+                                kind: "missing_xpath_target",
+                                target: expr.clone(),
+                                path: path.clone(),
+                                file: file.clone(),
+                                line,
+                                detail: "$desc not found in dependency views for '$current_model'",
+                            })
+                        }
+                    },
+                    .None => { st.xpaths_skipped_complex += 1 },
                 }
             },
             .None => { st.xpaths_skipped_complex += 1 },
@@ -309,9 +424,9 @@ priv fn walk_arch_node(
             child_model = model_field_comodel(schemas, mut st, cm, hop)
         }
         if position == "inside" {
-            if simple is .Some((ttag, tname)) && ttag == "field" {
+            if simple is .Some(xt) && !xt.has_parent_axis && xt.kind is .ByName && xt.tag == "field" {
                 if child_model is .Some(cm) {
-                    if model_field_comodel(schemas, mut st, cm, tname) is .Some(comodel) {
+                    if model_field_comodel(schemas, mut st, cm, xt.val) is .Some(comodel) {
                         child_model = .Some(comodel)
                     }
                 }
@@ -452,7 +567,7 @@ pub fn verify_views_with_schemas(
     let nodes_by_model: Map<str, Vec<(str, Vec<str>)>> = Map.new()
     for v in all_views {
         if v.is_qweb { continue }
-        if resolve_view_model(v.xmlid, model_map, parent_map) is .Some(m) {
+        if odoo_inspect.xml_index.resolve_view_model(v.xmlid, model_map, parent_map) is .Some(m) {
             let list = match nodes_by_model.remove(m) { .Some(l) => l, .None => [] }
             list.push((v.xmlid.clone(), v.nodes.clone()))
             nodes_by_model.insert(m, move list)
@@ -508,7 +623,7 @@ pub fn verify_views_with_schemas(
             }
             if is_qweb { continue }
             let arch = match arch_id { .Some(a) => a, .None => continue }
-            let view_model = match resolve_view_model(xmlid, model_map, parent_map) {
+            let view_model = match odoo_inspect.xml_index.resolve_view_model(xmlid, model_map, parent_map) {
                 .Some(vm) => vm,
                 .None => { warnings.push("$xmlid: could not resolve target model"); continue },
             }
@@ -560,10 +675,6 @@ pub fn verify_views_with_schemas(
         missing_xpath_targets: st.missing_xpath_targets,
         warnings,
     }
-}
-
-priv fn unreachable() -> Map<str, odoo_inspect.model_cmd.ModelSchema> {
-    Map.new()
 }
 
 priv fn write_view_findings(mut w: odoo_inspect.json.Writer, key: str, xs: Vec<ViewFinding>) {

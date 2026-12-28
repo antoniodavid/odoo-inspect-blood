@@ -340,6 +340,7 @@ priv fn find_header_col(headers: Vec<str>, candidates: Vec<str>) -> Option<u64> 
 priv struct AclScanTarget {
     mod_name: str
     mod_path: str
+    security_files: Vec<str>
     model_name: str
     model_xml_suffix: str
 }
@@ -350,7 +351,11 @@ priv fn scan_module_acls(t: AclScanTarget) -> Vec<AclRow> needs { std.sys.Fs } {
     let model_name = t.model_name
     let model_xml_suffix = t.model_xml_suffix
     let rows: Vec<AclRow> = []
-    let files: Vec<str> = ["security/ir.access.csv", "security/ir.model.access.csv"]
+    let files: Vec<str> = if !t.security_files.is_empty() {
+        t.security_files.clone()
+    } else {
+        ["security/ir.access.csv", "security/ir.model.access.csv"]
+    }
     let dot_suffix = ".$model_xml_suffix"
     for rel in files {
         let full = std.path.join(mod_path, rel)
@@ -360,10 +365,9 @@ priv fn scan_module_acls(t: AclScanTarget) -> Vec<AclRow> needs { std.sys.Fs } {
         }
         let lines = text.lines()
         if lines.is_empty() { continue }
-        let headers: Vec<str> = []
-        for h in odoo_inspect.util.split_byte(lines[0], ',') {
-            headers.push(h.trim())
-        }
+        let hdr_line = lines[0].clone()
+        if hdr_line.starts_with("\u{FEFF}") { hdr_line = hdr_line[3..hdr_line.len()].clone() }
+        let headers = parse_csv_line(hdr_line)
         let id_i = match find_header_col(headers, ["id"]) { .Some(v) => v, .None => continue }
         let model_i = match find_header_col(headers, ["model_id:id", "model_id/id", "model_id"]) { .Some(v) => v, .None => continue }
         let group_i = find_header_col(headers, ["group_id:id", "group_id/id", "group_id"])
@@ -546,6 +550,7 @@ pub fn inspect_model_in_modules(
         let raw_acls = scan_module_acls(AclScanTarget {
             mod_name: m.name.clone(),
             mod_path: m.path.clone(),
+            security_files: m.manifest.security_files.clone(),
             model_name: query.model.clone(),
             model_xml_suffix: model_xml_suffix.clone(),
         })
@@ -578,22 +583,10 @@ pub fn inspect_model_in_modules(
     }
 
     contributions.sort_by { a, b =>
-        let oa = odoo_inspect.graph.module_order(g, a.mod_name)
-        let ob = odoo_inspect.graph.module_order(g, b.mod_name)
-        if oa < ob { return .Less }
-        if oa > ob { return .Greater }
-        let fc = std.text.cmp(a.file, b.file)
-        if !(fc is .Equal) { return fc }
-        if a.line < b.line { .Less } else if a.line > b.line { .Greater } else { .Equal }
+        odoo_inspect.graph.cmp_loc(g, a.mod_name, a.file, a.line, b.mod_name, b.file, b.line)
     }
     acl_rows.sort_by { a, b =>
-        let oa = odoo_inspect.graph.module_order(g, a.mod_name)
-        let ob = odoo_inspect.graph.module_order(g, b.mod_name)
-        if oa < ob { return .Less }
-        if oa > ob { return .Greater }
-        let fc = std.text.cmp(a.file, b.file)
-        if !(fc is .Equal) { return fc }
-        if a.line < b.line { .Less } else if a.line > b.line { .Greater } else { .Equal }
+        odoo_inspect.graph.cmp_loc(g, a.mod_name, a.file, a.line, b.mod_name, b.file, b.line)
     }
 
     let contributions_count = contributions.len()

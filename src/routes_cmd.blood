@@ -40,9 +40,8 @@ pub struct RoutesQuery {
     pub only_local: bool
 }
 
-priv fn extract_top_level_str_consts(src: str) -> Map<str, str> {
+priv fn extract_top_level_str_consts_toks(toks: Vec<odoo_inspect.py_ast.PyToken>) -> Map<str, str> {
     let out: Map<str, str> = Map.new()
-    let toks = odoo_inspect.py_ast.tokenize_python(src)
     let len = toks.len()
     let p: u64 = 0
     while p < len {
@@ -84,14 +83,13 @@ priv fn extract_top_level_str_consts(src: str) -> Map<str, str> {
     out
 }
 
-priv fn collect_route_consts(py_file: str, src: str) -> Map<str, str> needs { std.sys.Fs } {
-    let consts = extract_top_level_str_consts(src)
+priv fn collect_route_consts(py_file: str, src: str, toks: Vec<odoo_inspect.py_ast.PyToken>) -> Map<str, str> needs { std.sys.Fs } {
+    let consts = extract_top_level_str_consts_toks(toks)
     if !src.contains("from .") { return consts }
     let base_dir = match odoo_inspect.util.parent_opt(py_file) {
         .Some(d) => d,
         .None => return consts,
     }
-    let toks = odoo_inspect.py_ast.tokenize_python(src)
     let len = toks.len()
     let p: u64 = 0
     let file_cache: Map<str, Map<str, str>> = Map.new()
@@ -133,7 +131,7 @@ priv fn collect_route_consts(py_file: str, src: str) -> Map<str, str> needs { st
                     if target_py is .Some(tpath) {
                         if !file_cache.contains(tpath) {
                             let loaded = match odoo_inspect.util.read_file_lossy(tpath) {
-                                .Some(tsrc) => extract_top_level_str_consts(tsrc),
+                                .Some(tsrc) => extract_top_level_str_consts_toks(odoo_inspect.py_ast.tokenize_python(tsrc)),
                                 .None => Map.new(),
                             }
                             file_cache.insert(tpath.clone(), loaded)
@@ -207,8 +205,9 @@ pub fn inspect_routes(g: odoo_inspect.graph.ModuleGraph, query: RoutesQuery) -> 
             if !src.contains("route") { continue }
             let rel = odoo_inspect.util.rel_path(py_file, m.path)
             let canon = odoo_inspect.graph.resolve_file_path(g, mod_name, rel)
+            let toks = odoo_inspect.py_ast.tokenize_python(src)
             let consts: Option<Map<str, str>> = .None
-            for cls in odoo_inspect.py_ast.parse_top_level_classes(src) {
+            for cls in odoo_inspect.py_ast.parse_top_level_classes_from_tokens(src, toks) {
                 for meth in cls.methods {
                     for dec in meth.decorators {
                         if dec.callee != "http.route" && dec.callee != "route" { continue }
@@ -221,13 +220,13 @@ pub fn inspect_routes(g: odoo_inspect.graph.ModuleGraph, query: RoutesQuery) -> 
                         let cors: Option<str> = .None
 
                         if !dec.pos_args.is_empty() {
-                            for u in move odoo_inspect.py_ast.expr_as_str_list(dec.pos_args[0]) {
+                            for u in move odoo_inspect.py_ast.expr_as_str_or_fstr_list(dec.pos_args[0]) {
                                 raw_urls.push(move u)
                             }
                         }
                         for kw in dec.kw_args {
                             if kw.key == "route" {
-                                for u in move odoo_inspect.py_ast.expr_as_str_list(kw.val) { raw_urls.push(move u) }
+                                for u in move odoo_inspect.py_ast.expr_as_str_or_fstr_list(kw.val) { raw_urls.push(move u) }
                             } else if kw.key == "type" {
                                 if odoo_inspect.py_ast.expr_as_str(kw.val) is .Some(s) { route_type = s }
                             } else if kw.key == "auth" {
@@ -247,7 +246,7 @@ pub fn inspect_routes(g: odoo_inspect.graph.ModuleGraph, query: RoutesQuery) -> 
                         } else { false }
                         let urls: Vec<str> = if needs_sub {
                             if consts.is_none() {
-                                consts = .Some(collect_route_consts(py_file, src))
+                                consts = .Some(collect_route_consts(py_file, src, toks))
                             }
                             let resolved: Vec<str> = Vec.with_capacity(raw_urls.len())
                             if consts is .Some(cmap) {
@@ -293,13 +292,7 @@ pub fn inspect_routes(g: odoo_inspect.graph.ModuleGraph, query: RoutesQuery) -> 
     }
 
     routes.sort_by { a, b =>
-        let oa = odoo_inspect.graph.module_order(g, a.mod_name)
-        let ob = odoo_inspect.graph.module_order(g, b.mod_name)
-        if oa < ob { return .Less }
-        if oa > ob { return .Greater }
-        let fc = std.text.cmp(a.file, b.file)
-        if !(fc is .Equal) { return fc }
-        if a.line < b.line { .Less } else if a.line > b.line { .Greater } else { .Equal }
+        odoo_inspect.graph.cmp_loc(g, a.mod_name, a.file, a.line, b.mod_name, b.file, b.line)
     }
 
     // Collisions across FULL route set before --only-local

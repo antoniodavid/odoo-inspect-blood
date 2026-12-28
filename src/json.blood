@@ -203,6 +203,42 @@ priv fn skip_ws(s: str, mut i: u64) {
     }
 }
 
+priv fn parse_hex4(s: str, start: u64) -> Option<u32> {
+    if start + 4 > s.len() { return .None }
+    let cp: u32 = 0
+    for k in 0..4 {
+        let hb = s.byte(start + k)
+        let d: u32 = if hb >= '0' && hb <= '9' { (hb - '0').to_u32() }
+            else if hb >= 'a' && hb <= 'f' { (hb - 'a' + 10).to_u32() }
+            else if hb >= 'A' && hb <= 'F' { (hb - 'A' + 10).to_u32() }
+            else { return .None }
+        cp = cp * 16 + d
+    }
+    .Some(cp)
+}
+
+priv fn push_utf8_cp(mut out: std.bytes.Bytes, cp: u32) {
+    if cp < 0x80 {
+        out.push_byte(cp.to_u8())
+    } else if cp < 0x800 {
+        out.push_byte((0xC0 + (cp >> 6)).to_u8())
+        out.push_byte((0x80 + (cp & 0x3F)).to_u8())
+    } else if cp >= 0xD800 && cp <= 0xDFFF {
+        out.push_byte(0xEF)
+        out.push_byte(0xBF)
+        out.push_byte(0xBD)
+    } else if cp < 0x10000 {
+        out.push_byte((0xE0 + (cp >> 12)).to_u8())
+        out.push_byte((0x80 + ((cp >> 6) & 0x3F)).to_u8())
+        out.push_byte((0x80 + (cp & 0x3F)).to_u8())
+    } else {
+        out.push_byte((0xF0 + (cp >> 18)).to_u8())
+        out.push_byte((0x80 + ((cp >> 12) & 0x3F)).to_u8())
+        out.push_byte((0x80 + ((cp >> 6) & 0x3F)).to_u8())
+        out.push_byte((0x80 + (cp & 0x3F)).to_u8())
+    }
+}
+
 priv fn parse_jstr(s: str, mut i: u64) -> Option<str> {
     let n = s.len()
     if i >= n || s.byte(i) != '"' { return .None }
@@ -224,28 +260,17 @@ priv fn parse_jstr(s: str, mut i: u64) -> Option<str> {
             if nx == 't' { out.push_byte('\t'); i += 2; continue }
             if nx == 'b' { out.push_byte(8); i += 2; continue }
             if nx == 'f' { out.push_byte(12); i += 2; continue }
-            if nx == 'u' && i + 5 < n {
-                let cp: u32 = 0
-                let ok = true
-                for k in 0..4 {
-                    let hb = s.byte(i + 2 + k)
-                    let d: u32 = if hb >= '0' && hb <= '9' { (hb - '0').to_u32() }
-                        else if hb >= 'a' && hb <= 'f' { (hb - 'a' + 10).to_u32() }
-                        else if hb >= 'A' && hb <= 'F' { (hb - 'A' + 10).to_u32() }
-                        else { ok = false; 0 }
-                    cp = cp * 16 + d
-                }
-                if ok {
-                    if cp < 0x80 {
-                        out.push_byte(cp.to_u8())
-                    } else if cp < 0x800 {
-                        out.push_byte((0xC0 + (cp >> 6)).to_u8())
-                        out.push_byte((0x80 + (cp & 0x3F)).to_u8())
-                    } else {
-                        out.push_byte((0xE0 + (cp >> 12)).to_u8())
-                        out.push_byte((0x80 + ((cp >> 6) & 0x3F)).to_u8())
-                        out.push_byte((0x80 + (cp & 0x3F)).to_u8())
+            if nx == 'u' {
+                if parse_hex4(s, i + 2) is .Some(cp) {
+                    if cp >= 0xD800 && cp <= 0xDBFF && i + 11 < n && s.byte(i + 6) == '\\' && s.byte(i + 7) == 'u' {
+                        if parse_hex4(s, i + 8) is .Some(lo) && lo >= 0xDC00 && lo <= 0xDFFF {
+                            let combined = 0x10000 + ((cp - 0xD800) << 10) + (lo - 0xDC00)
+                            push_utf8_cp(mut out, combined)
+                            i += 12
+                            continue
+                        }
                     }
+                    push_utf8_cp(mut out, cp)
                     i += 6
                     continue
                 }
@@ -377,7 +402,7 @@ priv fn compact_jval(move v: JVal, root: str, depth: u64, top_only_local: bool, 
                             .Some(cp) => odoo_inspect.util.sibling_xml_short(cp, tp, root),
                             .None => odoo_inspect.util.display_path(tp, root),
                         }
-                        if short_tp != tp { used_root = true }
+                        if short_tp != tp && short_tp != ".xml" { used_root = true }
                         out.push((k, .Str(short_tp)))
                         continue
                     }

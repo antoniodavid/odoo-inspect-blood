@@ -236,19 +236,6 @@ priv fn extract_view_field_usages(mod_name: str, rel_file: str, doc: odoo_inspec
     out
 }
 
-priv fn resolve_view_model(xmlid: str, model_map: Map<str, str>, parent_map: Map<str, str>) -> Option<str> {
-    let cur = xmlid.clone()
-    let seen: Set<str> = Set.new()
-    while seen.insert(cur.clone()) {
-        if model_map.lookup(cur) is .Some(m) { return .Some(m) }
-        match parent_map.lookup(cur) {
-            .Some(p) => cur = p,
-            .None => return .None,
-        }
-    }
-    .None
-}
-
 priv struct ViewHeaderHit {
     xmlid: str
     model: Option<str>
@@ -391,7 +378,7 @@ priv fn scan_field_view_usages(
     let out: Vec<FieldViewUsage> = []
     for e in move entries {
         let include = if e.kind == "view" {
-            match resolve_view_model(e.xmlid, model_map, parent_map) {
+            match odoo_inspect.xml_index.resolve_view_model(e.xmlid, model_map, parent_map) {
                 .Some(rm) => rm == target_model,
                 .None => false,
             }
@@ -616,13 +603,7 @@ pub fn inspect_field(
         view_usages = kv
     }
     view_usages.sort_by { a, b =>
-        let oa = odoo_inspect.graph.module_order(g, a.mod_name)
-        let ob = odoo_inspect.graph.module_order(g, b.mod_name)
-        if oa < ob { return .Less }
-        if oa > ob { return .Greater }
-        let fc = std.text.cmp(a.file, b.file)
-        if !(fc is .Equal) { return fc }
-        if a.line < b.line { .Less } else if a.line > b.line { .Greater } else { .Equal }
+        odoo_inspect.graph.cmp_loc(g, a.mod_name, a.file, a.line, b.mod_name, b.file, b.line)
     }
 
     let view_usages_count = view_usages.len()

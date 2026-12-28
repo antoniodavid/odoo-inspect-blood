@@ -444,9 +444,17 @@ priv fn resolve_inv_local(g: odoo_inspect.graph.ModuleGraph, scope_mod: Option<s
     else { scope_mod.is_none() && odoo_inspect.graph.has_local_modules(g) }
 }
 
+priv fn build_graph_checked(ws: odoo_inspect.workspace.ResolvedWorkspace, jobs: u64) -> odoo_inspect.graph.ModuleGraph needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } {
+    let g = odoo_inspect.graph.build_graph_with_jobs(ws, jobs)
+    for pe in g.parse_errors {
+        std.sys.Stdio.eprintln("warning: failed to parse manifest ($pe)")
+    }
+    g
+}
+
 priv fn run_cli(cli: Cli) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.tasks.Tasks } fails { odoo_inspect.util.AppError } {
     if cli.command is .Help { topic } { print_help(topic)?; return 0 }
-    if cli.command is .Version { write_line("odoo-inspect 0.7.0-blood"); return 0 }
+    if cli.command is .Version { write_line("odoo-inspect ${odoo_inspect.util.VERSION}"); return 0 }
 
     let jobs = odoo_inspect.util.resolve_jobs(cli.jobs)
 
@@ -476,7 +484,7 @@ priv fn run_cli(cli: Cli) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, 
             write_line(out); 0
         },
         .Deps { target_mod, with_universe } => {
-            let g = odoo_inspect.graph.build_graph_with_jobs(ws, jobs)
+            let g = build_graph_checked(ws, jobs)
             let r = odoo_inspect.graph.deps_report(g, target_mod)?
             let out = match cli.format {
                 .Json => odoo_inspect.graph.render_deps_json(r, odoo_inspect.graph.DepsJsonOptions { with_universe, pretty: true }),
@@ -488,7 +496,7 @@ priv fn run_cli(cli: Cli) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, 
             write_line(out); 0
         },
         .Model { target_model, scope_mod, limit, include_tests, only_local, sections, summary } => {
-            let g = odoo_inspect.graph.build_graph_with_jobs(ws, jobs)
+            let g = build_graph_checked(ws, jobs)
             let q = odoo_inspect.model_cmd.ModelQuery {
                 model: target_model.clone(),
                 scope_module: scope_mod.clone(),
@@ -508,7 +516,7 @@ priv fn run_cli(cli: Cli) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, 
             write_line(out); 0
         },
         .Xml { xmlid, scope_mod } => {
-            let g = odoo_inspect.graph.build_graph_with_jobs(ws, jobs)
+            let g = build_graph_checked(ws, jobs)
             let r = odoo_inspect.xml_index.inspect_xml_chain(g, xmlid, scope_mod)?
             let found = r.found
             let out = match cli.format {
@@ -522,7 +530,7 @@ priv fn run_cli(cli: Cli) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, 
             if found { 0 } else { 1 }
         },
         .Views { target_model, scope_mod, only_local, summary } => {
-            let g = odoo_inspect.graph.build_graph_with_jobs(ws, jobs)
+            let g = build_graph_checked(ws, jobs)
             let r = odoo_inspect.xml_index.inspect_model_views(g, target_model, scope_mod, only_local)?
             let out = match cli.format {
                 .Json => { odoo_inspect.xml_index.apply_views_summary(mut r, summary); odoo_inspect.xml_index.render_views_json(r, true) },
@@ -534,7 +542,7 @@ priv fn run_cli(cli: Cli) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, 
             write_line(out); 0
         },
         .Verify { target_mod, target_series } => {
-            let g = odoo_inspect.graph.build_graph_with_jobs(ws, jobs)
+            let g = build_graph_checked(ws, jobs)
             let r = odoo_inspect.verify_cmd.run_verify(g, target_mod, target_series)?
             let ok = r.ok
             let out = match cli.format {
@@ -548,7 +556,7 @@ priv fn run_cli(cli: Cli) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, 
             if ok { 0 } else { 1 }
         },
         .VerifyRefs { target_mod } => {
-            let g = odoo_inspect.graph.build_graph_with_jobs(ws, jobs)
+            let g = build_graph_checked(ws, jobs)
             let r = odoo_inspect.xml_index.verify_refs(g, target_mod)?
             let ok = r.ok
             let out = match cli.format {
@@ -562,7 +570,7 @@ priv fn run_cli(cli: Cli) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, 
             if ok { 0 } else { 1 }
         },
         .VerifyViews { target_mod } => {
-            let g = odoo_inspect.graph.build_graph_with_jobs(ws, jobs)
+            let g = build_graph_checked(ws, jobs)
             let r = odoo_inspect.verify_views_cmd.verify_views(g, target_mod)?
             let ok = r.ok
             let out = match cli.format {
@@ -576,7 +584,7 @@ priv fn run_cli(cli: Cli) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, 
             if ok { 0 } else { 1 }
         },
         .Field { target, scope_mod, only_local } => {
-            let g = odoo_inspect.graph.build_graph_with_jobs(ws, jobs)
+            let g = build_graph_checked(ws, jobs)
             let r = odoo_inspect.symbol_cmd.inspect_field(g, target, scope_mod, only_local)?
             let out = match cli.format {
                 .Json => odoo_inspect.symbol_cmd.render_field_json(r, true),
@@ -588,7 +596,7 @@ priv fn run_cli(cli: Cli) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, 
             write_line(out); 0
         },
         .Method { target, scope_mod, only_local } => {
-            let g = odoo_inspect.graph.build_graph_with_jobs(ws, jobs)
+            let g = build_graph_checked(ws, jobs)
             let r = odoo_inspect.symbol_cmd.inspect_method(g, target, scope_mod, only_local)?
             let out = match cli.format {
                 .Json => odoo_inspect.symbol_cmd.render_method_json(r, true),
@@ -600,7 +608,7 @@ priv fn run_cli(cli: Cli) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, 
             write_line(out); 0
         },
         .Security { target_model, scope_mod, only_local } => {
-            let g = odoo_inspect.graph.build_graph_with_jobs(ws, jobs)
+            let g = build_graph_checked(ws, jobs)
             let r = odoo_inspect.security_cmd.inspect_security(g, target_model, scope_mod, only_local)?
             let out = match cli.format {
                 .Json => odoo_inspect.security_cmd.render_security_json(r, true),
@@ -612,7 +620,7 @@ priv fn run_cli(cli: Cli) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, 
             write_line(out); 0
         },
         .Actions { target_model, scope_mod, only_local } => {
-            let g = odoo_inspect.graph.build_graph_with_jobs(ws, jobs)
+            let g = build_graph_checked(ws, jobs)
             let r = odoo_inspect.actions_cmd.inspect_actions(g, target_model, scope_mod, only_local)?
             let out = match cli.format {
                 .Json => odoo_inspect.actions_cmd.render_actions_json(r, true),
@@ -624,7 +632,7 @@ priv fn run_cli(cli: Cli) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, 
             write_line(out); 0
         },
         .Owl { scope_mod, bundle, symbol, only_local, all, sections, summary } => {
-            let g = odoo_inspect.graph.build_graph_with_jobs(ws, jobs)
+            let g = build_graph_checked(ws, jobs)
             let eff = resolve_inv_local(g, scope_mod, only_local, all)
             let q = odoo_inspect.owl_cmd.OwlQuery {
                 scope_module: scope_mod.clone(),
@@ -644,7 +652,7 @@ priv fn run_cli(cli: Cli) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, 
             write_line(out); 0
         },
         .Routes { scope_mod, path_filter, only_local, all, summary } => {
-            let g = odoo_inspect.graph.build_graph_with_jobs(ws, jobs)
+            let g = build_graph_checked(ws, jobs)
             let eff = resolve_inv_local(g, scope_mod, only_local, all)
             let q = odoo_inspect.routes_cmd.RoutesQuery {
                 scope_module: scope_mod.clone(),
@@ -663,7 +671,7 @@ priv fn run_cli(cli: Cli) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, 
             write_line(out); 0
         },
         .Automations { model_filter, scope_mod, only_local, all, sections, summary } => {
-            let g = odoo_inspect.graph.build_graph_with_jobs(ws, jobs)
+            let g = build_graph_checked(ws, jobs)
             let eff = resolve_inv_local(g, scope_mod, only_local, all)
             let q = odoo_inspect.automations_cmd.AutomationsQuery {
                 model: model_filter.clone(),
@@ -682,7 +690,7 @@ priv fn run_cli(cli: Cli) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, 
             write_line(out); 0
         },
         .CheckCompat { target_mod, target_series } => {
-            let g = odoo_inspect.graph.build_graph_with_jobs(ws, jobs)
+            let g = build_graph_checked(ws, jobs)
             let r = odoo_inspect.compat_cmd.check_compat(g, target_mod, target_series)?
             let ok = r.ok
             let out = match cli.format {
@@ -696,7 +704,7 @@ priv fn run_cli(cli: Cli) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, 
             if ok { 0 } else { 1 }
         },
         .Config { scope_mod, key_filter, only_local, all, summary } => {
-            let g = odoo_inspect.graph.build_graph_with_jobs(ws, jobs)
+            let g = build_graph_checked(ws, jobs)
             let eff = resolve_inv_local(g, scope_mod, only_local, all)
             let q = odoo_inspect.config_cmd.ConfigQuery {
                 scope_module: scope_mod.clone(),

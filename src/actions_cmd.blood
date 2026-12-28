@@ -94,37 +94,6 @@ priv fn matches_model_ref(raw: Option<str>, model: str, suffix: str) -> bool {
     r == model || r == suffix || r.ends_with(".$suffix")
 }
 
-priv fn field_text(doc: odoo_inspect.xml_dom.XmlDoc, id: u64) -> Option<str> {
-    match odoo_inspect.xml_dom.node_text(doc, id) {
-        .Some(t) => {
-            let norm = odoo_inspect.util.normalize_ws(t)
-            if norm.is_empty() { .None } else { .Some(norm) }
-        },
-        .None => .None,
-    }
-}
-
-priv fn truncate_chars(s: str, max_chars: u64) -> str {
-    let single = odoo_inspect.util.normalize_ws(s)
-    let count: u64 = 0
-    let cut_byte: u64 = single.len()
-    let byte_pos: u64 = 0
-    for c in single.chars() {
-        if count == max_chars {
-            cut_byte = byte_pos
-            break
-        }
-        count += 1
-        let d = std.text.decode_char(single, byte_pos)
-        byte_pos += d.len
-    }
-    if cut_byte < single.len() {
-        "${single[0..cut_byte]}..."
-    } else {
-        single
-    }
-}
-
 priv fn build_breadcrumb(menu_id: str, lookup: Map<str, (Option<str>, Option<str>)>) -> Vec<str> {
     let parts: Vec<str> = []
     let seen: Set<str> = Set.new()
@@ -142,16 +111,6 @@ priv fn build_breadcrumb(menu_id: str, lookup: Map<str, (Option<str>, Option<str
     }
     parts.reverse()
     parts
-}
-
-priv fn cmp_loc(g: odoo_inspect.graph.ModuleGraph, am: str, af: str, al: u64, bm: str, bf: str, bl: u64) -> Ordering {
-    let oa = odoo_inspect.graph.module_order(g, am)
-    let ob = odoo_inspect.graph.module_order(g, bm)
-    if oa < ob { return .Less }
-    if oa > ob { return .Greater }
-    let fc = std.text.cmp(af, bf)
-    if !(fc is .Equal) { return fc }
-    if al < bl { .Less } else if al > bl { .Greater } else { .Equal }
 }
 
 priv struct ModuleActionsScan {
@@ -222,20 +181,20 @@ pub fn inspect_actions(
                         for cid in doc.nodes[nid].children {
                             if doc.nodes[cid].tag != "field" { continue }
                             let fnm = odoo_inspect.xml_dom.attr(doc, cid, "name") ?? ""
-                            if fnm == "name" { name = field_text(doc, cid) }
-                            else if fnm == "res_model" { res_model = field_text(doc, cid) }
+                            if fnm == "name" { name = odoo_inspect.xml_dom.field_text(doc, cid) }
+                            else if fnm == "res_model" { res_model = odoo_inspect.xml_dom.field_text(doc, cid) }
                             else if fnm == "binding_model_id" {
                                 if odoo_inspect.xml_dom.attr(doc, cid, "ref") is .Some(r) {
                                     binding_model = .Some(odoo_inspect.xml_index.qualify_id(mod_name, r.trim()))
                                 }
-                            } else if fnm == "view_mode" { view_mode = field_text(doc, cid) }
+                            } else if fnm == "view_mode" { view_mode = odoo_inspect.xml_dom.field_text(doc, cid) }
                             else if fnm == "view_id" {
                                 if odoo_inspect.xml_dom.attr(doc, cid, "ref") is .Some(r) {
                                     view_id = .Some(odoo_inspect.xml_index.qualify_id(mod_name, r.trim()))
                                 }
-                            } else if fnm == "domain" { domain = field_text(doc, cid) }
-                            else if fnm == "context" { context = field_text(doc, cid) }
-                            else if fnm == "target" { target = field_text(doc, cid) }
+                            } else if fnm == "domain" { domain = odoo_inspect.xml_dom.field_text(doc, cid) }
+                            else if fnm == "context" { context = odoo_inspect.xml_dom.field_text(doc, cid) }
+                            else if fnm == "target" { target = odoo_inspect.xml_dom.field_text(doc, cid) }
                             else if fnm == "groups_id" || fnm == "group_ids" {
                                 groups = match odoo_inspect.xml_dom.attr(doc, cid, "eval") {
                                     .Some(ev) => .Some(ev),
@@ -261,16 +220,16 @@ pub fn inspect_actions(
                         for cid in doc.nodes[nid].children {
                             if doc.nodes[cid].tag != "field" { continue }
                             let fnm = odoo_inspect.xml_dom.attr(doc, cid, "name") ?? ""
-                            if fnm == "name" { name = field_text(doc, cid) }
-                            else if fnm == "model" { rep_model = field_text(doc, cid) }
+                            if fnm == "name" { name = odoo_inspect.xml_dom.field_text(doc, cid) }
+                            else if fnm == "model" { rep_model = odoo_inspect.xml_dom.field_text(doc, cid) }
                             else if fnm == "binding_model_id" {
                                 if odoo_inspect.xml_dom.attr(doc, cid, "ref") is .Some(r) {
                                     binding_model = .Some(odoo_inspect.xml_index.qualify_id(mod_name, r.trim()))
                                 }
-                            } else if fnm == "report_type" { report_type = field_text(doc, cid) }
-                            else if fnm == "report_name" { report_name = field_text(doc, cid) }
-                            else if fnm == "report_file" { report_file = field_text(doc, cid) }
-                            else if fnm == "print_report_name" { print_report_name = field_text(doc, cid) }
+                            } else if fnm == "report_type" { report_type = odoo_inspect.xml_dom.field_text(doc, cid) }
+                            else if fnm == "report_name" { report_name = odoo_inspect.xml_dom.field_text(doc, cid) }
+                            else if fnm == "report_file" { report_file = odoo_inspect.xml_dom.field_text(doc, cid) }
+                            else if fnm == "print_report_name" { print_report_name = odoo_inspect.xml_dom.field_text(doc, cid) }
                         }
                         if (rep_model is .Some(rm) && rm == model) || matches_model_ref(binding_model, model, model_xml_suffix) {
                             reports.push(ReportActionInfo {
@@ -288,7 +247,7 @@ pub fn inspect_actions(
                         for cid in doc.nodes[nid].children {
                             if doc.nodes[cid].tag != "field" { continue }
                             let fnm = odoo_inspect.xml_dom.attr(doc, cid, "name") ?? ""
-                            if fnm == "name" { name = field_text(doc, cid) }
+                            if fnm == "name" { name = odoo_inspect.xml_dom.field_text(doc, cid) }
                             else if fnm == "model_id" {
                                 if odoo_inspect.xml_dom.attr(doc, cid, "ref") is .Some(r) {
                                     model_ref = .Some(odoo_inspect.xml_index.qualify_id(mod_name, r.trim()))
@@ -297,10 +256,10 @@ pub fn inspect_actions(
                                 if odoo_inspect.xml_dom.attr(doc, cid, "ref") is .Some(r) {
                                     binding_model = .Some(odoo_inspect.xml_index.qualify_id(mod_name, r.trim()))
                                 }
-                            } else if fnm == "state" { state = field_text(doc, cid) }
+                            } else if fnm == "state" { state = odoo_inspect.xml_dom.field_text(doc, cid) }
                             else if fnm == "code" {
                                 if odoo_inspect.xml_dom.node_text(doc, cid) is .Some(t) {
-                                    let sn = truncate_chars(t, 120)
+                                    let sn = odoo_inspect.util.truncate_chars(t, 120)
                                     if !sn.is_empty() { code_snippet = .Some(sn) }
                                 }
                             }
@@ -322,14 +281,14 @@ pub fn inspect_actions(
                         for cid in doc.nodes[nid].children {
                             if doc.nodes[cid].tag != "field" { continue }
                             let fnm = odoo_inspect.xml_dom.attr(doc, cid, "name") ?? ""
-                            if fnm == "name" { name = field_text(doc, cid) }
-                            else if fnm == "tag" { client_tag = field_text(doc, cid) }
-                            else if fnm == "target" { target = field_text(doc, cid) }
-                            else if fnm == "context" { context = field_text(doc, cid) }
+                            if fnm == "name" { name = odoo_inspect.xml_dom.field_text(doc, cid) }
+                            else if fnm == "tag" { client_tag = odoo_inspect.xml_dom.field_text(doc, cid) }
+                            else if fnm == "target" { target = odoo_inspect.xml_dom.field_text(doc, cid) }
+                            else if fnm == "context" { context = odoo_inspect.xml_dom.field_text(doc, cid) }
                             else if fnm == "params" {
                                 params = match odoo_inspect.xml_dom.attr(doc, cid, "eval") {
                                     .Some(ev) => .Some(ev),
-                                    .None => field_text(doc, cid),
+                                    .None => odoo_inspect.xml_dom.field_text(doc, cid),
                                 }
                             } else if fnm == "binding_model_id" {
                                 if odoo_inspect.xml_dom.attr(doc, cid, "ref") is .Some(r) {
@@ -356,7 +315,7 @@ pub fn inspect_actions(
                         for cid in doc.nodes[nid].children {
                             if doc.nodes[cid].tag != "field" { continue }
                             let fnm = odoo_inspect.xml_dom.attr(doc, cid, "name") ?? ""
-                            if fnm == "name" { name = field_text(doc, cid) }
+                            if fnm == "name" { name = odoo_inspect.xml_dom.field_text(doc, cid) }
                             else if fnm == "parent_id" {
                                 if odoo_inspect.xml_dom.attr(doc, cid, "ref") is .Some(r) {
                                     parent = .Some(odoo_inspect.xml_index.qualify_id(mod_name, r.trim()))
@@ -527,16 +486,16 @@ pub fn inspect_actions(
         client_actions = kca
     }
 
-    act_windows.sort_by { a, b => cmp_loc(g, a.mod_name, a.file, a.line, b.mod_name, b.file, b.line) }
-    reports.sort_by { a, b => cmp_loc(g, a.mod_name, a.file, a.line, b.mod_name, b.file, b.line) }
-    server_actions.sort_by { a, b => cmp_loc(g, a.mod_name, a.file, a.line, b.mod_name, b.file, b.line) }
-    client_actions.sort_by { a, b => cmp_loc(g, a.mod_name, a.file, a.line, b.mod_name, b.file, b.line) }
+    act_windows.sort_by { a, b => odoo_inspect.graph.cmp_loc(g, a.mod_name, a.file, a.line, b.mod_name, b.file, b.line) }
+    reports.sort_by { a, b => odoo_inspect.graph.cmp_loc(g, a.mod_name, a.file, a.line, b.mod_name, b.file, b.line) }
+    server_actions.sort_by { a, b => odoo_inspect.graph.cmp_loc(g, a.mod_name, a.file, a.line, b.mod_name, b.file, b.line) }
+    client_actions.sort_by { a, b => odoo_inspect.graph.cmp_loc(g, a.mod_name, a.file, a.line, b.mod_name, b.file, b.line) }
     menus.sort_by { a, b =>
         let sa = a.sequence ?? 10
         let sb = b.sequence ?? 10
         if sa < sb { return .Less }
         if sa > sb { return .Greater }
-        cmp_loc(g, a.mod_name, a.file, a.line, b.mod_name, b.file, b.line)
+        odoo_inspect.graph.cmp_loc(g, a.mod_name, a.file, a.line, b.mod_name, b.file, b.line)
     }
 
     ActionsReport {

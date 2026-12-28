@@ -52,10 +52,6 @@ priv struct ParsedAddon {
     result: Result<odoo_inspect.manifest.Manifest, str>
 }
 
-pub fn build_graph(ws: odoo_inspect.workspace.ResolvedWorkspace) -> ModuleGraph needs { std.sys.Fs, std.tasks.Tasks } {
-    build_graph_with_jobs(ws, 1)
-}
-
 pub fn build_graph_with_jobs(ws: odoo_inspect.workspace.ResolvedWorkspace, jobs: u64) -> ModuleGraph needs { std.sys.Fs, std.tasks.Tasks } {
     let candidates: Vec<CandidateAddon> = []
     for ap in ws.addons_paths {
@@ -307,6 +303,16 @@ pub fn module_order(g: ModuleGraph, mod_name: str) -> u64 {
     g.order_index.lookup(mod_name) ?? std.u64.MAX
 }
 
+pub fn cmp_loc(g: ModuleGraph, am: str, af: str, al: u64, bm: str, bf: str, bl: u64) -> Ordering {
+    let oa = module_order(g, am)
+    let ob = module_order(g, bm)
+    if oa < ob { return .Less }
+    if oa > ob { return .Greater }
+    let fc = std.text.cmp(af, bf)
+    if !(fc is .Equal) { return fc }
+    if al < bl { .Less } else if al > bl { .Greater } else { .Equal }
+}
+
 pub fn resolve_file_path(g: ModuleGraph, mod_name: str, rel_file: str) -> str needs { std.sys.Fs } {
     match g.name_to_idx.lookup(mod_name) {
         .Some(idx) => odoo_inspect.util.canonical_or_own(std.path.join(g.modules[idx].path, rel_file)),
@@ -425,13 +431,13 @@ pub fn deps_report(g: ModuleGraph, mod_name: str) -> DepsReport fails { odoo_ins
         if !added { break }
     }
 
-    // Reverse dependency graph
+    // Reverse dependency graph (move out of map to avoid O(N^2) Vec cloning)
     let rev_map: Map<str, Vec<str>> = Map.new()
     for m in g.modules {
         for dep in m.manifest.depends {
-            let cur_list = rev_map.lookup(dep) ?? []
+            let cur_list = match rev_map.remove(dep) { .Some(v) => v, .None => [] }
             cur_list.push(m.name.clone())
-            rev_map.insert(dep.clone(), cur_list)
+            rev_map.insert(dep.clone(), move cur_list)
         }
     }
     let rev_raw = rev_map.lookup(mod_name) ?? []

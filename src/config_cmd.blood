@@ -39,7 +39,7 @@ priv fn is_v20_config_method(name: str) -> bool {
         || name == "set_bool" || name == "set_int" || name == "set_float" || name == "set_str"
 }
 
-priv fn collect_icp_var_names(toks: Vec<odoo_inspect.py_ast.PyToken>) -> Set<str> {
+pub fn collect_icp_var_names(toks: Vec<odoo_inspect.py_ast.PyToken>) -> Set<str> {
     let vars: Set<str> = Set.new()
     let len = toks.len()
     let i: u64 = 0
@@ -66,7 +66,26 @@ priv fn collect_icp_var_names(toks: Vec<odoo_inspect.py_ast.PyToken>) -> Set<str
     vars
 }
 
-priv fn receiver_is_icp(toks: Vec<odoo_inspect.py_ast.PyToken>, dot_pos: u64, icp_vars: Set<str>, in_icp_model: bool) -> bool {
+pub fn file_is_icp_model(toks: Vec<odoo_inspect.py_ast.PyToken>) -> bool {
+    let len = toks.len()
+    let i: u64 = 0
+    while i + 2 < len {
+        if toks[i].kind is .Ident && (toks[i].text == "_name" || toks[i].text == "_inherit")
+            && toks[i + 1].kind is .Eq
+        {
+            let (expr, nx) = odoo_inspect.py_ast.parse_expr(toks, i + 2, len)
+            if odoo_inspect.py_ast.expr_as_str_list(expr).contains("ir.config_parameter") {
+                return true
+            }
+            i = nx
+            continue
+        }
+        i += 1
+    }
+    false
+}
+
+pub fn receiver_is_icp(toks: Vec<odoo_inspect.py_ast.PyToken>, dot_pos: u64, icp_vars: Set<str>, in_icp_model: bool) -> bool {
     let start_pos = receiver_start_tok(toks, dot_pos)
     let p = start_pos
     while p < dot_pos {
@@ -149,12 +168,9 @@ priv fn scan_py_config(
     let rel = ctx.rel
     let toks = odoo_inspect.py_ast.tokenize_python(src)
     let len = toks.len()
-    let icp_vars: Set<str> = if ctx.allow_v20_typed && src.contains("ir.config_parameter") {
-        collect_icp_var_names(toks)
-    } else {
-        Set.new()
-    }
-    let in_icp_model = ctx.allow_v20_typed && (src.contains("_name = 'ir.config_parameter'") || src.contains("_name = \"ir.config_parameter\"") || src.contains("_inherit = 'ir.config_parameter'") || src.contains("_inherit = \"ir.config_parameter\""))
+    let has_icp = ctx.allow_v20_typed && src.contains("ir.config_parameter")
+    let icp_vars: Set<str> = if has_icp { collect_icp_var_names(toks) } else { Set.new() }
+    let in_icp_model = has_icp && file_is_icp_model(toks)
     let pos: u64 = 0
     let last_assign_ident: Option<str> = .None
     let last_assign_line: u64 = 0
@@ -336,8 +352,8 @@ pub fn inspect_config(g: odoo_inspect.graph.ModuleGraph, query: ConfigQuery) -> 
         }
         for py_file in odoo_inspect.util.walk_py_files(m.path, false) {
             let src = match odoo_inspect.util.read_file_lossy(py_file) { .Some(s) => s, .None => continue }
-            let has_legacy = src.contains("config_parameter") || src.contains("get_param") || src.contains("set_param")
-            if !has_legacy { continue }
+            let has_icp_hint = src.contains("config_parameter") || src.contains("get_param") || src.contains("set_param")
+            if !has_icp_hint { continue }
             let rel = odoo_inspect.util.rel_path(py_file, m.path)
             let canon = odoo_inspect.graph.resolve_file_path(g, mod_name, rel)
             scan_py_config(src, PyConfigScanCtx { mod_name: mod_name.clone(), is_local, canon, rel, allow_v20_typed }, mut occurrences)
