@@ -20,6 +20,7 @@ Static, read-only **Blood** (`v0.0.25`) CLI (`odoo-inspect`) for deterministic i
 - **Finish gate:**
 
 ```sh
+blood pkg fetch   # required once on a fresh clone
 blood check
 blood lint
 blood lint --dead --entry odoo_inspect.main

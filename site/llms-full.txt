@@ -1,0 +1,173 @@
+# odoo-inspect-blood — Full Reference (v0.7.0)
+
+Fast, **100% static**, read-only **Blood** (`v0.0.25`) CLI for deterministic inspection of **Odoo 16–20** codebases.
+Zero PostgreSQL, zero daemon, zero network, zero FFI. Capabilities are bounded in `package.blood` to `[.Fs, .Env, .Stdio, .Process, .Scheduler]`.
+Successor to the archived Rust [`antoniodavid/odoo-inspect`](https://github.com/antoniodavid/odoo-inspect) (`2×` smaller binary, `2×–15×` faster on ~1,500-module workspaces).
+
+## Installation
+
+### Automated Binary Installer (Linux x86_64, macOS arm64)
+
+```sh
+curl -fsSL https://antoniodavid.github.io/odoo-inspect-blood/install.sh | sh
+```
+
+Options:
+- `--version <tag>` (or `ODOO_INSPECT_VERSION=<tag>`): pin a release tag (e.g. `v0.7.0`).
+- `--dir <path>` (or `INSTALL_DIR=<path>`): destination directory (default `$HOME/.local/bin`).
+- Verifies `SHA256SUMS.txt` when `sha256sum` or `shasum` is available.
+- Falls back to cloning and compiling with `blood pkg fetch && blood build --opt 3 --lto full` if no prebuilt archive matches the host.
+
+### From Source (Blood 0.0.25 + Clang 16+)
+
+```sh
+git clone https://github.com/antoniodavid/odoo-inspect-blood.git
+cd odoo-inspect-blood
+blood pkg fetch
+make install
+```
+
+### Installing the Agent Skill
+
+```sh
+# Agent Skills CLI
+npx skills add antoniodavid/odoo-inspect-blood
+
+# Manual install (OpenCode / Antigravity / Codex / generic)
+mkdir -p .agents/skills/odoo-inspect
+curl -fsSL https://antoniodavid.github.io/odoo-inspect-blood/SKILL.md -o .agents/skills/odoo-inspect/SKILL.md
+
+# OpenCode global
+mkdir -p ~/.config/opencode/skills/odoo-inspect
+curl -fsSL https://antoniodavid.github.io/odoo-inspect-blood/SKILL.md -o ~/.config/opencode/skills/odoo-inspect/SKILL.md
+
+# Claude Code global
+mkdir -p ~/.claude/skills/odoo-inspect
+curl -fsSL https://antoniodavid.github.io/odoo-inspect-blood/SKILL.md -o ~/.claude/skills/odoo-inspect/SKILL.md
+```
+
+## Global Flags
+
+Accepted before or after any subcommand:
+
+| Flag | Default | Description |
+|---|---|---|
+| `--root <path>` | `.` | Target workspace or addon directory |
+| `--config <path>` | auto | Explicit `odoo.conf` path |
+| `--addons-path <path>` | auto | Explicit `addons_path` entry (repeatable) |
+| `--odoo-src <path>` | auto | Explicit Odoo core source directory (containing `odoo/release.py`) |
+| `--format <fmt>` | `json-compact` | `json-compact`, `json`, `llm` (alias `compact`), `text`, `sarif` |
+| `-j`, `--jobs <N>` | `min(CPUs, 4)` | Cap worker threads (overrides `ODOO_INSPECT_JOBS`) |
+| `-V`, `--version` | — | Print version (`odoo-inspect 0.7.0-blood`) |
+| `-h`, `--help` | — | Print top-level or per-subcommand help |
+
+## Output Formats
+
+- `json-compact` *(default)*: Single-line JSON omitting `null` fields and empty arrays/maps.
+- `llm` / `compact`: Token-minimized JSON for AI agents — emits a single `"root"` key, strips shared root prefixes from local paths, collapses `template_path` to `".xml"` when matching, and omits redundant `file`, `manifest_path`, and default `false` flags.
+- `json`: Pretty-printed JSON with canonical resolved `path`, relative `file`, and `is_local`.
+- `text`: Compact human/agent summary emitting a single `root:` header with relative local `path:line` entries.
+- `sarif`: SARIF 2.1.0 for GitHub Code Scanning (`verify`, `verify-refs`, `verify-views`, `check-compat`; per-line results).
+
+## Workspace Resolution Cascade
+
+1. Explicit CLI flags (`--addons-path`, `--odoo-src`, `--config <odoo.conf>`).
+2. `odoo.conf` / `odoo/auto/odoo.conf` / `config/odoo.conf` walking up from `--root` (remaps Doodba `/opt/odoo/...` container paths automatically).
+3. `odools.toml` walking up from `--root` (`odoo_path` and `addons_paths`; handles `#` and `,` inside quoted paths).
+4. Doodba layout (`odoo/auto/addons`, `odoo/custom/src/addons.yaml`) or local directory fallback.
+
+In multi-repo Doodba workspaces, pass `--root <sibling-repo>` so `[local]` marks that repo's addons, or omit `--only-local` to trace symbols across every active `addons_path` repo.
+
+## All 18 Subcommands
+
+### `env`
+Detect `odoo/release.py` series, local manifest versions, git branch, edition (`community`/`enterprise`), resolved `addons_path`, Doodba `/opt/odoo/` remaps, `odools.toml`, and named discrepancies. Exit code: `0`.
+
+### `deps <module>`
+Resolved active `Path:`, transitive `depends` in deterministic $O((V + E) \log V)$ topological load order, active reverse dependents, satisfied `auto_install` bridges (boolean and list forms), missing deps, and `search_universe_count`. Excludes `installable: False`.
+- Flags: `--with-universe`. Exit code: `0` (or `2` if missing/uninstallable).
+
+### `model <model>`
+`_name` / `_inherit` (including mixins in `inherits`) / `_inherits` chain ordered by module load order, fields, methods/decorators, constraints (`_sql_constraints` & `models.Constraint`), and ACL rows (respects `manifest.security_files` and quoted BOM CSV headers).
+- Flags: `--module <mod>`, `--limit <n>` (default `50`), `--include-tests`, `--only-local`, `--summary`, `--section fields,methods,constraints,acls`. Exit code: `0`.
+
+### `field <model.field>`
+Field overrides in load order, same-model and cross-model reactive methods (`@api.depends`/`constrains`/`onchange`, e.g. `move_line_ids.owner_id`), and dependency-subgraph XML/QWeb usages (filters out unrelated modules outside the model's dependency subgraph).
+- Flags: `--module <mod>`, `--only-local`. Exit code: `0`.
+
+### `method <model.method>`
+Topological override chain with signature, decorators, `path:line`, and full-chain `super()` break detection (preserved even under `--only-local`).
+- Flags: `--module <mod>`, `--only-local`. Exit code: `0`.
+
+### `views <model>`
+Base views grouped by type (`form`, `list`/`tree`, `kanban`, `search`, ...) with recursive inheritance trees and `<xpath>`. `--only-local` prunes unrelated siblings while preserving parent chains.
+- Flags: `--module <mod>`, `--only-local`, `--summary`. Exit code: `0`.
+
+### `security <model>`
+Unified ACLs (`ir.model.access.csv` + Odoo 20 `ir.access.csv` `operation`/`domain`), `ir.rule` record rules (global vs group), and field `groups=`.
+- Flags: `--module <mod>`, `--only-local`. Exit code: `0`.
+
+### `actions <model>`
+UI entrypoint bridge: `menuitem` breadcrumbs to `ir.actions.act_window`, `ir.actions.report`, `ir.actions.server`, and `ir.actions.client`.
+- Flags: `--module <mod>`, `--only-local`. Exit code: `0`.
+
+### `owl`
+Asset bundles (`manifest['assets']` directives), OWL `Component` + `template_path` (comment-aware JS scanner supporting both `static template = ...` and `ClassName.template = ...`), registries, `patch()`, and client QWeb (`t-name`/`t-inherit`). Local by default.
+- Flags: `--module <mod>`, `--bundle <name>`, `--symbol <substr>`, `--only-local`, `--all`, `--summary`, `--section assets,components,registries,patches,templates`. Exit code: `0`.
+
+### `routes`
+HTTP/JSON-RPC controller inventory (`@http.route` paths resolving relative Python constants such as `from .base import API_PREFIX`), security flags (`public_auth`, `csrf_disabled`), and cross-addon route collisions (preserved under local scope). Local by default.
+- Flags: `--module <mod>`, `--path <prefix-or-substr>`, `--only-local`, `--all`, `--summary`. Exit code: `0`.
+
+### `automations`
+Inventory `ir.cron`, `mail.template`, `base.automation`, and `TransientModel` wizards (with related models). Local by default.
+- Flags: `--model <name>`, `--module <mod>`, `--only-local`, `--all`, `--summary`, `--section crons,mail_templates,base_automations,wizards`. Exit code: `0`.
+
+### `config`
+Inventory `ir.config_parameter` XML (secrets redacted), `res.config.settings` `config_parameter="..."` fields, and `get_param`/`set_param` plus Odoo 20 typed `get_{bool,int,float,str}`/`set_*` calls (rejects dynamic f-string keys). Local by default.
+- Flags: `--module <mod>`, `--key <substr>`, `--only-local`, `--all`, `--summary`. Exit code: `0`.
+
+### `xml <mod.xmlid>`
+Full view/QWeb template inheritance tree (`<record>`, `<template inherit_id>`, `<t t-call>`, `<xpath>`).
+- Flags: `--module <mod>`. Exit code: `0` if found, `1` if missing.
+
+### `check-compat <module>`
+Deterministic Odoo 16–20 breaking-change audit (including `py_config_param_removed` on `ir.config_parameter` receivers and comment-aware JS checks) + `migrations/` script inventory. Groups repeated findings in text/JSON; keeps per-line findings in SARIF.
+- Flags: `--target <series>` (default `20.0`). Supports `--format sarif`. Exit code: `0` if clean, `1` on breaking errors.
+
+### `verify-refs <module>`
+2-phase XML/CSV reference, malformed XML (`xml_parse_error`), and undeclared-dependency validator across XML (`groups=`, `t-groups=`, `<attribute name="groups">` with `!`/`-` negation, and `<function model="ir.model.data" name="_update_xmlids">`) and CSV.
+- Supports `--format sarif`. Exit code: `0` if OK, `1` on errors.
+
+### `verify-views <module>`
+Static `<field name="...">` (mixins, `_inherits`, inline subviews) and `<xpath>`/`position=` target validator across `depends` closure + cross-model `inherit_id` ancestors. Validates:
+- `@name='...'` and `@id='...'` (including `<setting>` in Odoo 17–20)
+- `hasclass('cls')` (including `<kanban><templates>`)
+- Single-step bare structural tags (`//form`, `//header`, `//sheet`, `//notebook`, `//footer`, `//kanban`, `//list`, `//tree`, `//search`, `//calendar`, `//pivot`, `//graph`)
+- Trailing parent-axis anchors (`/..`, e.g. `//field[@name='use_create_lots']/../..`) without aborting child field checks
+- Supports `--format sarif`. Exit code: `0` if OK, `1` on errors.
+
+### `verify <module>`
+CI meta-command running `verify-refs` + `verify-views` (+ optional `--target <series>` `check-compat`) in one call.
+- Supports `--format sarif`. Exit code: `0` if OK, `1` on any error.
+
+### `init-odools`
+Print a ready-to-use `odools.toml` resolved from the workspace (`odoo.conf` / Doodba / flags). Exit code: `0`.
+
+## GitHub Actions CI + SARIF Example
+
+```yaml
+- name: Install odoo-inspect
+  run: curl -fsSL https://antoniodavid.github.io/odoo-inspect-blood/install.sh | sh
+
+- name: Verify Odoo module
+  run: |
+    export PATH="$HOME/.local/bin:$PATH"
+    odoo-inspect --format sarif verify my_module --target 20.0 > odoo-inspect.sarif
+
+- name: Upload SARIF
+  if: always()
+  uses: github/codeql-action/upload-sarif@v3
+  with:
+    sarif_file: odoo-inspect.sarif
+```

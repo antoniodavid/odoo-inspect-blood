@@ -1,6 +1,8 @@
 # `odoo-inspect-blood`
 
 [![CI](https://github.com/antoniodavid/odoo-inspect-blood/actions/workflows/ci.yml/badge.svg)](https://github.com/antoniodavid/odoo-inspect-blood/actions/workflows/ci.yml)
+[![Docs](https://img.shields.io/badge/docs-GitHub%20Pages-8b1e24.svg)](https://antoniodavid.github.io/odoo-inspect-blood/)
+[![Release](https://img.shields.io/github/v/release/antoniodavid/odoo-inspect-blood)](https://github.com/antoniodavid/odoo-inspect-blood/releases)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 ![Blood 0.0.25](https://img.shields.io/badge/Blood-0.0.25-8b1e24.svg)
 ![Odoo 16-20](https://img.shields.io/badge/Odoo-16%20--%2020-714B67.svg)
@@ -29,17 +31,24 @@ Package {
 
 ## Install & Build
 
-Requires **Blood `0.0.25`** and **Clang 16+** (`$BLOOD_CC`). Install Blood from [`anomalyco/blood` releases](https://github.com/anomalyco/blood/releases):
+### Prebuilt Binary (Linux `x86_64` / macOS `arm64`)
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/anomalyco/blood/HEAD/tools/install/install.sh | sh
+curl -fsSL https://antoniodavid.github.io/odoo-inspect-blood/install.sh | sh
 ```
 
-Build and install `odoo-inspect` into `~/.local/bin/odoo-inspect`:
+Verifies `SHA256SUMS.txt` and installs to `~/.local/bin/odoo-inspect` (falls back to building from source if `blood` is installed).
+
+Docs & machine-readable guides: [Documentation Site](https://antoniodavid.github.io/odoo-inspect-blood/) · [`llms.txt`](https://antoniodavid.github.io/odoo-inspect-blood/llms.txt) · [`llms-full.txt`](https://antoniodavid.github.io/odoo-inspect-blood/llms-full.txt) · [`SKILL.md`](https://antoniodavid.github.io/odoo-inspect-blood/SKILL.md)
+
+### From Source (Blood `0.0.25` + Clang 16+)
+
+Install Blood from [`anomalyco/blood` releases](https://github.com/anomalyco/blood/releases), then fetch locked packages and build:
 
 ```sh
 git clone https://github.com/antoniodavid/odoo-inspect-blood.git
 cd odoo-inspect-blood
+blood pkg fetch
 make install
 odoo-inspect --version
 ```
@@ -146,6 +155,7 @@ Trust returned `path:line` entries (relative to `root:` for local addons) and op
 Inner loop: edit and run `blood test`. Finish gate once at the end:
 
 ```sh
+make fetch        # blood pkg fetch (required once on a fresh clone)
 make check        # blood check
 make lint         # blood lint (0 findings)
 blood lint --dead --entry odoo_inspect.main

@@ -5,9 +5,12 @@ BIN := build/odoo-inspect-blood
 OPT ?= 3
 LTO ?= full
 
-.PHONY: all check lint build dev install test-unit test-parity test clean
+.PHONY: all fetch check lint build dev install test-unit test-parity test clean
 
 all: build
+
+fetch:
+	$(BLOOD) pkg fetch
 
 check:
 	$(BLOOD) check

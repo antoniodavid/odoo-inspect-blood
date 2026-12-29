@@ -19,11 +19,17 @@ Check availability first:
 command -v odoo-inspect && odoo-inspect --version
 ```
 
-If missing, install **Blood `0.0.25`** (from [`anomalyco/blood`](https://github.com/anomalyco/blood/releases)) and build `odoo-inspect` from [`antoniodavid/odoo-inspect-blood`](https://github.com/antoniodavid/odoo-inspect-blood):
+If missing, install the prebuilt binary (Linux `x86_64` / macOS `arm64`, SHA-256 verified, with Blood source fallback):
+
+```sh
+curl -fsSL https://antoniodavid.github.io/odoo-inspect-blood/install.sh | sh
+```
+
+Or build from source with **Blood `0.0.25`** + Clang 16+:
 
 ```sh
 git clone https://github.com/antoniodavid/odoo-inspect-blood.git
-cd odoo-inspect-blood && make install
+cd odoo-inspect-blood && blood pkg fetch && make install
 ```
 
 Done when `odoo-inspect --version` prints `0.7.0-blood` (or newer).
@@ -69,3 +75,5 @@ Done when `odoo-inspect --version` prints `0.7.0-blood` (or newer).
 ## 5. Trust & Efficiency Rule
 
 Trust returned `path:line` entries (join relative local paths with the `root:` header) and open **only** those lines to inspect business logic. Fall back to `CodeGraph` or a targeted `rg`/`grep` only for lookups outside `odoo-inspect`'s static scope (e.g., `context` keys, error messages, internal Python/JS helpers, CSS classes).
+
+Full agent docs: <https://antoniodavid.github.io/odoo-inspect-blood/llms-full.txt>
