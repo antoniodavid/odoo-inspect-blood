@@ -18,7 +18,7 @@ jobs:
         include:
           - os: ubuntu-latest
             host: linux-x86_64
-          - os: macos-15
+          - os: macos-latest
             host: macos-arm64
     steps:
       - uses: actions/checkout@v4
@@ -52,6 +52,9 @@ jobs:
           tar -xzf "$tmp/$archive" -C "$dir"
           echo "$dir" >> "$GITHUB_PATH"
           "$dir/blood" --version
+
+      - name: Fetch Packages
+        run: blood pkg fetch
 
       - name: Check & Lint
         run: |
