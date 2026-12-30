@@ -543,3 +543,130 @@ test "verify_views validates @id, hasclass, bare structural tags, and trailing p
         assert bad_rep.missing_fields[0].target == "ghost_after"
     }
 }
+
+test "workspace ignores unrelated ancestor odoo.conf and odools.toml for standalone checkouts" {
+    provide { std.sys.MemFs } {
+        // Ancestor stray odoo.conf and odools.toml pointing to O19
+        std.sys.Fs.make_dir_all("/work/Odoo/O19/odoo/addons/sale")?
+        std.sys.Fs.make_dir_all("/work/Odoo/O19/odoo/odoo/addons/base")?
+        std.sys.Fs.make_dir_all("/work/Odoo/O19/enterprise/ent_mod")?
+        std.sys.Fs.make_dir_all("/work/Odoo/O20/odoo/addons/sale")?
+        std.sys.Fs.make_dir_all("/work/Odoo/O20/odoo/odoo/addons/base")?
+        std.sys.Fs.make_dir_all("/work/Odoo/standalone_oca/my_addon")?
+
+        std.sys.write_text("/work/Odoo/O19/odoo/odoo/release.py", "version_info = (19, 0, 0, 'final', 0, '')\n")?
+        std.sys.write_text("/work/Odoo/O19/odoo/addons/sale/__manifest__.py", "{'name': 'Sale', 'version': '19.0.1.0.0'}\n")?
+        std.sys.write_text("/work/Odoo/O19/odoo/odoo/addons/base/__manifest__.py", "{'name': 'Base', 'version': '19.0.1.0.0'}\n")?
+        std.sys.write_text("/work/Odoo/O19/enterprise/ent_mod/__manifest__.py", "{'name': 'Ent', 'version': '19.0.1.0.0'}\n")?
+
+        std.sys.write_text("/work/Odoo/O20/odoo/odoo/release.py", "version_info = (20, 0, 0, 'final', 0, '')\n")?
+        std.sys.write_text("/work/Odoo/O20/odoo/addons/sale/__manifest__.py", "{'name': 'Sale', 'version': '20.0.1.0.0'}\n")?
+        std.sys.write_text("/work/Odoo/O20/odoo/odoo/addons/base/__manifest__.py", "{'name': 'Base', 'version': '20.0.1.0.0'}\n")?
+
+        std.sys.write_text("/work/Odoo/standalone_oca/my_addon/__manifest__.py", "{'name': 'My Addon', 'version': '18.0.1.0.0'}\n")?
+
+        // Stray ancestor config files at /work
+        std.sys.write_text(
+            "/work/odoo.conf",
+            "[options]\naddons_path = /work/Odoo/O19/odoo/addons, /work/Odoo/O19/odoo/odoo/addons\n",
+        )?
+        std.sys.write_text(
+            "/work/odools.toml",
+            "[[config]]\nname = \"default\"\nodoo_path = \"/work/Odoo/O19/odoo\"\naddons_paths = [\"/work/Odoo/O19/odoo/addons\"]\n",
+        )?
+
+        // O19 workspace has odoo.conf (without enterprise) and odools.toml (with enterprise via singular addons_path)
+        std.sys.write_text(
+            "/work/Odoo/O19/odoo.conf",
+            "[options]\naddons_path = /work/Odoo/O19/odoo/addons, /work/Odoo/O19/odoo/odoo/addons\n",
+        )?
+        std.sys.write_text(
+            "/work/Odoo/O19/odools.toml",
+            "[main]\nodoo_path = \"/work/Odoo/O19/odoo\"\naddons_path = [\n    \"/work/Odoo/O19/odoo/addons\",\n    \"/work/Odoo/O19/enterprise\"\n]\n",
+        )?
+
+        // 1. O20/odoo ignores stray /work/odoo.conf and /work/odools.toml
+        let ws20 = odoo_inspect.workspace.resolve_workspace(odoo_inspect.workspace.WorkspaceOptions {
+            root: "/work/Odoo/O20/odoo",
+            config: .None,
+            addons_path: [],
+            odoo_src: .None,
+        })?
+        assert ws20.source_kind == "fallback_local"
+        assert ws20.config_file.is_none()
+        assert ws20.odools_toml.is_none()
+        assert ws20.odoo_src == .Some("/work/Odoo/O20/odoo")
+        assert ws20.addons_paths.len() == 2
+        assert ws20.addons_paths.contains("/work/Odoo/O20/odoo/addons")
+        assert ws20.addons_paths.contains("/work/Odoo/O20/odoo/odoo/addons")
+
+        // 2. Single addon inside O20/odoo also ignores stray /work/odoo.conf and resolves O20 core
+        let ws20_sale = odoo_inspect.workspace.resolve_workspace(odoo_inspect.workspace.WorkspaceOptions {
+            root: "/work/Odoo/O20/odoo/addons/sale",
+            config: .None,
+            addons_path: [],
+            odoo_src: .None,
+        })?
+        assert ws20_sale.source_kind == "fallback_local"
+        assert ws20_sale.odoo_src == .Some("/work/Odoo/O20/odoo")
+        assert ws20_sale.addons_paths.contains("/work/Odoo/O20/odoo/addons")
+        assert ws20_sale.addons_paths.contains("/work/Odoo/O20/odoo/odoo/addons")
+
+        // 3. Parent directory /work/Odoo/O20 ignores stray /work/odoo.conf and picks up nested O20/odoo
+        let ws20_parent = odoo_inspect.workspace.resolve_workspace(odoo_inspect.workspace.WorkspaceOptions {
+            root: "/work/Odoo/O20",
+            config: .None,
+            addons_path: [],
+            odoo_src: .None,
+        })?
+        assert ws20_parent.source_kind == "fallback_local"
+        assert ws20_parent.odoo_src == .Some("/work/Odoo/O20/odoo")
+        assert ws20_parent.addons_paths.contains("/work/Odoo/O20/odoo/addons")
+        assert ws20_parent.addons_paths.contains("/work/Odoo/O20/odoo/odoo/addons")
+
+        // 4. Standalone custom/OCA repo ignores unrelated /work/odoo.conf
+        let ws_oca = odoo_inspect.workspace.resolve_workspace(odoo_inspect.workspace.WorkspaceOptions {
+            root: "/work/Odoo/standalone_oca",
+            config: .None,
+            addons_path: [],
+            odoo_src: .None,
+        })?
+        assert ws_oca.source_kind == "fallback_local"
+        assert ws_oca.config_file.is_none()
+        assert ws_oca.addons_paths.contains("/work/Odoo/standalone_oca")
+
+        // 5. Relevant parent O19/odoo.conf IS accepted when inspecting O19/odoo
+        let ws19 = odoo_inspect.workspace.resolve_workspace(odoo_inspect.workspace.WorkspaceOptions {
+            root: "/work/Odoo/O19/odoo",
+            config: .None,
+            addons_path: [],
+            odoo_src: .None,
+        })?
+        assert ws19.source_kind == "odoo_conf"
+        assert ws19.config_file == .Some("/work/Odoo/O19/odoo.conf")
+        assert ws19.odoo_src == .Some("/work/Odoo/O19/odoo")
+
+        // 6. O19/enterprise skips O19/odoo.conf (doesn't cover enterprise) and accepts O19/odools.toml
+        let ws19_ent = odoo_inspect.workspace.resolve_workspace(odoo_inspect.workspace.WorkspaceOptions {
+            root: "/work/Odoo/O19/enterprise",
+            config: .None,
+            addons_path: [],
+            odoo_src: .None,
+        })?
+        assert ws19_ent.source_kind == "odools_toml"
+        assert ws19_ent.odools_toml == .Some("/work/Odoo/O19/odools.toml")
+        assert ws19_ent.odoo_src == .Some("/work/Odoo/O19/odoo")
+        assert ws19_ent.addons_paths.contains("/work/Odoo/O19/enterprise")
+
+        // 7. Explicit --config still overrides regardless of mismatch
+        let ws_explicit = odoo_inspect.workspace.resolve_workspace(odoo_inspect.workspace.WorkspaceOptions {
+            root: "/work/Odoo/O20/odoo",
+            config: .Some("/work/odoo.conf"),
+            addons_path: [],
+            odoo_src: .None,
+        })?
+        assert ws_explicit.source_kind == "odoo_conf"
+        assert ws_explicit.config_file == .Some("/work/odoo.conf")
+        assert ws_explicit.odoo_src == .Some("/work/Odoo/O19/odoo")
+    }
+}

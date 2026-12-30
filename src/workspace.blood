@@ -45,44 +45,91 @@ priv fn has_child_manifest(dir: str) -> bool needs { std.sys.Fs } {
     false
 }
 
+priv fn is_git_root(dir: str) -> bool needs { std.sys.Fs } {
+    let g = std.path.join(dir, ".git")
+    odoo_inspect.util.is_dir_follow(g) || odoo_inspect.util.is_file_follow(g)
+}
+
+priv fn root_is_standalone_project(root: str, local_odoo_src: Option<str>) -> bool needs { std.sys.Fs } {
+    if local_odoo_src.is_some() { return true }
+    if odoo_inspect.util.is_file_follow(std.path.join(root, "odoo/odoo/release.py")) { return true }
+    if odoo_inspect.util.is_file_follow(std.path.join(root, "__manifest__.py")) { return true }
+    if has_child_manifest(root) { return true }
+    is_git_root(root)
+}
+
+priv fn doodba_owns_root(doodba_root: Option<str>, cfg_dir: str, root: str) -> bool {
+    if doodba_root is .Some(dr) {
+        if cfg_dir == dr && odoo_inspect.util.path_starts_with(root, std.path.join(dr, "odoo")) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn ap_symlinks_into_root(ap: str, root: str) -> bool needs { std.sys.Fs } {
+    let entries = match odoo_inspect.util.list_dir_opt(ap) {
+        .Some(es) => es,
+        .None => return false,
+    }
+    for e in entries {
+        if e.kind is .Symlink {
+            let target = odoo_inspect.util.canonical_or_own(std.path.join(ap, e.name))
+            if odoo_inspect.util.path_starts_with(target, root) {
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn config_covers_root(
+    cand_addons: Vec<str>,
+    cand_odoo_src: Option<str>,
+    root: str,
+    local_odoo_src: Option<str>,
+) -> bool needs { std.sys.Fs } {
+    if local_odoo_src is .Some(loc) {
+        if cand_odoo_src is .Some(csrc) {
+            if csrc != loc { return false }
+        }
+    }
+    if cand_odoo_src is .Some(csrc) {
+        if odoo_inspect.util.path_starts_with(root, csrc)
+            || odoo_inspect.util.path_starts_with(csrc, root)
+        {
+            return true
+        }
+    }
+    for ap in cand_addons {
+        if odoo_inspect.util.path_starts_with(root, ap)
+            || odoo_inspect.util.path_starts_with(ap, root)
+        {
+            return true
+        }
+        if local_odoo_src is .Some(loc) {
+            if odoo_inspect.util.path_starts_with(ap, loc) {
+                return true
+            }
+        }
+        if ap_symlinks_into_root(ap, root) {
+            return true
+        }
+    }
+    false
+}
+
 priv fn find_doodba_root(start: str) -> Option<str> needs { std.sys.Fs } {
     let cur: Option<str> = .Some(start.clone())
-    for _ in 0..8 {
+    for step in 0..8 {
         let dir = match cur { .Some(d) => d, .None => return .None }
         let has_auto = odoo_inspect.util.is_file_follow(std.path.join(dir, "odoo/auto/odoo.conf"))
             || odoo_inspect.util.is_dir_follow(std.path.join(dir, "odoo/auto/addons"))
         let has_yaml = odoo_inspect.util.is_file_follow(std.path.join(dir, "odoo/custom/src/addons.yaml"))
         if has_auto || has_yaml {
-            return .Some(dir)
-        }
-        cur = odoo_inspect.util.parent_opt(dir)
-    }
-    .None
-}
-
-priv fn find_odoo_conf(start: str) -> Option<str> needs { std.sys.Fs } {
-    let cur: Option<str> = .Some(start.clone())
-    for _ in 0..6 {
-        let dir = match cur { .Some(d) => d, .None => return .None }
-        let cands: Vec<str> = ["odoo.conf", "odoo/auto/odoo.conf", "config/odoo.conf"]
-        for rel in cands {
-            let p = std.path.join(dir, rel)
-            if odoo_inspect.util.is_file_follow(p) {
-                return .Some(p)
+            if step == 0 || odoo_inspect.util.path_starts_with(start, std.path.join(dir, "odoo")) {
+                return .Some(dir)
             }
-        }
-        cur = odoo_inspect.util.parent_opt(dir)
-    }
-    .None
-}
-
-priv fn find_odools_toml(start: str) -> Option<str> needs { std.sys.Fs } {
-    let cur: Option<str> = .Some(start.clone())
-    for _ in 0..4 {
-        let dir = match cur { .Some(d) => d, .None => return .None }
-        let p = std.path.join(dir, "odools.toml")
-        if odoo_inspect.util.is_file_follow(p) {
-            return .Some(p)
         }
         cur = odoo_inspect.util.parent_opt(dir)
     }
@@ -211,7 +258,7 @@ pub fn parse_odools_toml(path: str) -> Result<(Option<str>, Vec<str>), str> need
                 if unquote_toml_string(val) is .Some(s) {
                     odoo_path = .Some(resolve_relative(base_dir, s))
                 }
-            } else if key == "addons_paths" && addons_paths.is_empty() {
+            } else if (key == "addons_paths" || key == "addons_path") && addons_paths.is_empty() {
                 let wc = strip_toml_comment(val)
                 if wc.starts_with("[") {
                     if wc.ends_with("]") {
@@ -335,7 +382,13 @@ priv fn fill_doodba_or_fallback(
         }
     }
 
-    push_unique_path(mut addons_paths, root)
+    let root_is_core = odoo_inspect.util.is_file_follow(std.path.join(root, "odoo/release.py"))
+    let root_has_nested_core = odoo_inspect.util.is_file_follow(std.path.join(root, "odoo/odoo/release.py"))
+    let root_has_addons = odoo_inspect.util.is_file_follow(std.path.join(root, "__manifest__.py"))
+        || has_child_manifest(root)
+    if root_has_addons || (!root_is_core && !root_has_nested_core) {
+        push_unique_path(mut addons_paths, root)
+    }
     if odoo_inspect.util.list_dir_opt(root) is .Some(entries) {
         let subdirs: Vec<str> = []
         for e in entries {
@@ -351,6 +404,15 @@ priv fn fill_doodba_or_fallback(
         subdirs.sort()
         for sub in subdirs {
             push_unique_path(mut addons_paths, sub)
+        }
+    }
+    if root_has_nested_core {
+        let nested_core_subs: Vec<str> = ["odoo/addons", "odoo/odoo/addons"]
+        for cs in nested_core_subs {
+            let cd = std.path.join(root, cs)
+            if odoo_inspect.util.is_dir_follow(cd) {
+                push_unique_path(mut addons_paths, odoo_inspect.util.canonical_or_own(cd))
+            }
         }
     }
     "fallback_local"
@@ -380,23 +442,7 @@ priv fn resolve_explicit_odoo_src(p: str) -> Option<str> needs { std.sys.Fs } {
     .None
 }
 
-priv fn resolve_odoo_src(
-    explicit: Option<str>,
-    doodba_root: Option<str>,
-    addons_paths: Vec<str>,
-    root: str,
-) -> Option<str> needs { std.sys.Fs } {
-    if explicit is .Some(p) {
-        if resolve_explicit_odoo_src(p) is .Some(found) {
-            return .Some(found)
-        }
-    }
-    if doodba_root is .Some(dr) {
-        let core = std.path.join(dr, "odoo/custom/src/odoo")
-        if odoo_inspect.util.is_file_follow(std.path.join(core, "odoo/release.py")) {
-            return .Some(odoo_inspect.util.canonical_or_own(core))
-        }
-    }
+priv fn resolve_odoo_src_from_paths(addons_paths: Vec<str>) -> Option<str> needs { std.sys.Fs } {
     for ap in addons_paths {
         if odoo_inspect.util.list_dir_opt(ap) is .Some(entries) {
             for e in entries {
@@ -414,7 +460,197 @@ priv fn resolve_odoo_src(
             return .Some(found)
         }
     }
+    .None
+}
+
+priv fn resolve_odoo_src(
+    explicit: Option<str>,
+    doodba_root: Option<str>,
+    addons_paths: Vec<str>,
+    root: str,
+) -> Option<str> needs { std.sys.Fs } {
+    if explicit is .Some(p) {
+        if resolve_explicit_odoo_src(p) is .Some(found) {
+            return .Some(found)
+        }
+    }
+    if doodba_root is .Some(dr) {
+        let core = std.path.join(dr, "odoo/custom/src/odoo")
+        if odoo_inspect.util.is_file_follow(std.path.join(core, "odoo/release.py")) {
+            return .Some(odoo_inspect.util.canonical_or_own(core))
+        }
+    }
+    if resolve_odoo_src_from_paths(addons_paths) is .Some(found) {
+        return .Some(found)
+    }
     check_release_upwards(root, 4)
+}
+
+priv struct ConfCandidate {
+    path: str
+    cfg_dir: str
+    addons_paths: Vec<str>
+    remappings: Vec<PathRemapping>
+    warnings: Vec<str>
+}
+
+priv fn eval_odoo_conf(
+    cfg_path: str,
+    cfg_dir: str,
+    doodba_root: Option<str>,
+) -> Result<ConfCandidate, str> needs { std.sys.Fs } {
+    let cfg_abs = odoo_inspect.util.canonical_or_own(cfg_path)
+    let raw_paths = match parse_odoo_conf_addons_path(cfg_abs) {
+        .Ok(ps) => ps,
+        .Err(e) => return .Err(e),
+    }
+    let addons_paths: Vec<str> = []
+    let remappings: Vec<PathRemapping> = []
+    let warnings: Vec<str> = []
+    for raw in raw_paths {
+        if odoo_inspect.util.is_dir_follow(raw) {
+            push_unique_path(mut addons_paths, odoo_inspect.util.canonical_or_own(raw))
+        } else if remap_doodba_container_path(raw, doodba_root) is .Some(remapped) {
+            remappings.push(PathRemapping {
+                from: raw.clone(),
+                to: remapped.clone(),
+                reason: "doodba_container_remap",
+            })
+            push_unique_path(mut addons_paths, remapped)
+        } else {
+            warnings.push("addons_path entry from $cfg_abs not found on host: $raw")
+        }
+    }
+    .Ok(ConfCandidate { path: cfg_abs, cfg_dir: cfg_dir.clone(), addons_paths, remappings, warnings })
+}
+
+priv fn ancestor_odoo_conf_applies(
+    cand: ConfCandidate,
+    root: str,
+    doodba_root: Option<str>,
+    local_odoo_src: Option<str>,
+) -> bool needs { std.sys.Fs } {
+    if cand.cfg_dir == root { return true }
+    let cand_odoo_src = resolve_odoo_src_from_paths(cand.addons_paths)
+    if local_odoo_src is .Some(loc) {
+        if cand_odoo_src is .Some(csrc) {
+            if csrc != loc { return false }
+        }
+    }
+    if doodba_owns_root(doodba_root, cand.cfg_dir, root) { return true }
+    config_covers_root(cand.addons_paths, cand_odoo_src, root, local_odoo_src)
+}
+
+priv fn discover_odoo_conf(
+    root: str,
+    doodba_root: Option<str>,
+    local_odoo_src: Option<str>,
+) -> Option<ConfCandidate> needs { std.sys.Fs } {
+    let cur: Option<str> = .Some(root.clone())
+    for _ in 0..6 {
+        let dir = match cur { .Some(d) => d, .None => return .None }
+        let cands: Vec<str> = ["odoo.conf", "odoo/auto/odoo.conf", "config/odoo.conf"]
+        for rel in cands {
+            let p = std.path.join(dir, rel)
+            if odoo_inspect.util.is_file_follow(p) {
+                if eval_odoo_conf(p, dir, doodba_root) is .Ok(cand) {
+                    if ancestor_odoo_conf_applies(cand, root, doodba_root, local_odoo_src) {
+                        return .Some(cand)
+                    }
+                }
+            }
+        }
+        cur = odoo_inspect.util.parent_opt(dir)
+    }
+    .None
+}
+
+priv struct OdoolsCandidate {
+    path: str
+    odoo_src: Option<str>
+    addons_paths: Vec<str>
+    warnings: Vec<str>
+}
+
+priv fn discover_odools_toml(
+    root: str,
+    local_odoo_src: Option<str>,
+) -> Option<OdoolsCandidate> needs { std.sys.Fs } {
+    let cur: Option<str> = .Some(root.clone())
+    for step in 0..4 {
+        let dir = match cur { .Some(d) => d, .None => return .None }
+        let p = std.path.join(dir, "odools.toml")
+        if odoo_inspect.util.is_file_follow(p) {
+            let abs_toml = odoo_inspect.util.canonical_or_own(p)
+            match parse_odools_toml(abs_toml) {
+                .Ok((op, paths)) => {
+                    let addons_paths: Vec<str> = []
+                    let warnings: Vec<str> = []
+                    let odools_odoo_src: Option<str> = .None
+                    for ap in paths {
+                        if odoo_inspect.util.is_dir_follow(ap) {
+                            push_unique_path(mut addons_paths, odoo_inspect.util.canonical_or_own(ap))
+                        } else {
+                            warnings.push("addons_paths entry from $abs_toml not found: $ap")
+                        }
+                    }
+                    if op is .Some(odoo_p) {
+                        if odoo_inspect.util.is_dir_follow(odoo_p) {
+                            let canon_odoo = odoo_inspect.util.canonical_or_own(odoo_p)
+                            let subs: Vec<str> = ["addons", "odoo/addons"]
+                            for sub in subs {
+                                let sd = std.path.join(canon_odoo, sub)
+                                if odoo_inspect.util.is_dir_follow(sd) {
+                                    push_unique_path(mut addons_paths, odoo_inspect.util.canonical_or_own(sd))
+                                }
+                            }
+                            odools_odoo_src = .Some(canon_odoo)
+                        }
+                    }
+                    if step == 0 {
+                        return .Some(OdoolsCandidate {
+                            path: abs_toml,
+                            odoo_src: odools_odoo_src,
+                            addons_paths,
+                            warnings,
+                        })
+                    }
+                    let cand_odoo_src: Option<str> = match odools_odoo_src {
+                        .Some(s) => .Some(s.clone()),
+                        .None => resolve_odoo_src_from_paths(addons_paths),
+                    }
+                    let conflicts = match (local_odoo_src, cand_odoo_src) {
+                        (.Some(loc), .Some(csrc)) => csrc != loc,
+                        _ => false,
+                    }
+                    if !conflicts {
+                        if config_covers_root(addons_paths, cand_odoo_src, root, local_odoo_src)
+                            || !root_is_standalone_project(root, local_odoo_src)
+                        {
+                            return .Some(OdoolsCandidate {
+                                path: abs_toml,
+                                odoo_src: odools_odoo_src,
+                                addons_paths,
+                                warnings,
+                            })
+                        }
+                    }
+                },
+                .Err(e) => {
+                    if step == 0 {
+                        return .Some(OdoolsCandidate {
+                            path: abs_toml,
+                            odoo_src: .None,
+                            addons_paths: [],
+                            warnings: ["failed to parse $abs_toml: $e"],
+                        })
+                    }
+                },
+            }
+        }
+        cur = odoo_inspect.util.parent_opt(dir)
+    }
+    .None
 }
 
 pub fn resolve_workspace(opts: WorkspaceOptions) -> ResolvedWorkspace needs { std.sys.Fs } fails { odoo_inspect.util.AppError } {
@@ -427,12 +663,8 @@ pub fn resolve_workspace(opts: WorkspaceOptions) -> ResolvedWorkspace needs { st
     let odools_odoo_src: Option<str> = .None
     let addons_paths: Vec<str> = []
     let doodba_root = find_doodba_root(root)
+    let local_odoo_src = check_release_upwards(root, 4)
     let source_kind: str = ""
-
-    let conf_cand: Option<str> = match opts.config {
-        .Some(c) => .Some(c.clone()),
-        .None => find_odoo_conf(root),
-    }
 
     if !opts.addons_path.is_empty() {
         source_kind = "explicit_flags"
@@ -443,70 +675,42 @@ pub fn resolve_workspace(opts: WorkspaceOptions) -> ResolvedWorkspace needs { st
                 warnings.push("explicit addons path does not exist: $p")
             }
         }
-    } else if conf_cand is .Some(cfg) {
+    } else if opts.config is .Some(cfg) {
         if !odoo_inspect.util.is_file_follow(cfg) {
             fail odoo_inspect.util.err("config file does not exist: $cfg")
         }
-        let cfg_abs = odoo_inspect.util.canonical_or_own(cfg)
-        config_file = .Some(cfg_abs.clone())
-        let raw_paths = match parse_odoo_conf_addons_path(cfg_abs) {
-            .Ok(ps) => ps,
+        let cand = match eval_odoo_conf(cfg, root, doodba_root) {
+            .Ok(c) => c,
             .Err(e) => fail odoo_inspect.util.err(e),
         }
-        for raw in raw_paths {
-            if odoo_inspect.util.is_dir_follow(raw) {
-                push_unique_path(mut addons_paths, odoo_inspect.util.canonical_or_own(raw))
-            } else if remap_doodba_container_path(raw, doodba_root) is .Some(remapped) {
-                remappings.push(PathRemapping {
-                    from: raw.clone(),
-                    to: remapped.clone(),
-                    reason: "doodba_container_remap",
-                })
-                push_unique_path(mut addons_paths, remapped)
-            } else {
-                warnings.push("addons_path entry from $cfg_abs not found on host: $raw")
-            }
-        }
+        config_file = .Some(cand.path)
+        addons_paths = cand.addons_paths
+        remappings = cand.remappings
+        warnings = cand.warnings
         if !addons_paths.is_empty() {
             source_kind = "odoo_conf"
         } else {
             source_kind = fill_doodba_or_fallback(root, doodba_root, mut addons_paths, mut addons_yaml, mut warnings)
         }
-    } else if find_odools_toml(root) is .Some(toml_path) {
-        let abs_toml = odoo_inspect.util.canonical_or_own(toml_path)
-        odools_toml = .Some(abs_toml.clone())
-        match parse_odools_toml(abs_toml) {
-            .Ok((op, paths)) => {
-                for p in paths {
-                    if odoo_inspect.util.is_dir_follow(p) {
-                        push_unique_path(mut addons_paths, odoo_inspect.util.canonical_or_own(p))
-                    } else {
-                        warnings.push("addons_paths entry from $abs_toml not found: $p")
-                    }
-                }
-                if op is .Some(odoo_p) {
-                    if odoo_inspect.util.is_dir_follow(odoo_p) {
-                        let canon_odoo = odoo_inspect.util.canonical_or_own(odoo_p)
-                        let subs: Vec<str> = ["addons", "odoo/addons"]
-                        for sub in subs {
-                            let sd = std.path.join(canon_odoo, sub)
-                            if odoo_inspect.util.is_dir_follow(sd) {
-                                push_unique_path(mut addons_paths, odoo_inspect.util.canonical_or_own(sd))
-                            }
-                        }
-                        odools_odoo_src = .Some(canon_odoo)
-                    }
-                }
-                if !addons_paths.is_empty() {
-                    source_kind = "odools_toml"
-                } else {
-                    source_kind = fill_doodba_or_fallback(root, doodba_root, mut addons_paths, mut addons_yaml, mut warnings)
-                }
-            },
-            .Err(e) => {
-                warnings.push("failed to parse $abs_toml: $e")
-                source_kind = fill_doodba_or_fallback(root, doodba_root, mut addons_paths, mut addons_yaml, mut warnings)
-            },
+    } else if discover_odoo_conf(root, doodba_root, local_odoo_src) is .Some(cand) {
+        config_file = .Some(cand.path)
+        addons_paths = cand.addons_paths
+        remappings = cand.remappings
+        warnings = cand.warnings
+        if !addons_paths.is_empty() {
+            source_kind = "odoo_conf"
+        } else {
+            source_kind = fill_doodba_or_fallback(root, doodba_root, mut addons_paths, mut addons_yaml, mut warnings)
+        }
+    } else if discover_odools_toml(root, local_odoo_src) is .Some(cand) {
+        odools_toml = .Some(cand.path)
+        addons_paths = cand.addons_paths
+        odools_odoo_src = cand.odoo_src
+        warnings = cand.warnings
+        if !addons_paths.is_empty() {
+            source_kind = "odools_toml"
+        } else {
+            source_kind = fill_doodba_or_fallback(root, doodba_root, mut addons_paths, mut addons_yaml, mut warnings)
         }
     } else {
         source_kind = fill_doodba_or_fallback(root, doodba_root, mut addons_paths, mut addons_yaml, mut warnings)
@@ -533,6 +737,12 @@ pub fn resolve_workspace(opts: WorkspaceOptions) -> ResolvedWorkspace needs { st
         },
     }
     if odoo_src is .Some(src) {
+        if source_kind == "fallback_local" && odoo_inspect.util.path_starts_with(root, src) {
+            let core_addons = std.path.join(src, "addons")
+            if odoo_inspect.util.is_dir_follow(core_addons) {
+                push_unique_path(mut addons_paths, odoo_inspect.util.canonical_or_own(core_addons))
+            }
+        }
         let base_addons = std.path.join(src, "odoo/addons")
         if odoo_inspect.util.is_dir_follow(base_addons) {
             push_unique_path(mut addons_paths, odoo_inspect.util.canonical_or_own(base_addons))
